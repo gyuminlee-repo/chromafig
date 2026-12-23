@@ -359,10 +359,13 @@
               <button type="button" class="seg__item" data-kind="chromatogram" aria-pressed="true">Chromatogram</button>
               <button type="button" class="seg__item" data-kind="quant" aria-pressed="false">Quantification</button>
               <button type="button" class="seg__item" data-kind="calibration" aria-pressed="false" disabled
-                      title="Needs a calibration of this peak: at least three included standards with a concentration and the peak detected.">Calibration</button>
+                      title="Needs a calibration of this peak: at least three included standards with the peak detected, at two or more concentrations.">Calibration</button>
               <button type="button" class="seg__item" data-kind="concentration" aria-pressed="false" disabled
-                      title="Needs a calibration of this peak: at least three included standards with a concentration and the peak detected.">Concentration</button>
+                      title="Needs a calibration of this peak: at least three included standards with the peak detected, at two or more concentrations.">Concentration</button>
             </div>
+            <label class="toggle" id="fig-annotate-field" hidden title="Writes the model, the fitted equation, R² and n inside the calibration figure, in the preview and in the saved files. Kept in the session.">
+              <input type="checkbox" id="fig-annotate"> Equation and R² in plot
+            </label>
             <label class="field">
               <span class="field__label">Error bars</span>
               <select id="view-error" class="input" disabled title="Error bars of the quantification figure. Save writes this choice into the figures and the session.">
@@ -377,6 +380,13 @@
                 <option value="omit">Left out</option>
                 <option value="zero">0</option>
                 <option value="lod_half">LOD ÷ 2 (concentration)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field__label">Below LOQ shown as</span>
+              <select id="view-below-loq" class="input" title="A sample concentration under the LOD or LOQ of the fit. Either way the Flag column and the CSV say &lt; LOD or &lt; LOQ and the concentration figure draws it as a hollow triangle. &lt; LOQ text puts that text in place of the value in the concentration table and &lt;peak&gt;_concentrations.csv; means, statistics and Prism tables keep the value.">
+                <option value="value">Value, flagged</option>
+                <option value="text">&lt; LOQ text</option>
               </select>
             </label>
             <label class="field">
@@ -417,6 +427,7 @@
             </label>
           </div>
           <p class="hint signal__note--warn viewer__font-note" id="fig-font-note" hidden></p>
+          <p class="hint signal__note--warn" id="fig-unit-note" hidden></p>
           <div class="viewer__body">
             <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
             <aside class="conds" id="conds" aria-labelledby="h-conds">
@@ -472,7 +483,7 @@
           <div class="row calib__bar">
             <label class="field">
               <span class="field__label">Unit</span>
-              <input id="calib-unit" class="input input--num" type="text" maxlength="20" placeholder="µM" title="Concentration unit of this peak">
+              <input id="calib-unit" class="input input--num" type="text" maxlength="20" placeholder="e.g. µM" title="Concentration unit of this peak. Empty: the figures and CSVs say concentration units.">
             </label>
             <label class="field">
               <span class="field__label">Model</span>
@@ -619,6 +630,7 @@
           </label>
           <button class="btn btn--primary" type="submit">Save</button>
         </form>
+        <p class="hint signal__note--warn" id="save-unit-note" hidden></p>
         <fieldset class="formats" id="fig-formats">
           <legend class="field__label">Figure formats</legend>
           <label class="toggle"><input type="checkbox" data-format="svg"> SVG (editable text)</label>

@@ -606,6 +606,7 @@ async function loadResults() {
     if (ticket !== app.results.ticket) return;
     app.results.data = data;
     renderResults(data);
+    renderUnitNote();
   } catch (error) {
     if (ticket === app.results.ticket) showError(error.message);
   }
@@ -1294,6 +1295,8 @@ function renderFigureOptions(snap) {
   if (document.activeElement !== $("#fig-custom")) $("#fig-custom").value = String(options.custom_mm);
   $("#cond-show-n").checked = options.show_n;
   if (document.activeElement !== $("#view-nd")) $("#view-nd").value = options.not_detected;
+  if (document.activeElement !== $("#view-below-loq")) $("#view-below-loq").value = options.below_loq;
+  $("#fig-annotate").checked = options.annotate;
   for (const box of document.querySelectorAll("#fig-formats [data-format]")) {
     box.checked = options.formats.includes(box.dataset.format);
   }
@@ -1490,8 +1493,16 @@ $("#stat-show-ns").addEventListener("change", (event) => postStatistics({ show_n
    they fall back to the area figure. */
 const CALIBRATED_KINDS = ["calibration", "concentration"];
 
-function setConcentrationAvailable(available) {
-  for (const kind of CALIBRATED_KINDS) $(`#viewer [data-kind=${kind}]`).disabled = !available;
+const CALIBRATED_KIND_NEEDS =
+  "Needs a calibration of this peak: at least three included standards with the peak detected, at two or more concentrations.";
+
+/* error is the calibration's reason when there is no fit; the disabled buttons then say it. */
+function setConcentrationAvailable(available, error) {
+  for (const kind of CALIBRATED_KINDS) {
+    const button = $(`#viewer [data-kind=${kind}]`);
+    button.disabled = !available;
+    button.title = available ? "" : error ? `${CALIBRATED_KIND_NEEDS} ${error}` : CALIBRATED_KIND_NEEDS;
+  }
   if (!available && CALIBRATED_KINDS.includes(app.view.kind)) selectKind("quant");
 }
 
@@ -1501,6 +1512,8 @@ function selectKind(kind) {
     other.setAttribute("aria-pressed", String(other.dataset.kind === kind));
   }
   $("#view-error").disabled = kind === "chromatogram" || kind === "calibration";
+  $("#fig-annotate-field").hidden = kind !== "calibration";
+  renderUnitNote();
   renderPrismQuantity();
   renderAxisFields();
   scheduleFigure();
@@ -1538,7 +1551,7 @@ async function loadCalibration(change) {
       : await api("GET", `/api/calibration?${new URLSearchParams({ peak })}`);
     if (ticket !== calib.ticket) return;
     renderCalibration(data);
-    setConcentrationAvailable(Boolean(data.fit));
+    setConcentrationAvailable(Boolean(data.fit), data.error);
     scheduleResults();
     // A changed fit also changes a Calibration or Concentration figure in the preview.
     if (change && CALIBRATED_KINDS.includes(app.view.kind)) {
@@ -1649,7 +1662,7 @@ function standardRow(d, s) {
 function renderCalibration(d) {
   calib.standards = orderedStandards(d.standards);
   $("#calib-peak").textContent = d.peak;
-  $("#calib-unit").placeholder = d.default_unit || "µM";
+  $("#calib-unit").placeholder = d.default_unit || "e.g. µM";
   if (document.activeElement !== $("#calib-unit")) $("#calib-unit").value = d.unit;
   // A level read from the shared Conc. column is the same for every peak; say so when more
   // than one peak reads it, which is how a second peak used to inherit the first one's levels.
@@ -1730,11 +1743,35 @@ function renderCalibration(d) {
         el("td", {}, s.sample_name || s.injection_id),
         el("td", {}, s.condition),
         el("td", { className: "num" }, s.area === null ? "--" : formatArea(s.area)),
-        el("td", { className: "num" }, s.flag === "< 0 (below range)" ? "< 0" : s.concentration === null || s.concentration === undefined ? "--" : formatNumber(s.concentration, 3)),
-        el("td", {}, s.flag ?? ""),
+        el("td", { className: "num" }, sampleConcentrationText(s)),
+        el("td", {}, [s.flag, s.limit].filter(Boolean).join("; ")),
       ),
     ),
   );
+}
+
+/* The Concentration cell of a calibrated sample; with Below LOQ shown as < LOQ text a value
+   under the LOD or LOQ gives way to that flag, as in <peak>_concentrations.csv. */
+function sampleConcentrationText(s) {
+  if (s.flag === "< 0 (below range)") return "< 0";
+  if (s.limit && app.snap?.figure_options?.below_loq === "text") return s.limit;
+  return s.concentration === null || s.concentration === undefined ? "--" : formatNumber(s.concentration, 3);
+}
+
+/* Fitted peaks without a unit draw "concentration units" on their axes and CSVs; say so next
+   to the figure kinds and before Save. */
+function renderUnitNote() {
+  const unitless = app.results.data?.unitless_calibrated ?? [];
+  const names = unitless.join(", ");
+  const verb = unitless.length === 1 ? "has" : "have";
+  const text = unitless.length
+    ? `${names} ${verb} a calibration but no unit, so the Calibration and Concentration figures and the CSVs say "concentration units". Type the unit in the Calibration panel.`
+    : "";
+  const shown = CALIBRATED_KINDS.includes(app.view.kind) ? unitless.includes(app.view.peak) : false;
+  $("#fig-unit-note").hidden = !shown;
+  $("#fig-unit-note").textContent = shown ? text : "";
+  $("#save-unit-note").hidden = !unitless.length;
+  $("#save-unit-note").textContent = text;
 }
 
 $("#calib-model").addEventListener("change", (event) => loadCalibration({ model: event.target.value }));
@@ -4529,6 +4566,7 @@ $("#fill-apply").addEventListener("click", (event) => applyFill(event.currentTar
 $("#view-peak").addEventListener("change", (event) => {
   app.view.peak = event.target.value;
   renderAxisFields();
+  renderUnitNote();
   scheduleFigure();
 });
 
@@ -4543,6 +4581,8 @@ $("#view-error").addEventListener("change", (event) => {
 });
 
 $("#view-nd").addEventListener("change", (event) => postFigureOptions({ not_detected: event.target.value }));
+$("#view-below-loq").addEventListener("change", (event) => postFigureOptions({ below_loq: event.target.value }));
+$("#fig-annotate").addEventListener("change", (event) => postFigureOptions({ annotate: event.target.checked }));
 
 $("#save-form").addEventListener("submit", async (event) => {
   event.preventDefault();

@@ -951,6 +951,7 @@ class ResultsApiTest(ServerCase):
                 "summary",
                 "concentrations",
                 "concentration_summary",
+                "unitless_calibrated",
                 "outliers",
                 "statistics",
                 "concentration_statistics",

@@ -924,6 +924,25 @@ class AppState:
             fitted = calibration.fit(chosen_points, model_name, weight_name)
         except calibration.CalibrationError as exc:
             payload["error"] = str(exc)
+            note = calibration.level_note(
+                [
+                    s
+                    for s in standards
+                    if s["concentration"] is not None and s["reason"] != "excluded"
+                ],
+                chosen_points,
+            )
+            if note and len({c for c, _ in chosen_points}) < 2:
+                payload["error"] = (
+                    f"{note} A calibration needs standards with the peak detected at "
+                    "two or more concentrations."
+                )
+            elif note:
+                payload["error"] += f" {note}"
+            # Models that fail for the same reason say it the same way, so the panel shows it once.
+            for row in payload["compare"]:
+                if row["error"] == str(exc):
+                    row["error"] = payload["error"]
             if (
                 not skip
                 and payload["has_zero_level"]
@@ -955,6 +974,7 @@ class AppState:
             )
             # A negative concentration is not a value to report; the flag says why.
             row["concentration"] = None if conc is not None and conc < 0 else conc
+            row["limit"] = fitted.limit(row["concentration"])
         fit_warnings = calibration.assess(fitted, back_rows)
         xs = (
             np.geomspace(fitted.lo, fitted.hi, 80)
@@ -1065,6 +1085,16 @@ class AppState:
             new["overlay"] = body["overlay"]
         if "axis_labels" in body:
             new["axis_labels"] = _axis_labels(body["axis_labels"])
+        if "annotate" in body:
+            if not isinstance(body["annotate"], bool):
+                raise ApiError("annotate must be true or false.")
+            new["annotate"] = body["annotate"]
+        if "below_loq" in body:
+            if body["below_loq"] not in BELOW_LOQ_CHOICES:
+                raise ApiError(
+                    f"below_loq must be one of {', '.join(BELOW_LOQ_CHOICES)}."
+                )
+            new["below_loq"] = body["below_loq"]
         if "not_detected" in body:
             if body["not_detected"] not in NOT_DETECTED_CHOICES:
                 raise ApiError(
@@ -2462,7 +2492,9 @@ class AppState:
                 raise ApiError(payload["error"])
             if kind == "concentration":
                 return self.concentration_figure(payload, bar)
-            return self.calibration_figure(payload, annotate)
+            return self.calibration_figure(
+                payload, annotate or self.figure_options["annotate"]
+            )
         if kind not in FIGURE_KINDS:
             raise ApiError(
                 f"kind must be one of {', '.join((*FIGURE_KINDS, *CALIBRATED_KINDS))}."
@@ -2501,12 +2533,18 @@ class AppState:
         statistics, concentration_statistics = self.statistics_tables()
         concentrations: dict[str, dict] = {}
         concentration_summary: dict[str, dict] = {}
+        # Fitted peaks without a unit: their figures and CSVs say "concentration units".
+        unitless: list[str] = []
         for definition in self.definitions:
             payload = self.calibration_of(definition.name)
             if payload["fit"] is None:
                 continue
-            columns, rows = export.build_concentrations_rows(payload)
+            columns, rows = export.build_concentrations_rows(
+                payload, self.figure_options["below_loq"] == "text"
+            )
             concentrations[definition.name] = {"columns": columns, "rows": rows}
+            if not payload["unit"]:
+                unitless.append(definition.name)
             columns, rows = export.build_concentration_summary_rows(
                 self.concentration_summary(payload), payload, self.fill_of(payload)[2]
             )
@@ -2519,6 +2557,7 @@ class AppState:
                     "summary": {"columns": summary_columns, "rows": summary_values},
                     "concentrations": concentrations,
                     "concentration_summary": concentration_summary,
+                    "unitless_calibrated": unitless,
                     "outliers": outliers,
                     "statistics": statistics,
                     "concentration_statistics": concentration_statistics,
@@ -2538,6 +2577,7 @@ class AppState:
         seq_dir = self.require_open()
         out = self._output_dir(output_dir)
         bar = self.error_bar_of(error_bar)
+        annotate = annotate or self.figure_options["annotate"]
         if not self.definitions:
             raise ApiError("Add at least one peak definition before saving.")
 
@@ -2643,7 +2683,9 @@ class AppState:
                 )
                 written.append(
                     export.write_concentrations_csv(
-                        str(out / f"{c['peak']}_concentrations.csv"), c
+                        str(out / f"{c['peak']}_concentrations.csv"),
+                        c,
+                        self.figure_options["below_loq"] == "text",
                     )
                 )
                 written.append(
@@ -2890,10 +2932,16 @@ def _default_figure_options() -> dict:
         # What a not detected injection counts as in means, error bars, points, statistics,
         # summaries and Prism tables: left out, 0, or LOD/2 of a fitted peak.
         "not_detected": "omit",
+        # Model, equation and R² written inside the calibration figure.
+        "annotate": False,
+        # A concentration under the LOD or LOQ: its value with the flag, or the flag text in
+        # place of the value in the concentration table and <peak>_concentrations.csv.
+        "below_loq": "value",
     }
 
 
 NOT_DETECTED_CHOICES = ("omit", "zero", "lod_half")
+BELOW_LOQ_CHOICES = ("value", "text")
 
 
 AREA_QUANTITY = "area (mAU·s)"
@@ -2943,6 +2991,8 @@ def _figure_option_edits(options: dict) -> int:
             "font",
             "overlay",
             "not_detected",
+            "annotate",
+            "below_loq",
         )
         if options.get(k, default[k]) != default[k]
     )

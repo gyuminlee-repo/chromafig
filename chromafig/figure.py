@@ -12,7 +12,7 @@ import functools
 import logging
 import os
 import textwrap
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -30,6 +30,9 @@ from scipy import stats
 
 from chromafig.models import Injection, Peak, PeakDefinition, PeakHit
 from chromafig.peaks import OUT_OF_RANGE_FLAGS
+
+# Point style of a concentration under the LOD or LOQ: a hollow down triangle.
+BELOW_LIMIT = "below limit"
 
 DEFAULT_STYLE = Path(__file__).resolve().parent / "styles" / "default.mplstyle"
 
@@ -837,7 +840,7 @@ def view_spectra(
 
 def _condition_bars(
     entries: Sequence[dict],
-    points: dict[str, list[tuple[float, bool]]],
+    points: Mapping[str, Sequence[tuple[float, bool | str]]],
     y_label: str,
     empty_text: str,
     options: dict,
@@ -845,7 +848,9 @@ def _condition_bars(
     """Bars of a mean per condition in the order entries arrive, with points and error bars.
 
     An entry holds condition, n, mean, sd, sem and count (the text under the label). points
-    maps a condition to (value, hollow) pairs. Shared by the area and concentration figures.
+    maps a condition to (value, style) pairs: style False is a filled dot, True a hollow
+    one and BELOW_LIMIT a hollow down triangle. Shared by the area and concentration
+    figures.
     """
     error = options.get("error", "sd")
     if error not in _ERROR_KINDS:
@@ -912,17 +917,18 @@ def _condition_bars(
             tops[position[condition]] = max(
                 tops[position[condition]], *(v for v, _ in values)
             )
-        for hollow in (False, True):
-            pick = [j for j, (_, h) in enumerate(values) if h is hollow]
+        for style in (False, True, BELOW_LIMIT):
+            pick = [j for j, (_, h) in enumerate(values) if h is style]
             if not pick:
                 continue
             ax.scatter(
                 xs[pick],
                 [values[j][0] for j in pick],
-                s=14 if hollow else 10,
-                facecolors="none" if hollow else "k",
+                s=10 if style is False else 16 if style is BELOW_LIMIT else 14,
+                marker="v" if style is BELOW_LIMIT else "o",
+                facecolors="k" if style is False else "none",
                 edgecolors="k",
-                linewidths=0.8 if hollow else 0,
+                linewidths=0 if style is False else 0.8,
                 zorder=3,
             )
 
@@ -1115,12 +1121,13 @@ def concentration_bar(
                 "count": count,
             }
         )
-    points: dict[str, list[tuple[float, bool]]] = {}
+    points: dict[str, list[tuple[float, bool | str]]] = {}
     for s in samples:
         if s.get("concentration") is not None:
-            points.setdefault(s["condition"], []).append(
-                (s["concentration"], s.get("flag") in OUT_OF_RANGE_FLAGS)
+            style: bool | str = (
+                BELOW_LIMIT if s.get("limit") else s.get("flag") in OUT_OF_RANGE_FLAGS
             )
+            points.setdefault(s["condition"], []).append((s["concentration"], style))
         elif fill is not None and s.get("area") is None:
             points.setdefault(s["condition"], []).append((fill, False))
     _, y_label = default_axis_labels("concentration", peak_name, unit)
@@ -1143,11 +1150,20 @@ def concentration_bar(
         if options.get("brackets"):
             top = max(top, ax.get_ylim()[1])
         ax.set_ylim(0, top)
-    if any(h for vs in points.values() for _, h in vs):
+    styles = {h for vs in points.values() for _, h in vs}
+    keys = [
+        text
+        for style, text in (
+            (True, "○ outside the standard range"),
+            (BELOW_LIMIT, "▽ below the LOQ"),
+        )
+        if any(h is style for h in styles)
+    ]
+    if keys:
         ax.text(
             0.0,
             1.01,
-            "○ outside the standard range",
+            "   ".join(keys),
             transform=ax.transAxes,
             ha="left",
             va="bottom",

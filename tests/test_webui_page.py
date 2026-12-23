@@ -725,6 +725,80 @@ class PageTest(ServerCase):
             },
         )
 
+    def test_disabled_calibration_kinds_say_why(self) -> None:
+        self.load()
+        for injection_id, conc in ((IDS[0], 10.0), (IDS[1], 10.0)):
+            for field, value in (("role", "standard"), ("concentration", conc)):
+                self.call(
+                    "POST",
+                    "/api/edit",
+                    {"injection_id": injection_id, "field": field, "value": value},
+                )
+        state = self.js(
+            """
+            render(await api("GET", "/api/injections"));
+            await loadCalibration();
+            const button = document.querySelector('[data-kind="calibration"]');
+            return { disabled: button.disabled, title: button.title,
+                     placeholder: document.querySelector("#calib-unit").placeholder };
+            """
+        )
+        self.assertTrue(state["disabled"])
+        self.assertTrue(
+            state["title"].startswith(
+                "Needs a calibration of this peak: at least three included standards with "
+                "the peak detected, at two or more concentrations. A calibration needs"
+            ),
+            state["title"],
+        )
+        self.assertEqual(state["placeholder"], "e.g. µM")
+
+    def test_equation_box_and_missing_unit_note_on_the_calibration_kind(self) -> None:
+        self.load()
+        for injection_id, conc in ((IDS[0], 10.0), (IDS[1], 12.0), (IDS[3], 9.0)):
+            for field, value in (("role", "standard"), ("concentration", conc)):
+                self.call(
+                    "POST",
+                    "/api/edit",
+                    {"injection_id": injection_id, "field": field, "value": value},
+                )
+        state = self.js(
+            """
+            render(await api("GET", "/api/injections"));
+            await loadCalibration();
+            await loadResults();
+            const field = document.querySelector("#fig-annotate-field");
+            const onQuant = { box: field.hidden, note: document.querySelector("#fig-unit-note").hidden };
+            document.querySelector('[data-kind="calibration"]').click();
+            const onCalibration = { box: field.hidden, note: document.querySelector("#fig-unit-note").textContent };
+            const save = document.querySelector("#save-unit-note").hidden;
+            const original = postFigureOptions;
+            const sent = new Promise((resolve) => {
+              postFigureOptions = async (body) => { await original(body); resolve(body); };
+            });
+            document.querySelector("#fig-annotate").click();
+            const body = await sent;
+            postFigureOptions = original;
+            clearTimeout(app.figureTimer);
+            await loadFigure();
+            const svg = document.querySelector("#figure svg")?.textContent ?? "";
+            return { onQuant, onCalibration, save, body, kept: app.snap.figure_options.annotate,
+                     equation: svg.includes("R² = ") };
+            """
+        )
+        self.assertEqual(state["onQuant"], {"box": True, "note": True})
+        self.assertFalse(state["onCalibration"]["box"])
+        self.assertTrue(
+            state["onCalibration"]["note"].startswith(
+                "Peak A has a calibration but no unit"
+            ),
+            state["onCalibration"],
+        )
+        self.assertFalse(state["save"])
+        self.assertEqual(state["body"], {"annotate": True})
+        self.assertTrue(state["kept"])
+        self.assertTrue(state["equation"])
+
     def test_calibration_reload_waits_for_a_change_in_flight(self) -> None:
         self.load()
         for injection_id, conc in ((IDS[0], 10.0), (IDS[1], 12.0), (IDS[3], 9.0)):

@@ -245,13 +245,24 @@ def build_calibration_rows(payload: dict) -> tuple[list[str], list[list]]:
     return columns, rows + levels
 
 
-def write_concentrations_csv(path: str, payload: dict) -> str:
-    columns, rows = build_concentrations_rows(payload)
+def write_concentrations_csv(
+    path: str, payload: dict, limit_as_text: bool = False
+) -> str:
+    columns, rows = build_concentrations_rows(payload, limit_as_text)
     return _write(path, columns, rows)
 
 
-def build_concentrations_rows(payload: dict) -> tuple[list[str], list[list]]:
-    """포함된 시료 주입마다 1 행. flag 는 표준 범위 밖(below range, above range, < 0)이나 미검출이다.
+def sample_flag(sample: dict) -> str:
+    """Flag text of a calibrated sample: range, < 0 or not detected, and < LOD or < LOQ."""
+    return "; ".join(f for f in (sample.get("flag"), sample.get("limit")) if f)
+
+
+def build_concentrations_rows(
+    payload: dict, limit_as_text: bool = False
+) -> tuple[list[str], list[list]]:
+    """포함된 시료 주입마다 1 행. flag 는 표준 범위 밖(below range, above range, < 0)이나 미검출이고
+    LOD 나 LOQ 아래면 < LOD, < LOQ 가 덧붙는다. limit_as_text 면 그 시료의 concentration 칸에 값 대신
+    < LOD, < LOQ 를 쓴다.
     fit_status 와 fit_warnings 는 검량선 판정을 행마다 되풀이해 파일만 본 사람도 보게 한다."""
     columns = [
         "peak_name",
@@ -276,9 +287,9 @@ def build_concentrations_rows(payload: dict) -> tuple[list[str], list[list]]:
             s["sample_name"],
             s["condition"],
             s["area"],
-            s.get("concentration"),
+            s["limit"] if limit_as_text and s.get("limit") else s.get("concentration"),
             payload["unit"],
-            s.get("flag"),
+            sample_flag(s),
             fit["model"],
             fit["weight"],
             fit.get("status", ""),

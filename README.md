@@ -265,6 +265,18 @@ that reaches half height only at the edge of the peak window.
   `<peak>_concentration_summary.csv`, and is saved in the session. LOD ÷ 2 is a
   concentration, so areas then stay left out; concentrations below 0 are always left
   out.
+- Below LOQ shown as, next to it, sets how a sample concentration under the LOD or LOQ
+  of the fit is reported. Either way its Flag reads `< LOD` or `< LOQ` in the panel and
+  in `<peak>_concentrations.csv`, and the Concentration figure draws it as an open
+  down triangle. Value, flagged (the default) keeps the number; `< LOQ` text puts
+  `< LOD` or `< LOQ` in place of it in the concentration table and
+  `<peak>_concentrations.csv`. Means, statistics and Prism tables keep the value. The
+  choice is saved in the session.
+- Equation and R² in plot, shown with the Calibration kind, writes the model, the
+  fitted equation, R² and n inside the calibration figure, in the preview and the
+  saved files, and is saved in the session.
+- A fitted peak without a unit gets a note next to the figure kinds and above Save:
+  its figures and CSVs then say `concentration units`.
 - Width fixes the final width of every saved figure: 85 mm (one column), 130 mm
   (1.5 column), 180 mm (two columns, the default) or a custom width of 40 to 260 mm.
   Text keeps the style size in points (9 pt tick labels), so a figure placed at that
@@ -313,12 +325,12 @@ For each peak definition `<peak>`:
 | `<peak>_chromatogram.svg`, `.png` | Overlaid chromatograms of the included injections around the window, coloured as set by Traces |
 | `<peak>_quant.svg`, `.png` | Mean peak area per condition with individual injections and the error bars chosen next to the figure kind (SD, SEM or 95 % CI from the t distribution), named above the plot |
 | `<peak>_calibration.svg`, `.png` | Standards and the fitted curve (only when the peak has a calibration) |
-| `<peak>_concentration.svg`, `.png` | Mean calibrated concentration per condition with each sample, the chosen error bars and the unit on the axis; samples outside the standard range are open circles and a dashed line marks the LOQ (only when the peak has a calibration) |
+| `<peak>_concentration.svg`, `.png` | Mean calibrated concentration per condition with each sample, the chosen error bars and the unit on the axis; samples outside the standard range are open circles, samples under the LOD or LOQ open down triangles, and a dashed line marks the LOQ (only when the peak has a calibration) |
 | `<peak>_concentration_summary.csv` | One row per condition: samples, how many have a concentration, how many were not detected (`n_not_detected`) or came out below 0 (`n_below_zero`), how many lie outside the standard range or below the LOQ, mean, SD, SEM and CV of the concentration, with the unit, model, weight, LOQ, fit status and `not_detected_as` (only when the peak has a calibration) |
 | `<peak>_prism.csv` | The areas as a Prism Column table, the same as Copy for Prism: one column per condition in the order and with the display names of the Conditions list, hidden conditions left out, a condition whose injections are all excluded kept as an empty column, one row per replicate |
 | `<peak>_concentration_prism.csv` | The same table of calibrated concentrations (only when the peak has a calibration) |
 | `<peak>_calibration.csv` | One row per standard (`row_type` standard): concentration, area, whether it was used and why not, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ); then one row per level (`row_type` level) with the mean area, the number of standards in the fit in `used`, the mean back-calculated error, `level_n` and `level_rsd_percent` |
-| `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, a flag for areas outside the standard range, below 0 or not detected, and the fit status and warnings of the calibration |
+| `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, a flag for areas outside the standard range, below 0 or not detected and for concentrations under the LOD or LOQ (`< LOD`, `< LOQ`), and the fit status and warnings of the calibration |
 | `<peak>_stats.csv` | One row per tested pair of conditions on the area: method, n and mean of each group, test statistic, p value and mark, and the ANOVA F and p (only with Statistics on) |
 | `<peak>_concentration_stats.csv` | The same on the calibrated concentration (only with Statistics on and a calibration) |
 
@@ -384,10 +396,15 @@ have a concentration and were detected:
   residual standard deviation over the slope (ICH Q2 calibration method). They are not
   the blank-based limits.
 - A calibration needs at least three usable standards at two or more concentrations.
+  When it cannot be fitted the panel names the levels without a point in the fit, for
+  example `Only 1 level has the peak detected (10); 30, 60 and 100 have no detected
+  standard.`, and the disabled Calibration and Concentration buttons repeat it.
 - Each fit gets a status. It is marked Check fit when R² is below 0.99, when a
-  standard back-calculates outside ±15 % of its concentration (±20 % for the
-  lowest standard; FDA 2018 and EMA 2011 bioanalytical method validation), or when
-  LOD or LOQ lies above the top standard. The warnings are shown in the panel and
+  non-zero standard back-calculates outside ±15 % of its concentration (±20 % for the
+  lowest non-zero standard; FDA 2018 and EMA 2011 bioanalytical method validation),
+  when a 0-level standard back-calculates at or above the LOD, or when LOD or LOQ lies
+  above the top standard. A 0 level has no relative error, so it is not counted in the
+  ±15 % check. The warnings are shown in the panel and
   repeated in `<peak>_concentrations.csv`. A negative computed concentration is
   reported as `< 0 (below range)` with no value.
 
