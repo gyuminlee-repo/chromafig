@@ -117,6 +117,14 @@
                 <span class="field__label">Bandwidth (nm)</span>
                 <input id="sig-bw" class="input input--num" type="number" step="any" min="0" disabled>
               </label>
+              <label class="field">
+                <span class="field__label">RT labels</span>
+                <select id="sig-rt-labels" class="input" title="Focused trace labels the trace whose peaks are listed in the Peaks table">
+                  <option value="focused">Focused trace</option>
+                  <option value="all">All traces</option>
+                  <option value="none">None</option>
+                </select>
+              </label>
             </div>
             <div class="signal__actions">
               <button type="button" class="btn" id="sig-colors-reset" title="Give every trace its default colour again">Reset colours</button>
@@ -135,17 +143,17 @@
           <ol class="files" id="sig-saved-files"></ol>
         </div>
 
-        <div class="signal__panels">
+        <div class="signal__panels signal__panels--wrap">
           <div class="panel">
             <div class="panel__head">
               <h3 class="panel__title">Peaks</h3>
               <select id="sig-peaks-target" class="input" aria-label="Injection whose peaks are listed"></select>
             </div>
-            <p class="signal__note">Peak marks and areas come from ChemStation's integration of the recorded signal and are not shown for DAD extracts.</p>
-            <div class="table-wrap table-wrap--panel">
+            <p class="signal__note">Peak marks and areas come from ChemStation's integration of the recorded signal and are not shown for DAD extracts. Click a row to zoom to that peak; Use as peak copies a window around it (RT ± its width at half height) into step 04.</p>
+            <div class="table-wrap table-wrap--panel table-wrap--peaks">
               <table class="grid grid--compact" id="sig-peaks">
                 <thead>
-                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num">Symmetry</th><th class="num">Area %</th><th></th></tr>
+                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num">Symmetry</th><th class="num">Area %</th><th>Definition</th><th></th></tr>
                 </thead>
                 <tbody></tbody>
               </table>
@@ -283,7 +291,21 @@
               <span class="field__label">Filter rows</span>
               <input id="results-filter" class="input" type="search" autocomplete="off" placeholder="Search every cell">
             </label>
+            <label class="field">
+              <span class="field__label">Prism peak</span>
+              <select id="prism-peak" class="input" disabled></select>
+            </label>
+            <label class="field">
+              <span class="field__label">Prism layout</span>
+              <select id="prism-layout" class="input" disabled>
+                <option value="replicates">Replicates in rows</option>
+                <option value="mean">Mean, SD, N</option>
+              </select>
+            </label>
+            <button type="button" class="btn" id="prism-copy" disabled
+                    title="Copy the areas of the chosen peak with one column per condition, for a Prism Column table. Only included injections with the peak detected are copied.">Copy for Prism</button>
           </div>
+          <p class="hint results__note" id="prism-note" aria-live="polite" hidden></p>
           <div class="table-wrap table-wrap--panel results__table-wrap" id="results-table-wrap">
             <table class="grid grid--compact" id="results-table">
               <thead></thead>

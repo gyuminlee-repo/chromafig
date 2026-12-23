@@ -129,6 +129,51 @@ class FigureTests(unittest.TestCase):
         self.assertEqual(len(everything.axes[0].lines), 3)
         self.assertEqual(len(filtered.axes[0].lines), 2)
 
+    def test_reference_traces_are_grey_with_their_own_legend_entry(self):
+        injections = [
+            _injection("a.D", "0"),
+            _injection("s.D", "Std 1"),
+            _injection("b.D", "5"),
+        ]
+        ids = {"a.D", "s.D", "b.D"}
+        plain = figure.chromatogram_overlay(injections, self.definition, {"a.D", "b.D"})
+        fig = figure.chromatogram_overlay(
+            injections, self.definition, ids, {"reference": {"s.D"}}
+        )
+        colors = {
+            line.get_label(): to_hex(line.get_color()) for line in fig.axes[0].lines
+        }
+        self.assertEqual(colors["Std 1"], to_hex("0.6"))
+        # Sample colours do not shift when standards are shown.
+        self.assertEqual(
+            [to_hex(line.get_color()) for line in plain.axes[0].lines],
+            [colors["0"], colors["5"]],
+        )
+        legend = [t.get_text() for t in fig.axes[0].get_legend().get_texts()]
+        self.assertEqual(legend, ["0", "Std 1", "5"])
+
+    def test_several_reference_conditions_get_distinct_greys_and_blanks_dash(self):
+        injections = [
+            _injection("a.D", "0"),
+            _injection("k.D", "blank"),
+            _injection("s.D", "Std 1"),
+            _injection("t.D", "Std 2"),
+        ]
+        fig = figure.chromatogram_overlay(
+            injections,
+            self.definition,
+            {"a.D", "k.D", "s.D", "t.D"},
+            {"reference": {"k.D": "blank", "s.D": "standard", "t.D": "standard"}},
+        )
+        lines = {line.get_label(): line for line in fig.axes[0].lines}
+        greys = [to_hex(lines[c].get_color()) for c in ("blank", "Std 1", "Std 2")]
+        self.assertEqual(len(set(greys)), 3)
+        for grey in greys:
+            r, g, b = (int(grey[i : i + 2], 16) for i in (1, 3, 5))
+            self.assertTrue(r == g == b, grey)
+        self.assertEqual(lines["blank"].get_linestyle(), "--")
+        self.assertEqual(lines["Std 1"].get_linestyle(), "-")
+
     def test_empty_signal_is_skipped_and_legend_has_one_entry_per_condition(self):
         injections = [
             _injection("a.D", "0"),
@@ -160,7 +205,21 @@ class FigureTests(unittest.TestCase):
         ax = figure.quant_bar(rows, "PeakA").axes[0]
         errorbars = [c for c in ax.containers if isinstance(c, ErrorbarContainer)]
         self.assertEqual(len(errorbars), 1)
-        self.assertEqual(ax.get_ylabel(), "Peak area (mAU*s)")
+        self.assertEqual(ax.get_ylabel(), "Peak area (mAU·s)")
+
+    def test_reference_conditions_are_grey_and_keep_sample_colours(self):
+        rows = [_row("0", 3, 0, 100.0, 10.0), _row("Std 1", 1, 0, 50.0, None)]
+        plain = figure.quant_bar(rows[:1], "PeakA").axes[0]
+        ax = figure.quant_bar(rows, "PeakA", options={"reference": {"Std 1"}}).axes[0]
+        bars = [p for c in ax.containers if isinstance(c, BarContainer) for p in c]
+        sample_bar = [
+            p for c in plain.containers if isinstance(c, BarContainer) for p in c
+        ][0]
+        self.assertEqual(to_hex(bars[1].get_facecolor()[:3]), to_hex("0.6"))
+        self.assertEqual(
+            to_hex(bars[0].get_facecolor()[:3]),
+            to_hex(sample_bar.get_facecolor()[:3]),
+        )
 
     def test_zero_detected_draws_no_bar_and_is_annotated(self):
         rows = [_row("0", 3, 0, 100.0, 10.0), _row("5", 0, 3, None, None)]
@@ -334,6 +393,60 @@ class FigureTests(unittest.TestCase):
                 svg = fh.read()
             self.assertIn(">PeakA<", svg)
             self.assertIn("DejaVu Sans", svg)
+
+
+class CalibrationFigureTest(unittest.TestCase):
+    def _payload(self, model, params):
+        return {
+            "peak": "PeakA",
+            "unit": "uM",
+            "fit": {
+                "model": model,
+                "weight": "1/x2",
+                "params": params,
+                "r2": 0.99876,
+                "n": 3,
+                "lo": 1.0,
+                "hi": 3.0,
+            },
+            "curve": {"x": [1.0, 2.0, 3.0], "y": [1.0, 2.0, 3.0]},
+            "standards": [
+                {"used": True, "concentration": c, "area": c} for c in (1.0, 2.0, 3.0)
+            ],
+        }
+
+    def test_no_title_and_no_annotation_by_default(self):
+        ax = figure.calibration_curve(
+            self._payload("linear", {"slope": 2.0, "intercept": -0.5})
+        ).axes[0]
+        self.assertEqual(ax.get_title(), "")
+        self.assertEqual(ax.get_title(loc="left"), "")
+        self.assertEqual(len(ax.texts), 0)
+        self.assertEqual(ax.get_ylabel(), "Peak area (mAU·s)")
+
+    def test_annotation_has_model_equation_r2_and_n(self):
+        for model, params, equation in (
+            ("linear", {"slope": 2.0, "intercept": -0.5}, "y = 2x − 0.5"),
+            ("origin", {"slope": 1.25}, "y = 1.25x"),
+            ("power", {"a": 3.0, "b": 0.95}, "y = 3x$^{0.95}$"),
+        ):
+            with self.subTest(model=model):
+                fig = figure.calibration_curve(
+                    self._payload(model, params), {"annotate": True}
+                )
+                ax = fig.axes[0]
+                self.assertEqual(ax.get_title(loc="left"), "")
+                lines = ax.texts[0].get_text().split("\n")
+                self.assertIn("weight 1/x²", lines[0])
+                self.assertEqual(lines[1], equation)
+                self.assertEqual(lines[2], "R² = 0.9988, n = 3")
+                _draw(fig)
+
+    def test_quant_and_calibration_spell_the_area_unit_the_same(self):
+        quant = figure.quant_bar([_row("0", 1, 0, 1.0, None)], "PeakA").axes[0]
+        calib = figure.calibration_curve(self._payload("origin", {"slope": 1.0}))
+        self.assertEqual(quant.get_ylabel(), calib.axes[0].get_ylabel())
+        self.assertNotIn("*", quant.get_ylabel())
 
 
 if __name__ == "__main__":

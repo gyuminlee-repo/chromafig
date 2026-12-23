@@ -91,6 +91,51 @@ class Plan(unittest.TestCase):
         self.assertEqual(report["unmatched_rows"], ["099"])
         self.assertEqual(report["not_in_file"], ["001-P1-A1-S1.D"])
 
+    def test_key_by_original_sample_name(self) -> None:
+        names = {
+            "001-P1-A1-S1.D": "S1",
+            "002-P1-A2-S2.D": "#12",
+            "007-P1-B1-R1.D": "Blank",
+        }
+        columns, rows = read_table("sample_name,label\ns1,one\n#12,twelve\nBLANK,b\n")
+        guess = guess_mapping(columns)
+        self.assertEqual(guess["key"], "sample_name")
+        self.assertEqual(guess["sample_name"], ["label"])
+        updates, report = plan(columns, rows, guess, IDS, VIALS, names)
+        self.assertEqual(
+            {i: u["sample_name"] for i, u in updates.items()},
+            {
+                "001-P1-A1-S1.D": "one",
+                "002-P1-A2-S2.D": "twelve",
+                "007-P1-B1-R1.D": "b",
+            },
+        )
+        self.assertEqual(report["unmatched_rows"], [])
+        # Without the sequence names nothing matches.
+        with self.assertRaisesRegex(MapError, "No row"):
+            plan(columns, rows, guess, IDS, VIALS)
+
+    def test_sample_name_is_the_last_match_target(self) -> None:
+        # A vial that is also another injection's sample name goes to the vial.
+        names = {i: "" for i in IDS} | {"007-P1-B1-R1.D": "P1-A1"}
+        columns, rows = read_table("name,label\nP1-A1,x\n")
+        updates, _ = plan(columns, rows, guess_mapping(columns), IDS, VIALS, names)
+        self.assertEqual(set(updates), {"001-P1-A1-S1.D"})
+        self.assertEqual(guess_mapping(columns)["key"], "name")
+
+    def test_ambiguous_sample_name_is_refused(self) -> None:
+        names = {"001-P1-A1-S1.D": "Blank", "002-P1-A2-S2.D": "blank"}
+        columns, rows = read_table("name,label\nBlank,b\n")
+        with self.assertRaisesRegex(MapError, "matches 2 injections"):
+            plan(
+                columns,
+                rows,
+                {"key": "name", "sample_name": ["label"]},
+                IDS,
+                VIALS,
+                names,
+            )
+
     def test_unicode_digits_and_negative_zero(self) -> None:
         columns, rows = read_table("seq,n,c\n\u00b2,x,1\n1,a,-0\n")
         updates, report = plan(

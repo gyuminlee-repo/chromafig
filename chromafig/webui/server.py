@@ -427,8 +427,10 @@ class AppState:
         columns, rows = self._map_table(text)
         ids = [inj.injection_id for inj in self.injections]
         vials = {inj.injection_id: inj.vial for inj in self.injections}
+        # Sample names as the sequence table has them, not as edited since.
+        names = {inj.injection_id: inj.sample_name for inj in self.injections}
         try:
-            updates, report = samplemap.plan(columns, rows, mapping, ids, vials)
+            updates, report = samplemap.plan(columns, rows, mapping, ids, vials, names)
         except samplemap.MapError as exc:
             raise ApiError(str(exc)) from exc
         for injection_id, update in updates.items():
@@ -781,30 +783,64 @@ class AppState:
             "definitions": report,
         }
 
-    def build_figure(self, kind: str, peak_name: str):
+    def figure_set(self, show_standards: bool) -> tuple[list[str], dict[str, str]]:
+        """Injections a chromatogram or quant figure draws, and the role of each standard
+        and blank among them. Only samples by default; show_standards adds standards and
+        blanks, which the figures draw in grey."""
+        included = self.included()
+        if not show_standards:
+            return [i for i in included if self.edits[i].role == "sample"], {}
+        return included, {
+            i: self.edits[i].role for i in included if self.edits[i].role != "sample"
+        }
+
+    def chromatogram_figure(
+        self, views: list[Injection], definition: PeakDefinition, show_standards: bool
+    ):
+        drawn, reference = self.figure_set(show_standards)
+        return figure.chromatogram_overlay(
+            views, definition, drawn, {"reference": reference}
+        )
+
+    def quant_figure(
+        self, views: list[Injection], definition: PeakDefinition, show_standards: bool
+    ):
+        drawn, reference = self.figure_set(show_standards)
+        wanted = set(drawn)
+        hits = [
+            h for h in peaks.select(views, [definition]) if h.injection_id in wanted
+        ]
+        rows = _drop_unassigned(peaks.summarize(hits, views, drawn))
+        # A condition is grey only when no sample shares it.
+        sample_conditions = {
+            self.edits[i].condition for i in drawn if i not in reference
+        }
+        grey = {self.edits[i].condition for i in reference} - sample_conditions
+        return figure.quant_bar(rows, definition.name, hits, views, {"reference": grey})
+
+    def build_figure(
+        self,
+        kind: str,
+        peak_name: str,
+        show_standards: bool = False,
+        annotate: bool = False,
+    ):
         """Build a matplotlib Figure. Call inside _styled() so the style applies."""
         self.require_open()
         if kind == "calibration":
             payload = self.calibration_of(peak_name)
             if payload["fit"] is None:
                 raise ApiError(payload["error"])
-            return figure.calibration_curve(payload)
+            return figure.calibration_curve(payload, {"annotate": annotate})
         if kind not in FIGURE_KINDS:
             raise ApiError(
                 f"kind must be one of {', '.join((*FIGURE_KINDS, 'calibration'))}."
             )
         definition = self.definition(peak_name)
         views = self.views()
-        included = self.included()
         if kind == "chromatogram":
-            return figure.chromatogram_overlay(views, definition, included)
-        hits = [
-            h
-            for h in peaks.select(views, [definition])
-            if h.injection_id in set(included)
-        ]
-        rows = _drop_unassigned(peaks.summarize(hits, views, included))
-        return figure.quant_bar(rows, definition.name, hits, views)
+            return self.chromatogram_figure(views, definition, show_standards)
+        return self.quant_figure(views, definition, show_standards)
 
     def results(self) -> dict:
         self.require_open()
@@ -837,7 +873,13 @@ class AppState:
             ),
         )
 
-    def save(self, output_dir: object, overwrite: bool) -> list[str]:
+    def save(
+        self,
+        output_dir: object,
+        overwrite: bool,
+        show_standards: bool = False,
+        annotate: bool = False,
+    ) -> list[str]:
         seq_dir = self.require_open()
         out = self._output_dir(output_dir)
         if not self.definitions:
@@ -865,20 +907,14 @@ class AppState:
         included = self.included()
         hits = self.hits(views)
         summary = _drop_unassigned(peaks.summarize(hits, views, included))
-        included_set = set(included)
         with _writing(out):
             out.mkdir(parents=True, exist_ok=True)
             written: list[str] = []
             with _styled():
                 for d in self.definitions:
-                    fig = figure.chromatogram_overlay(views, d, included)
+                    fig = self.chromatogram_figure(views, d, show_standards)
                     written += figure.save(fig, out, f"{d.name}_chromatogram")
-                    mine = [
-                        h
-                        for h in hits
-                        if h.peak_name == d.name and h.injection_id in included_set
-                    ]
-                    fig = figure.quant_bar(summary, d.name, mine, views)
+                    fig = self.quant_figure(views, d, show_standards)
                     written += figure.save(fig, out, f"{d.name}_quant")
             wavelength = next(
                 (i.wavelength_nm for i in views if i.wavelength_nm is not None), None
@@ -897,7 +933,9 @@ class AppState:
             for c in calibrated:
                 with _styled():
                     written += figure.save(
-                        figure.calibration_curve(c), out, f"{c['peak']}_calibration"
+                        figure.calibration_curve(c, {"annotate": annotate}),
+                        out,
+                        f"{c['peak']}_calibration",
                     )
                 written.append(
                     export.write_calibration_csv(
@@ -954,6 +992,11 @@ class AppState:
             "statistics": {"enabled": False},
             "output_dir": output_dir,
         }
+
+
+def _flag(value: str) -> bool:
+    """Query-string switch: 1, true, yes or on."""
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _drop_unassigned(rows: list[dict]) -> list[dict]:
@@ -1160,9 +1203,15 @@ class _styled:
         return False
 
 
-def render_svg(state: AppState, kind: str, peak_name: str) -> bytes:
+def render_svg(
+    state: AppState,
+    kind: str,
+    peak_name: str,
+    show_standards: bool = False,
+    annotate: bool = False,
+) -> bytes:
     with state.lock, _styled():
-        fig = state.build_figure(kind, peak_name)
+        fig = state.build_figure(kind, peak_name, show_standards, annotate)
         buf = io.BytesIO()
         with matplotlib.rc_context({"svg.fonttype": "none"}):
             fig.savefig(buf, format="svg")
@@ -1241,9 +1290,14 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(url.query)
                 kind = query.get("kind", [""])[0]
                 peak = query.get("peak", [""])[0]
-                self._send(
-                    HTTPStatus.OK, render_svg(state, kind, peak), "image/svg+xml"
+                svg = render_svg(
+                    state,
+                    kind,
+                    peak,
+                    _flag(query.get("show_standards", [""])[0]),
+                    _flag(query.get("annotate", [""])[0]),
                 )
+                self._send(HTTPStatus.OK, svg, "image/svg+xml")
                 return
             if route == ("GET", "/api/calibration"):
                 query = {k: v[0] for k, v in parse_qs(url.query).items()}
@@ -1324,7 +1378,10 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     elif url.path == "/api/save":
                         files = state.save(
-                            body.get("output_dir"), bool(body.get("overwrite"))
+                            body.get("output_dir"),
+                            bool(body.get("overwrite")),
+                            bool(body.get("show_standards")),
+                            bool(body.get("annotate")),
                         )
                         self._json(HTTPStatus.OK, {"files": files})
                     elif url.path == "/api/view-figure":

@@ -1,0 +1,534 @@
+"""Behaviour of the page itself: headless Chrome loads the page from a test server and drives
+app.js through the DevTools protocol on a pipe (no extra Python package).
+
+Needs a Chrome or Chromium binary: CHROMAFIG_CHROME, chromium or google-chrome on PATH, or the
+Playwright browser cache. Without one, or on Windows (no posix_spawn), the tests are skipped.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import glob
+import json
+import os
+import select
+import shutil
+import signal
+import tempfile
+import time
+import unittest
+
+from tests.test_webui import IDS, ServerCase
+
+ANSWER_TIMEOUT_S = 30.0
+
+
+def chrome_path() -> str | None:
+    path = os.environ.get("CHROMAFIG_CHROME")
+    if path:
+        return path
+    for name in (
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+    ):
+        found = shutil.which(name)
+        if found:
+            return found
+    cached = sorted(
+        glob.glob(
+            os.path.expanduser(
+                "~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome"
+            )
+        )
+    )
+    return cached[-1] if cached else None
+
+
+class ChromeGone(RuntimeError):
+    pass
+
+
+class Chrome:
+    """One headless Chrome; commands go to fd 3 and replies come from fd 4, NUL-terminated JSON."""
+
+    def __init__(self, path: str) -> None:
+        self.profile = tempfile.mkdtemp(prefix="chromafig_chrome_")
+        self._id = 0
+        self._buffer = b""
+        self._events: list[dict] = []
+        child_in, self._to_chrome = os.pipe()
+        self._from_chrome, child_out = os.pipe()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        # Lift the child's ends above 3 and 4 so the dup2 below never overwrites one with the other.
+        high = [
+            fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
+            for fd in (child_in, child_out, devnull)
+        ]
+        for fd in (child_in, child_out, devnull):
+            os.close(fd)
+        args = [
+            path,
+            "--headless=new",
+            "--remote-debugging-pipe",
+            "--no-sandbox",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--window-size=1280,900",
+            f"--user-data-dir={self.profile}",
+            "about:blank",
+        ]
+        try:
+            self.pid = os.posix_spawn(
+                path,
+                args,
+                os.environ,
+                file_actions=[
+                    (os.POSIX_SPAWN_DUP2, high[0], 3),
+                    (os.POSIX_SPAWN_DUP2, high[1], 4),
+                    (os.POSIX_SPAWN_DUP2, high[2], 1),
+                    (os.POSIX_SPAWN_DUP2, high[2], 2),
+                ],
+            )
+        finally:
+            for fd in high:
+                os.close(fd)
+
+    def _read(self) -> dict:
+        deadline = time.monotonic() + ANSWER_TIMEOUT_S
+        while b"\0" not in self._buffer:
+            left = deadline - time.monotonic()
+            ready, _, _ = select.select([self._from_chrome], [], [], max(0.0, left))
+            if not ready:
+                raise AssertionError(
+                    f"Chrome did not answer within {ANSWER_TIMEOUT_S} s"
+                )
+            chunk = os.read(self._from_chrome, 1 << 16)
+            if not chunk:
+                raise ChromeGone("Chrome closed the DevTools pipe")
+            self._buffer += chunk
+        raw, _, self._buffer = self._buffer.partition(b"\0")
+        return json.loads(raw)
+
+    def send(
+        self, method: str, params: dict | None = None, session: str | None = None
+    ) -> dict:
+        self._id += 1
+        message = {"id": self._id, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        data = json.dumps(message).encode("utf-8") + b"\0"
+        while data:
+            data = data[os.write(self._to_chrome, data) :]
+        while True:
+            reply = self._read()
+            if reply.get("id") == self._id:
+                if "error" in reply:
+                    raise AssertionError(f"{method}: {reply['error']}")
+                return reply["result"]
+            self._events.append(reply)
+
+    def wait_event(self, method: str, session: str) -> dict:
+        while True:
+            for i, event in enumerate(self._events):
+                if event.get("method") == method and event.get("sessionId") == session:
+                    return self._events.pop(i)
+            self._events.append(self._read())
+
+    def open_page(self) -> str:
+        target = self.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+        session = self.send(
+            "Target.attachToTarget", {"targetId": target, "flatten": True}
+        )["sessionId"]
+        self.send("Page.enable", session=session)
+        return session
+
+    def navigate(self, session: str, url: str) -> None:
+        self._events.clear()
+        self.send("Page.navigate", {"url": url}, session)
+        self.wait_event("Page.loadEventFired", session)
+
+    def run(self, session: str, body: str):
+        """Run body inside an async function on the page and return its JSON value."""
+        result = self.send(
+            "Runtime.evaluate",
+            {
+                "expression": f"(async () => {{\n{body}\n}})()",
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+            session,
+        )
+        if "exceptionDetails" in result:
+            details = result["exceptionDetails"]
+            raise AssertionError(
+                details.get("exception", {}).get("description") or details.get("text")
+            )
+        return result["result"].get("value")
+
+    def close(self) -> None:
+        try:
+            self.send("Browser.close")
+            while True:
+                self._read()
+        except (ChromeGone, AssertionError, OSError):
+            pass
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(self.pid, 0)
+        os.close(self._to_chrome)
+        os.close(self._from_chrome)
+        shutil.rmtree(self.profile, ignore_errors=True)
+
+
+# Calls the page's draw hook with a spy on fillText and resolves with the texts it wrote, sorted.
+LABELS_IN = """
+const labelsIn = async (mode) => {
+  sig.rtLabels = mode;
+  const texts = [];
+  const fill = CanvasRenderingContext2D.prototype.fillText;
+  const marks = drawPeakMarks;
+  let done;
+  const drawn = new Promise((resolve) => { done = resolve; });
+  drawPeakMarks = (u) => {
+    CanvasRenderingContext2D.prototype.fillText = function (text, ...rest) {
+      texts.push(text);
+      return fill.call(this, text, ...rest);
+    };
+    try { marks(u); } finally { CanvasRenderingContext2D.prototype.fillText = fill; done(); }
+  };
+  try { drawSignal(); await drawn; } finally { drawPeakMarks = marks; }
+  return texts.sort();
+};
+"""
+
+# uPlot applies setScale in a microtask; this resolves after it.
+SETTLE = "const settle = () => new Promise((resolve) => queueMicrotask(resolve));"
+
+
+@unittest.skipUnless(
+    hasattr(os, "posix_spawn") and chrome_path(),
+    "needs Chrome or Chromium and posix_spawn",
+)
+class PageTest(ServerCase):
+    chrome: Chrome
+    page: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        path = chrome_path()
+        assert path is not None
+        cls.chrome = Chrome(path)
+        try:
+            cls.page = cls.chrome.open_page()
+        except ChromeGone as err:
+            cls.chrome.close()
+            raise unittest.SkipTest(f"Chrome did not start: {err}") from err
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.chrome.close()
+        super().tearDownClass()
+
+    def load(self) -> None:
+        """Open the sequence with one peak (Peak A, 1.9 to 2.1 min) and show it in the page."""
+        self.open_and_define()
+        self.chrome.navigate(self.page, self.server.url)
+        # The same call the page makes at start-up, awaited so the table exists before the test acts.
+        self.js("render(await api('GET', '/api/injections'));")
+
+    def js(self, body: str):
+        return self.chrome.run(self.page, body)
+
+    def injection(self, injection_id: str) -> dict:
+        rows = self.call("GET", "/api/injections")["injections"]
+        return next(row for row in rows if row["injection_id"] == injection_id)
+
+    def test_layout_buttons_leave_the_figure_kind_alone(self) -> None:
+        self.load()
+        state = self.js(
+            """
+            const pressed = () => Object.fromEntries(
+              [...document.querySelectorAll("[data-layout], [data-kind]")]
+                .map((b) => [b.dataset.layout ?? b.dataset.kind, b.getAttribute("aria-pressed")]));
+            document.querySelector('[data-layout="stack"]').click();
+            const afterStack = { kind: app.view.kind, pressed: pressed() };
+            document.querySelector('[data-kind="quant"]').click();
+            const afterQuant = { kind: app.view.kind, pressed: pressed(), layout: sig.layout };
+            clearTimeout(app.figureTimer);
+            await loadFigure();
+            return { afterStack, afterQuant,
+                     svg: Boolean(document.querySelector("#figure svg")),
+                     message: document.querySelector("#figure .viewer__empty")?.textContent ?? null };
+            """
+        )
+        self.assertEqual(state["afterStack"]["kind"], "chromatogram")
+        self.assertEqual(
+            state["afterStack"]["pressed"],
+            {
+                "overlay": "false",
+                "stack": "true",
+                "chromatogram": "true",
+                "quant": "false",
+            },
+        )
+        self.assertEqual(state["afterQuant"]["kind"], "quant")
+        self.assertEqual(state["afterQuant"]["layout"], "stack")
+        self.assertEqual(
+            state["afterQuant"]["pressed"],
+            {
+                "overlay": "false",
+                "stack": "true",
+                "chromatogram": "false",
+                "quant": "true",
+            },
+        )
+        self.assertTrue(state["svg"], state["message"])
+
+    def test_concentration_text_is_parsed_without_guessing(self) -> None:
+        self.load()
+        parsed = self.js(
+            """
+            const texts = ["2.5", " 0.5 ", ".5", "1e-3", "", "0,5", "2,5", "1,000", "0,2.5",
+                           "abc", "-3", "1e999"];
+            return Object.fromEntries(texts.map((t) => [t, parseConcentration(t)]));
+            """
+        )
+        self.assertEqual(parsed["2.5"], {"value": 2.5})
+        self.assertEqual(parsed[" 0.5 "], {"value": 0.5})
+        self.assertEqual(parsed[".5"], {"value": 0.5})
+        self.assertEqual(parsed["1e-3"], {"value": 0.001})
+        self.assertEqual(parsed[""], {"value": None})
+        for text in ("0,5", "2,5", "1,000", "0,2.5", "abc", "-3", "1e999"):
+            self.assertNotIn("value", parsed[text], text)
+            self.assertIn(text, parsed[text]["error"])
+        self.assertIn("Type 2.5 ", parsed["2,5"]["error"])
+        self.assertIn("1.000", parsed["1,000"]["error"])
+        self.assertIn("1000", parsed["1,000"]["error"])
+        self.assertIn("0 or more", parsed["-3"]["error"])
+
+    def test_bad_concentration_text_keeps_the_stored_value(self) -> None:
+        self.load()
+        self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "concentration", "value": 2.5},
+        )
+        self.js("render(await api('GET', '/api/injections'));")
+        state = self.js(
+            f"""
+            const id = {json.dumps(IDS[0])};
+            const input = app.rows.get(id).querySelector('[data-field="concentration"]');
+            const typeIn = (text) => {{
+              input.value = text;
+              input.dispatchEvent(new Event("change"));
+              return {{ shown: input.value, error: document.querySelector("#error").textContent }};
+            }};
+            const letters = typeIn("abc");
+            const comma = typeIn("0,5");
+            return {{ type: input.type, inputMode: input.inputMode, letters, comma }};
+            """
+        )
+        self.assertEqual(state["type"], "text")
+        self.assertEqual(state["inputMode"], "decimal")
+        for case in ("letters", "comma"):
+            self.assertEqual(state[case]["shown"], "2.5")
+            self.assertIn(IDS[0], state[case]["error"])
+            self.assertIn("2.5 is kept", state[case]["error"])
+        self.assertEqual(self.injection(IDS[0])["concentration"], 2.5)
+
+        self.js(
+            f"""
+            const id = {json.dumps(IDS[0])};
+            const input = app.rows.get(id).querySelector('[data-field="concentration"]');
+            input.value = "0.5";
+            await editConcentration(id, input);
+            """
+        )
+        self.assertEqual(self.injection(IDS[0])["concentration"], 0.5)
+
+    def test_rt_labels_follow_the_menu_and_never_overlap(self) -> None:
+        # Peaks at 2.000 (001), 2.017 (002) and 1.983 (004) min sit on top of each other;
+        # 003 has its peak at 4.000 min.
+        self.load()
+        labels = self.js(
+            LABELS_IN
+            + f"""
+            sig.checked = new Set({json.dumps(list(IDS))});
+            focusInjection({json.dumps(IDS[0])});
+            clearTimeout(sig.timer);
+            await loadSignal();
+            return {{ menu: document.querySelector("#sig-rt-labels").value,
+                     focused: await labelsIn("focused"),
+                     all: await labelsIn("all"),
+                     none: await labelsIn("none") }};
+            """
+        )
+        self.assertEqual(labels["menu"], "focused")
+        self.assertEqual(labels["focused"], ["2.000"])
+        self.assertEqual(labels["all"], ["2.000", "4.000"])
+        self.assertEqual(labels["none"], [])
+
+    def test_peak_row_zooms_marks_and_fills_the_window(self) -> None:
+        self.load()
+        state = self.js(
+            SETTLE
+            + f"""
+            const id = {json.dumps(IDS[0])};
+            focusInjection(id);
+            clearTimeout(sig.timer);
+            await loadSignal();
+            const full = [sig.plot.scales.x.min, sig.plot.scales.x.max];
+            document.querySelector("#sig-peaks tbody tr td:nth-child(2)").click();
+            await settle();
+            const peak = sig.peakCache.get(id).peaks[0];
+            const row = document.querySelector("#sig-peaks tbody tr");
+            [...row.querySelectorAll("button")].find((b) => b.textContent === "Use as peak").click();
+            return {{ full, zoom: [sig.plot.scales.x.min, sig.plot.scales.x.max],
+                     start: peak.start, end: peak.end, rt: peak.rt, width: peak.width,
+                     index: peak.index, picked: sig.picked,
+                     marked: row.classList.contains("is-focused"),
+                     definition: row.querySelector(".peak-defs").textContent,
+                     lo: document.querySelector("#peak-lo").value,
+                     hi: document.querySelector("#peak-hi").value,
+                     active: document.activeElement.id }};
+            """
+        )
+        # The fixture peak: RT 2.000 min, start and end 1.917 and 2.083 min, width 0.050 min, so
+        # the peak span is RT ± width = 1.95 to 2.05 min.
+        lo = max(state["start"], state["rt"] - state["width"])
+        hi = min(state["end"], state["rt"] + state["width"])
+        self.assertLess(state["zoom"][0], lo)
+        self.assertGreater(state["zoom"][1], hi)
+        self.assertLess(
+            state["zoom"][1] - state["zoom"][0],
+            (state["full"][1] - state["full"][0]) / 4,
+        )
+        self.assertEqual(state["picked"], {"id": IDS[0], "index": state["index"]})
+        self.assertTrue(state["marked"])
+        self.assertEqual(state["definition"], "Peak A")
+        self.assertEqual((state["lo"], state["hi"]), ("1.95", "2.05"))
+        self.assertEqual(state["active"], "peak-name")
+
+    def test_peak_span_stays_on_the_peak_when_the_baseline_spans_a_cluster(
+        self,
+    ) -> None:
+        # ChemStation start and end follow a valley-to-valley baseline across several peaks.
+        self.load()
+        bounds = self.js(
+            """
+            return [
+              peakBounds({ rt: 4.829, width: 0.181, start: 2.605, end: 5.302 }),
+              peakBounds({ rt: 2.0, width: 0.2, start: 1.95, end: 2.1 }),
+              peakBounds({ rt: 2.0, width: null, start: 1.9, end: 2.1 }),
+              peakBounds({ rt: 2.0, width: null, start: null, end: null }),
+            ];
+            """
+        )
+        self.assertAlmostEqual(bounds[0][0], 4.648)
+        self.assertAlmostEqual(bounds[0][1], 5.010)
+        self.assertEqual(bounds[1], [1.95, 2.1])
+        self.assertEqual(bounds[2], [1.9, 2.1])
+        self.assertIsNone(bounds[3])
+
+    def test_peak_table_shows_every_row_without_an_inner_scroll(self) -> None:
+        self.load()
+        size = self.js(
+            f"""
+            const id = {json.dumps(IDS[0])};
+            focusInjection(id);
+            clearTimeout(sig.timer);
+            await loadSignal();
+            const data = sig.peakCache.get(id);
+            const many = Array.from({{ length: 20 }}, (_, i) =>
+              ({{ ...data.peaks[0], index: 100 + i, rt: 0.2 + i * 0.25 }}));
+            sig.peakCache.set(id, {{ ...data, peaks: many }});
+            renderPeaks();
+            const wrap = document.querySelector("#sig-peaks").closest(".table-wrap");
+            return {{ rows: document.querySelectorAll("#sig-peaks tbody tr").length,
+                     scroll: wrap.scrollHeight, client: wrap.clientHeight,
+                     scrollWidth: wrap.scrollWidth, clientWidth: wrap.clientWidth }};
+            """
+        )
+        self.assertEqual(size["rows"], 20)
+        self.assertLessEqual(size["scroll"], size["client"])
+        self.assertLessEqual(size["scrollWidth"], size["clientWidth"])
+
+    def test_copy_table_uses_the_displayed_precision(self) -> None:
+        self.load()
+        self.server.state.injections[0].peaks[0].area = 1500.0335693359375
+        text = self.js(
+            """
+            await loadResults();
+            app.results.tab = "peaks";
+            renderResults(app.results.data);
+            return resultsTableText(currentResultTable());
+            """
+        )
+        rows = [line.split("\t") for line in text.split("\n")]
+        area = rows[0].index("area")
+        self.assertEqual(rows[1][area], "1500")
+        self.assertNotIn("1500.03", text)
+
+    def test_copy_for_prism_puts_one_condition_per_column(self) -> None:
+        # Peak A: 001 and 002 (trp 0) areas 100 and 120; 003 (trp 5) not detected; 004 no condition.
+        self.load()
+        state = self.js(
+            """
+            let copied = null;
+            writeClipboard = async (text) => { copied = text; };
+            await loadResults();
+            const button = document.querySelector("#prism-copy");
+            await copyForPrism(button);
+            const replicates = copied;
+            document.querySelector("#prism-layout").value = "mean";
+            await copyForPrism(button);
+            return { peak: document.querySelector("#prism-peak").value, replicates, mean: copied,
+                     note: document.querySelector("#prism-note").textContent,
+                     button: button.textContent };
+            """
+        )
+        self.assertEqual(state["peak"], "Peak A")
+        self.assertEqual(state["replicates"], "trp 0\ttrp 5\n100.0\t\n120.0\t")
+        self.assertEqual(
+            state["mean"], "\ttrp 0\ttrp 5\nMean\t110.0\t\nSD\t14.14\t\nN\t2\t0"
+        )
+        self.assertEqual(state["button"], "Copied")
+        self.assertIn("2 conditions, 2 replicates each.", state["note"])
+        self.assertIn("1 condition has no detected peak", state["note"])
+        self.assertIn("1 not detected", state["note"])
+        self.assertIn("1 without a condition", state["note"])
+
+        summary = self.call("GET", "/api/results")["summary"]
+        at = {name: i for i, name in enumerate(summary["columns"])}
+        trp0 = next(row for row in summary["rows"] if row[at["condition"]] == "trp 0")
+        self.assertAlmostEqual(trp0[at["mean_area"]], 110.0, places=3)
+        self.assertAlmostEqual(trp0[at["sd_area"]], 14.142, places=3)
+
+        self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[1], "field": "include", "value": False},
+        )
+        state = self.js(
+            """
+            let copied = null;
+            writeClipboard = async (text) => { copied = text; };
+            render(await api("GET", "/api/injections"));
+            await loadResults();
+            document.querySelector("#prism-layout").value = "replicates";
+            await copyForPrism(document.querySelector("#prism-copy"));
+            return { copied, note: document.querySelector("#prism-note").textContent };
+            """
+        )
+        self.assertEqual(state["copied"], "trp 0\ttrp 5\n100.0\t")
+        self.assertIn("1 excluded", state["note"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -84,9 +84,11 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    goes into which field, and several columns can be joined into one condition. A
    chosen column replaces the value and an empty name, condition or concentration
    cell clears it. If any row has a problem, nothing is changed.
-3. Define one or more peaks: drag a window on the overlaid chromatogram, or type the
-   start and end times, and give each peak a name.
-4. Preview the figures and choose calibration settings.
+3. Look at the signals in the Signal viewer (see below): overlay or stack injections,
+   zoom, read the ChemStation peak table and check DAD spectra.
+4. Define one or more peaks: drag a window on the overlaid chromatogram, or type the
+   start and end times, and give each peak a name. Preview the figures and choose
+   calibration settings in the same step.
 5. Review the live Results tables for peaks, condition summaries and calibrated concentrations. Filter rows, sort columns or copy a table into Excel or Prism without saving files.
 6. Save the figures, CSV tables and session when the review is finished.
 
@@ -106,9 +108,13 @@ The chromatogram panel works like the ChemStation signal view.
   and drop lines at the peak start and end) use the same colour.
 - The key above the plot shows the part of the ChemStation header that every trace
   shares once, for example `DAD1 A, Sig=280,4 Ref=off  ·  sequence`, then one chip per
-  trace with its colour, injection number and sample name. Hover a chip for the full
-  header. Click the colour square of a chip to change the colour of that trace; saved figures
-  use the same colours. Reset colours returns to the defaults.
+  trace with its colour, the sequence number from its .D name and its label. The label
+  is the condition, or the sample name when there is no condition; when several drawn
+  traces share a label, ` #N` is added, where N is the position of the injection in the
+  sequence table, not the sample name. Hover a chip for the full header. Click the
+  colour square of a chip to change the colour of that trace. Save this view uses
+  the same colours; the per-peak chromatogram and quantification figures saved in
+  step 06 are still coloured by condition. Reset colours returns to the defaults.
 - The peak table lists one drawn injection at a time; pick it from the menu above the
   table. It includes the ChemStation peak Type (BB, BV, VV, VB).
 - Drag a box to zoom, use the mouse wheel to zoom in and out, and double-click to
@@ -198,8 +204,8 @@ opening the folder.
   the AIA export. chromafig does not re-integrate the signal or recompute areas.
 - Version 1 supports a single detection wavelength per sequence. A sequence whose
   injections use different wavelengths is rejected.
-- Calibration curves and concentration conversion, significance testing, and a
-  command line interface for batch use are planned for a later version.
+- Significance testing and a command line interface for batch use are planned for a
+  later version.
 
 ## Development
 

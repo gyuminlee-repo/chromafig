@@ -32,6 +32,10 @@ _QUANT_WIDTH_PER_CONDITION_IN = 0.95
 _QUANT_EXTRA_WIDTH_IN = 2.0
 _QUANT_TICK_ROTATION_DEG = 30
 _ERROR_KINDS = {"sd": "sd_area", "sem": "sem_area"}
+# Standards and blanks shown next to samples are drawn in this grey so they never read
+# as one more sample condition.
+_REFERENCE_COLOR = "0.6"
+AREA_LABEL = "Peak area (mAU·s)"
 
 
 def apply_style(path: str | os.PathLike | None = None) -> None:
@@ -46,6 +50,15 @@ def _condition_colors(conditions: Sequence[str]) -> dict[str, str]:
     return {c: cycle[i % len(cycle)] for i, c in enumerate(conditions)}
 
 
+def _reference_greys(conditions: Sequence[str]) -> dict[str, str]:
+    """One grey per standard or blank condition, dark to light, so the legend tells them
+    apart; a single condition gets the plain reference grey."""
+    if len(conditions) == 1:
+        return {conditions[0]: _REFERENCE_COLOR}
+    shades = np.linspace(0.2, 0.7, len(conditions))
+    return {c: f"{g:.2f}" for c, g in zip(conditions, shades)}
+
+
 def chromatogram_overlay(
     injections: Sequence[Injection],
     definition: PeakDefinition,
@@ -55,9 +68,16 @@ def chromatogram_overlay(
     """Overlay the signal of every included injection around one peak window.
 
     options['margin'] (min, default 0.25) widens the x range on both sides.
+    options['reference'] maps injection ids of standards and blanks to their role (a set
+    means standards). They are drawn in grey, one shade per condition and dashed for
+    blanks, and take no colour from the sample palette.
     """
     options = options or {}
     margin = float(options.get("margin", _DEFAULT_MARGIN_MIN))
+    given = options.get("reference", ())
+    reference = (
+        dict(given) if isinstance(given, dict) else dict.fromkeys(given, "standard")
+    )
     included = set(include)
     x_lo, x_hi = definition.lo - margin, definition.hi + margin
 
@@ -67,20 +87,42 @@ def chromatogram_overlay(
         if inj.injection_id in included and inj.condition and len(inj.signal) > 0
     ]
     conditions = list(dict.fromkeys(inj.condition for inj in traces))
-    colors = _condition_colors(conditions)
+    colors = _condition_colors(
+        list(
+            dict.fromkeys(
+                inj.condition for inj in traces if inj.injection_id not in reference
+            )
+        )
+    )
 
     longest = max((len(c) for c in conditions), default=0)
     width = _OVERLAY_BASE_WIDTH_IN + _OVERLAY_WIDTH_PER_LABEL_CHAR_IN * longest
     fig = Figure(figsize=(width, _FIG_HEIGHT_IN), layout="constrained")
     ax = fig.add_subplot()
-    labelled: set[str] = set()
+    greys = _reference_greys(
+        list(
+            dict.fromkeys(
+                inj.condition for inj in traces if inj.injection_id in reference
+            )
+        )
+    )
+    labelled: set[tuple[str, bool]] = set()
     y_in_view: list[np.ndarray] = []
     for inj in traces:
         time = np.asarray(inj.time, dtype=float)
         signal = np.asarray(inj.signal, dtype=float)
-        label = inj.condition if inj.condition not in labelled else "_nolegend_"
-        labelled.add(inj.condition)
-        ax.plot(time, signal, color=colors[inj.condition], label=label)
+        is_reference = inj.injection_id in reference
+        key = (inj.condition, is_reference)
+        label = inj.condition if key not in labelled else "_nolegend_"
+        labelled.add(key)
+        ax.plot(
+            time,
+            signal,
+            color=greys[inj.condition] if is_reference else colors[inj.condition],
+            linestyle="--" if reference.get(inj.injection_id) == "blank" else "-",
+            label=label,
+            zorder=1 if is_reference else 2,
+        )
         mask = (time >= x_lo) & (time <= x_hi)
         if mask.any():
             y_in_view.append(signal[mask])
@@ -198,7 +240,8 @@ def quant_bar(
 
     options['error'] is 'sd' (default) or 'sem'. When hits and injections are
     given, detected areas are drawn as points; pass only hits of included
-    injections so the points match the summary.
+    injections so the points match the summary. options['reference'] holds the
+    conditions of standards or blanks; their bars are grey.
     """
     options = options or {}
     error = options.get("error", "sd")
@@ -206,8 +249,12 @@ def quant_bar(
         raise ValueError(f"options['error'] must be 'sd' or 'sem', got {error!r}")
     error_key = _ERROR_KINDS[error]
 
+    reference = set(options.get("reference", ()))
     rows = [r for r in summary_rows if r["peak_name"] == peak_name and r["condition"]]
-    colors = _condition_colors([r["condition"] for r in rows])
+    colors = _condition_colors(
+        [r["condition"] for r in rows if r["condition"] not in reference]
+    )
+    colors |= {c: _REFERENCE_COLOR for c in reference}
     position = {r["condition"]: i for i, r in enumerate(rows)}
 
     width = max(
@@ -294,16 +341,36 @@ def quant_bar(
     )
     ax.set_xlim(-0.6, max(len(rows) - 0.4, 0.6))
     ax.set_ylim(bottom=0)
-    ax.set_ylabel("Peak area (mAU*s)")
+    ax.set_ylabel(AREA_LABEL)
     return fig
 
 
 _MODEL_TEXT = {"linear": "linear", "origin": "linear through origin", "power": "power"}
 
 
-def calibration_curve(payload: dict) -> Figure:
+def _equation(fit: dict) -> str | None:
+    """Fitted equation as area y against concentration x; None when params are absent."""
+    p = fit.get("params") or {}
+    try:
+        if fit["model"] == "linear":
+            sign = "−" if p["intercept"] < 0 else "+"
+            return f"y = {p['slope']:.4g}x {sign} {abs(p['intercept']):.4g}"
+        if fit["model"] == "origin":
+            return f"y = {p['slope']:.4g}x"
+        if fit["model"] == "power":
+            return f"y = {p['a']:.4g}x$^{{{p['b']:.4g}}}$"
+    except KeyError:
+        return None
+    return None
+
+
+def calibration_curve(payload: dict, options: dict | None = None) -> Figure:
     """Standards and the fitted curve of one peak. Axes are log-log when every standard
-    concentration is above 0, because standards usually span two or more decades."""
+    concentration is above 0, because standards usually span two or more decades.
+
+    The figure has no title, because journals put that in the legend. options['annotate']
+    True writes the model, the equation, R² and n inside the plot."""
+    options = options or {}
     fit = payload["fit"]
     unit = payload["unit"] or "concentration units"
     used = [s for s in payload["standards"] if s["used"]]
@@ -329,13 +396,23 @@ def calibration_curve(payload: dict) -> Figure:
         if fit["weight"] == "none"
         else f", weight {fit['weight'].replace('x2', 'x²')}"
     )
-    ax.set_title(
-        f"{payload['peak']}: {_MODEL_TEXT[fit['model']]}{weight}, "
-        f"R² = {fit['r2']:.4f}, n = {fit['n']}",
-        loc="left",
-    )
+    if options.get("annotate"):
+        lines = [f"{_MODEL_TEXT[fit['model']]}{weight}"]
+        equation = _equation(fit)
+        if equation:
+            lines.append(equation)
+        lines.append(f"R² = {fit['r2']:.4f}, n = {fit['n']}")
+        ax.text(
+            0.03,
+            0.97,
+            "\n".join(lines),
+            transform=ax.transAxes,
+            ha="left",
+            va="top",
+            fontsize="small",
+        )
     ax.set_xlabel(f"Standard concentration ({unit})")
-    ax.set_ylabel("Peak area (mAU·s)")
+    ax.set_ylabel(AREA_LABEL)
     return fig
 
 

@@ -159,13 +159,19 @@ function resultNumericColumn(column) {
   );
 }
 
+/* Four significant figures, written out without an exponent so a copied value pastes as a number. */
+function significant(value) {
+  const text = value.toPrecision(4);
+  return text.includes("e") ? String(Number(text)) : text;
+}
+
 function formatResultValue(column, value) {
   if (value === null || value === undefined) return "";
   if (typeof value !== "number" || !Number.isFinite(value)) return String(value);
-  if (/area/i.test(column)) return value.toPrecision(4);
+  if (/area/i.test(column)) return formatArea(value);
   if (/rt|_min$/i.test(column)) return value.toFixed(3);
   if (/^n_|^replicate$|^used$|^include$|^detected$/i.test(column)) return String(value);
-  return value.toPrecision(4);
+  return significant(value);
 }
 
 function resultTables(data) {
@@ -223,6 +229,7 @@ function renderResults(data) {
   const wrap = $("#results-table-wrap");
   const filter = $("#results-filter");
   const copy = $("#results-copy");
+  renderPrismControls(hasDefinitions && Boolean(data));
   if (!hasDefinitions || !data) {
     $("#results-tabs").replaceChildren();
     wrap.hidden = true;
@@ -338,13 +345,121 @@ async function loadResults() {
   }
 }
 
+/* The copied text holds the values as the table shows them (four significant figures, RT to
+   0.001 min); peaks.csv and the other saved CSVs keep full precision. */
+function resultsTableText(entry) {
+  const { columns } = entry.table;
+  const rows = resultTableView(entry.table).rows;
+  return [columns, ...rows.map((row) => row.map((value, index) => formatResultValue(columns[index], value)))]
+    .map((row) => row.join("\t"))
+    .join("\n");
+}
+
 async function copyResultsTable(button) {
   const entry = currentResultTable();
   if (!entry) return;
-  const rows = resultTableView(entry.table).rows;
-  const text = [entry.table.columns, ...rows]
-    .map((row) => row.map(resultRaw).join("\t"))
-    .join("\n");
+  await writeClipboard(resultsTableText(entry));
+  button.textContent = "Copied";
+}
+
+function renderPrismControls(enabled) {
+  const select = $("#prism-peak");
+  const names = enabled ? app.snap.definitions.map((d) => d.name) : [];
+  const keep = names.includes(select.value) ? select.value : app.view.peak;
+  select.replaceChildren(...names.map((name) => el("option", { value: name }, name)));
+  if (names.length) select.value = names.includes(keep) ? keep : names[0];
+  for (const control of [select, $("#prism-layout"), $("#prism-copy")]) control.disabled = !enabled;
+  $("#prism-copy").textContent = "Copy for Prism";
+}
+
+/* "Copy for Prism": the areas of one peak laid out for a Prism Column table, one column per
+   condition in injection order. Rows are the replicates, or Mean, SD and N for Prism's
+   "enter mean, SD and N" format. Only included injections whose peak was detected count, the
+   same rule as summary.csv; injections without a condition are left out there as well. */
+function prismTable(peaks, peak, layout) {
+  const at = Object.fromEntries(peaks.columns.map((column, index) => [column, index]));
+  const groups = new Map();
+  const left = { excluded: 0, notDetected: 0, unassigned: 0 };
+  for (const row of peaks.rows) {
+    if (row[at.peak_name] !== peak) continue;
+    const condition = row[at.condition];
+    if (!condition) left.unassigned += 1;
+    else if (!row[at.include]) left.excluded += 1;
+    else {
+      if (!groups.has(condition)) groups.set(condition, []);
+      if (row[at.detected] && row[at.area] !== null) groups.get(condition).push(row[at.area]);
+      else left.notDetected += 1;
+    }
+  }
+  const names = [...groups.keys()];
+  const areas = [...groups.values()];
+  let table;
+  if (layout === "mean") {
+    const stats = areas.map((values) => {
+      const n = values.length;
+      const mean = n ? values.reduce((sum, v) => sum + v, 0) / n : null;
+      const sd = n >= 2 ? Math.sqrt(values.reduce((sum, v) => sum + (v - mean) ** 2, 0) / (n - 1)) : null;
+      return { n, mean, sd };
+    });
+    table = [
+      ["", ...names],
+      ["Mean", ...stats.map((s) => formatResultValue("mean_area", s.mean))],
+      ["SD", ...stats.map((s) => formatResultValue("sd_area", s.sd))],
+      ["N", ...stats.map((s) => String(s.n))],
+    ];
+  } else {
+    const depth = Math.max(0, ...areas.map((values) => values.length));
+    table = [
+      names,
+      ...Array.from({ length: depth }, (_, i) => areas.map((values) => formatResultValue("area", values[i]))),
+    ];
+  }
+  return {
+    text: table.map((row) => row.join("\t")).join("\n"),
+    counts: areas.map((values) => values.length),
+    left,
+  };
+}
+
+function prismNote(peak, result) {
+  const { counts, left } = result;
+  const parts = [];
+  const filled = counts.filter((n) => n > 0);
+  if (counts.length) {
+    const lo = Math.min(...filled);
+    const hi = Math.max(...filled);
+    parts.push(`Copied ${peak} areas: ${counts.length} condition${counts.length === 1 ? "" : "s"}`);
+    if (filled.length) parts[0] += `, ${lo === hi ? lo : `${lo} to ${hi}`} replicate${hi === 1 ? "" : "s"} each`;
+    parts[0] += ".";
+    const empty = counts.length - filled.length;
+    if (empty) parts.push(`${empty} condition${empty === 1 ? " has" : "s have"} no detected peak and stay${empty === 1 ? "s" : ""} empty.`);
+  } else {
+    parts.push(`${peak}: no included injection has a condition, so nothing was copied.`);
+  }
+  const skipped = [
+    [left.excluded, "excluded"],
+    [left.notDetected, "not detected"],
+    [left.unassigned, "without a condition"],
+  ]
+    .filter(([count]) => count)
+    .map(([count, why]) => `${count} ${why}`);
+  if (skipped.length) parts.push(`Left out: ${skipped.join(", ")}.`);
+  return parts.join(" ");
+}
+
+async function copyForPrism(button) {
+  const peak = $("#prism-peak").value;
+  if (!app.results.data || !peak) return;
+  const result = prismTable(app.results.data.peaks, peak, $("#prism-layout").value);
+  if (result.counts.length) {
+    await writeClipboard(result.text);
+    button.textContent = "Copied";
+  }
+  $("#prism-note").textContent = prismNote(peak, result);
+  $("#prism-note").hidden = false;
+}
+
+async function writeClipboard(text) {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(text);
   } else {
@@ -354,7 +469,6 @@ async function copyResultsTable(button) {
     if (!document.execCommand("copy")) throw new Error("Clipboard access is unavailable.");
     textarea.remove();
   }
-  button.textContent = "Copied";
 }
 
 function renderAcquisition(snap) {
@@ -485,20 +599,13 @@ function buildTable(snap, names) {
         { className: "num" },
         el("input", {
           className: "input input--cell input--num",
-          type: "number",
-          step: "any",
-          min: "0",
+          type: "text",
+          inputMode: "decimal",
+          autocomplete: "off",
           value: row.concentration ?? "",
           dataset: { field: "concentration" },
           "aria-label": `Concentration of ${id}`,
-          onchange: (event) => {
-            if (event.target.validity.badInput) {
-              showError(`Concentration of ${id} must be a number. The previous value is kept.`);
-              event.target.value = rowOf(id)?.concentration ?? "";
-              return;
-            }
-            sendEdit(id, "concentration", event.target.value === "" ? null : Number(event.target.value));
-          },
+          onchange: (event) => editConcentration(id, event.target),
         }),
       ),
       el("td", { className: "cell-include" }, include),
@@ -733,6 +840,42 @@ async function sendEdit(injectionId, field, value) {
   });
 }
 
+/* Conc. is a text box so the typed text reaches this parser unchanged: a number box drops a comma
+   keystroke ("2,5" became 25) and reports letters as an empty value, which cleared the cell.
+   A comma is never guessed at, because "1,000" and "2,5" mean different things in different
+   locales. Returns {value} (null for an empty cell) or {error}. */
+function parseConcentration(text) {
+  const value = text.trim();
+  if (value === "") return { value: null };
+  if (value.includes(",")) {
+    const single = /^\d*,\d+$/.test(value);
+    const thousands = /^\d{1,3},\d{3}$/.test(value);
+    const hint = !single
+      ? "Type one number with a dot as the decimal mark."
+      : thousands
+        ? `Type ${value.replace(",", ".")} for a decimal or ${value.replace(",", "")} for a whole number.`
+        : `Type ${value.replace(",", ".")} with a dot as the decimal mark.`;
+    return { error: `"${value}" has a comma. ${hint}` };
+  }
+  if (/^-/.test(value)) return { error: `"${value}" is negative; a concentration must be 0 or more.` };
+  if (!/^\+?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(value)) return { error: `"${value}" is not a number.` };
+  const number = Number(value);
+  if (!Number.isFinite(number)) return { error: `"${value}" is too large.` };
+  return { value: number };
+}
+
+async function editConcentration(id, input) {
+  const parsed = parseConcentration(input.value);
+  if (parsed.error) {
+    const previous = rowOf(id)?.concentration ?? null;
+    input.value = previous ?? "";
+    const kept = previous === null ? "The cell stays empty." : `The previous value ${previous} is kept.`;
+    showError(`Conc. of ${id}: ${parsed.error} ${kept}`);
+    return;
+  }
+  await sendEdit(id, "concentration", parsed.value);
+}
+
 function currentDefinitions() {
   return (app.snap?.definitions || []).map(({ name, lo, hi }) => ({ name, lo, hi }));
 }
@@ -803,6 +946,10 @@ const sig = {
   spectrumKey: 0,
   specPlot: null,
   normalize: false,
+  // RT labels on the listed trace ("focused"), on every trace ("all") or on none.
+  rtLabels: "focused",
+  // Peak row clicked in the peak table, {id, index}: shaded and always labelled while listed.
+  picked: null,
   // Default colour per injection, fixed the first time it is drawn so adding or removing other
   // traces never recolours it. A colour the user picks is kept in the table edits instead.
   autoColor: new Map(),
@@ -926,6 +1073,7 @@ function resetSignal(snap) {
   sig.bw = snap.dad_default.bandwidth;
   sig.spectra = [];
   sig.autoColor = new Map();
+  sig.picked = null;
   $("#sig-source").value = "aia";
   $("#sig-center").value = sig.center ?? "";
   $("#sig-bw").value = sig.bw ?? "";
@@ -990,6 +1138,7 @@ function updateSourceControls() {
     : "";
   $("#sig-center").disabled = sig.source !== "dad";
   $("#sig-bw").disabled = sig.source !== "dad";
+  $("#sig-rt-labels").disabled = sig.source !== "aia";
   $("#sig-offset").disabled = sig.layout !== "stack";
 }
 
@@ -1265,60 +1414,132 @@ function baselineAt(p, t) {
   return v0 + ((t - t0) / (t1 - t0)) * (v1 - v0);
 }
 
-/* ChemStation marks on every shown trace in its own colour: baseline segment, drop lines from the
-   signal to the baseline at the peak start and end, and a vertical RT label at the apex.
-   A label that would overlap the previous one on the same trace is skipped; zooming in brings it back. */
+/* ChemStation marks on every shown trace in its own colour: baseline segment and drop lines from
+   the signal to the baseline at the peak start and end. Vertical RT labels at the apex follow the
+   RT labels menu: the trace whose peaks are listed below, every trace, or none. All labels share
+   one list of occupied boxes, so a label that would cover another one, of any trace, is skipped;
+   zooming in brings it back. The peak picked in the peak table is shaded and labelled first. */
 function drawPeakMarks(u) {
   if (sig.source !== "aia") return;
   const offsets = stackOffsets();
-  sig.series.forEach((trace, index) => {
-    const data = sig.peakCache.get(trace.id);
-    if (data) drawTraceMarks(u, trace, data.peaks, offsets[index], colorOf(trace.id));
+  const listed = tableId();
+  const picked = sig.picked?.id === listed ? sig.picked : null;
+  const traces = sig.series
+    .map((trace, index) => ({
+      trace,
+      peaks: sig.peakCache.get(trace.id)?.peaks,
+      lift: offsets[index],
+      color: colorOf(trace.id),
+    }))
+    .filter((entry) => entry.peaks);
+  const labels = [];
+  for (const entry of traces) {
+    for (const p of entry.peaks) {
+      const isPicked = picked !== null && entry.trace.id === picked.id && p.index === picked.index;
+      const isListed = entry.trace.id === listed;
+      if (isPicked || sig.rtLabels === "all" || (sig.rtLabels === "focused" && isListed)) {
+        labels.push({ entry, p, rank: isPicked ? 0 : isListed ? 1 : 2 });
+      }
+    }
+  }
+  labels.sort((a, b) => a.rank - b.rank || a.p.rt - b.p.rt);
+  withPlotClip(u, () => {
+    for (const entry of traces) drawTraceMarks(u, entry, picked);
+    const placed = [];
+    for (const { entry, p } of labels) drawRtLabel(u, entry, p, placed);
   });
 }
 
-function drawTraceMarks(u, trace, peaks, lift, color) {
-  const px = uPlot.pxRatio;
-  const x = (v) => u.valToPos(v, "x", true);
-  const y = (v) => u.valToPos(v + lift, "y", true);
+function withPlotClip(u, draw) {
   const { ctx } = u;
   const { left, top, width, height } = u.bbox;
   ctx.save();
   ctx.beginPath();
   ctx.rect(left, top, width, height);
   ctx.clip();
-  ctx.lineWidth = cssNumber("--mark-width") * px;
-  ctx.strokeStyle = color;
-  ctx.fillStyle = color;
-  ctx.font = `${remPx("--text-xs") * px}px ${cssVar("--font-mono")}`;
+  ctx.lineWidth = cssNumber("--mark-width") * uPlot.pxRatio;
+  ctx.font = `${remPx("--text-xs") * uPlot.pxRatio}px ${cssVar("--font-mono")}`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  const gap = remPx("--space-1") * px;
-  const labelWidth = remPx("--text-xs") * px;
-  let lastLabel = -Infinity;
-  for (const p of [...peaks].sort((a, b) => a.rt - b.rt)) {
-    if (baselineAt(p, p.rt) !== null) {
-      ctx.beginPath();
-      ctx.moveTo(x(p.baseline_start_time), y(p.baseline_start_value));
-      ctx.lineTo(x(p.baseline_stop_time), y(p.baseline_stop_value));
-      for (const edge of [p.start, p.end]) {
-        const top = nearestValue(trace.t, trace.y, edge);
-        const foot = baselineAt(p, edge);
-        if (top === null || foot === null) continue;
-        ctx.moveTo(x(edge), y(top));
-        ctx.lineTo(x(edge), y(foot));
-      }
-      ctx.stroke();
+  draw();
+  ctx.restore();
+}
+
+function drawTraceMarks(u, { trace, peaks, lift, color }, picked) {
+  const x = (v) => u.valToPos(v, "x", true);
+  const y = (v) => u.valToPos(v + lift, "y", true);
+  const { ctx } = u;
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  for (const p of peaks) {
+    if (picked && trace.id === picked.id && p.index === picked.index) shadePeak(u, trace, p, lift);
+    if (baselineAt(p, p.rt) === null) continue;
+    ctx.beginPath();
+    ctx.moveTo(x(p.baseline_start_time), y(p.baseline_start_value));
+    ctx.lineTo(x(p.baseline_stop_time), y(p.baseline_stop_value));
+    for (const edge of [p.start, p.end]) {
+      const top = nearestValue(trace.t, trace.y, edge);
+      const foot = baselineAt(p, edge);
+      if (top === null || foot === null) continue;
+      ctx.moveTo(x(edge), y(top));
+      ctx.lineTo(x(edge), y(foot));
     }
-    const apex = nearestValue(trace.t, trace.y, p.rt);
-    if (apex === null || x(p.rt) - lastLabel < labelWidth) continue;
-    lastLabel = x(p.rt);
-    ctx.save();
-    ctx.translate(x(p.rt), y(apex) - gap);
-    ctx.rotate(-Math.PI / 2);
-    ctx.fillText(p.rt.toFixed(3), 0, 0);
-    ctx.restore();
+    ctx.stroke();
   }
+}
+
+/* Fill between the signal and the ChemStation baseline across the peak (peakBounds), as the
+   integrated area is drawn in ChemStation. Without a baseline the fill closes along the chord. */
+function shadePeak(u, trace, p, lift) {
+  const bounds = peakBounds(p);
+  if (!bounds) return;
+  const [lo, hi] = bounds;
+  const x = (v) => u.valToPos(v, "x", true);
+  const y = (v) => u.valToPos(v + lift, "y", true);
+  const { ctx } = u;
+  ctx.save();
+  ctx.globalAlpha = cssNumber("--peak-pick-opacity");
+  ctx.beginPath();
+  let started = false;
+  trace.t.forEach((t, i) => {
+    const v = trace.y[i];
+    if (t < lo || t > hi || v === null) return;
+    if (started) ctx.lineTo(x(t), y(v));
+    else ctx.moveTo(x(t), y(v));
+    started = true;
+  });
+  for (const edge of [hi, lo]) {
+    const foot = baselineAt(p, edge);
+    if (started && foot !== null) ctx.lineTo(x(edge), y(foot));
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawRtLabel(u, { trace, lift, color }, p, placed) {
+  const apex = nearestValue(trace.t, trace.y, p.rt);
+  if (apex === null) return;
+  const { ctx } = u;
+  const text = p.rt.toFixed(3);
+  const anchorX = u.valToPos(p.rt, "x", true);
+  const anchorY = u.valToPos(apex + lift, "y", true) - remPx("--space-1") * uPlot.pxRatio;
+  const thickness = remPx("--text-xs") * uPlot.pxRatio;
+  // The label is rotated to read upwards, so it covers its text width above the anchor.
+  const box = {
+    left: anchorX - thickness / 2,
+    right: anchorX + thickness / 2,
+    top: anchorY - ctx.measureText(text).width,
+    bottom: anchorY,
+  };
+  const covers = (o) => o.left < box.right && box.left < o.right && o.top < box.bottom && box.top < o.bottom;
+  if (placed.some(covers)) return;
+  placed.push(box);
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.translate(anchorX, anchorY);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillText(text, 0, 0);
   ctx.restore();
 }
 
@@ -1343,17 +1564,48 @@ function renderPeaks() {
   const rows = data.peaks.map((p) =>
     el(
       "tr",
-      {},
-      el("td", { className: "num" }, formatNumber(p.rt, 3)),
+      {
+        className: sig.picked?.id === data.id && sig.picked.index === p.index ? "is-focused" : "",
+        title: "Click to zoom the plot to this peak",
+        onclick: (event) => {
+          if (!event.target.closest("button")) zoomToPeak(data.id, p);
+        },
+      },
+      el(
+        "td",
+        { className: "num" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "inj-link",
+            "aria-label": `Zoom to the peak at ${formatNumber(p.rt, 3)} min`,
+            onclick: () => zoomToPeak(data.id, p),
+          },
+          formatNumber(p.rt, 3),
+        ),
+      ),
       el("td", { className: "mono" }, p.peak_type ?? "--"),
       el("td", { className: "num" }, formatArea(p.area)),
       el("td", { className: "num" }, formatArea(p.height)),
       el("td", { className: "num" }, formatNumber(p.width, 3)),
       el("td", { className: "num" }, formatNumber(p.symmetry, 2)),
       el("td", { className: "num" }, formatNumber(p.area_pct, 1)),
+      el("td", { className: "peak-defs" }, ...definitionTags(data.id, p)),
       el(
         "td",
-        {},
+        { className: "peak-actions" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn--ghost",
+            disabled: !peakBounds(p),
+            title: "Copy a window around this peak (RT ± its width at half height) into From and To in step 04",
+            onclick: () => usePeakWindow(p),
+          },
+          "Use as peak",
+        ),
         el(
           "button",
           {
@@ -1369,6 +1621,64 @@ function renderPeaks() {
     ),
   );
   body.replaceChildren(...rows);
+}
+
+/* Step 04 definitions whose window holds this peak's RT. When a window holds several peaks the
+   definition uses the largest one, so the others are marked "not used". */
+function definitionTags(id, p) {
+  const hits = rowOf(id)?.hits ?? {};
+  return (app.snap?.definitions ?? [])
+    .filter((d) => d.lo <= p.rt && p.rt <= d.hi)
+    .map((d) => {
+      const hit = hits[d.name];
+      const used = Boolean(hit?.detected) && hit.rt === p.rt;
+      return el(
+        "span",
+        {
+          className: used ? "def-tag" : "def-tag def-tag--unused",
+          title: used
+            ? `${d.name} (${formatNumber(d.lo, 2)} to ${formatNumber(d.hi, 2)} min) uses this peak.`
+            : `${d.name} uses the larger peak at ${formatNumber(hit?.rt, 3)} min in the same window.`,
+        },
+        used ? d.name : `${d.name} (not used)`,
+      );
+    });
+}
+
+/* Time span of one peak: RT ± its width at half height, kept inside the ChemStation start and end.
+   Start and end alone are not enough: they follow the baseline, which in a valley-to-valley run
+   spans several peaks (the 4.83 min peak of a reference run starts at 2.60 min). */
+function peakBounds(p) {
+  const lo = Math.max(p.start ?? -Infinity, p.width ? p.rt - p.width : -Infinity);
+  const hi = Math.min(p.end ?? Infinity, p.width ? p.rt + p.width : Infinity);
+  return Number.isFinite(lo) && Number.isFinite(hi) && hi > lo ? [lo, hi] : null;
+}
+
+/* Zoom the time axis to the peak with its own span of room on each side; the y axis follows the
+   data in view. The peak is shaded and its row highlighted. */
+function zoomToPeak(id, p) {
+  sig.picked = { id, index: p.index };
+  const u = sig.plot;
+  const bounds = peakBounds(p);
+  if (u && bounds) {
+    const xs = u.data[0];
+    const span = bounds[1] - bounds[0];
+    u.setScale("x", { min: Math.max(xs[0], bounds[0] - span), max: Math.min(xs[xs.length - 1], bounds[1] + span) });
+    u.redraw(false);
+  }
+  renderPeaks();
+}
+
+/* "Use as peak": From and To take the peak span widened to whole 0.01 min (the precision the
+   definitions table shows), and the cursor goes to Name so the definition only needs a name. */
+function usePeakWindow(p) {
+  const [lo, hi] = peakBounds(p);
+  $("#peak-lo").value = (Math.floor(lo * 100 + 1e-6) / 100).toFixed(2);
+  $("#peak-hi").value = (Math.ceil(hi * 100 - 1e-6) / 100).toFixed(2);
+  const name = $("#peak-name");
+  name.scrollIntoView({ block: "center", behavior: "smooth" });
+  name.focus({ preventScroll: true });
+  name.select();
 }
 
 async function fetchSpectrum(id, t) {
@@ -1564,6 +1874,11 @@ $("#sig-peaks-target").addEventListener("change", (event) => {
   sig.tableId = event.target.value;
   $("#sig-purity").hidden = true;
   renderPeaks();
+  sig.plot?.redraw(false);
+});
+$("#sig-rt-labels").addEventListener("change", (event) => {
+  sig.rtLabels = event.target.value;
+  sig.plot?.redraw(false);
 });
 $("#sig-save").addEventListener("click", (event) => saveView(event.currentTarget));
 $("#spec-save").addEventListener("click", (event) => saveSpectra(event.currentTarget));
@@ -1578,6 +1893,15 @@ $("#results-filter").addEventListener("input", (event) => {
 $("#results-copy").addEventListener("click", (event) => {
   run(() => copyResultsTable(event.currentTarget), event.currentTarget);
 });
+$("#prism-copy").addEventListener("click", (event) => {
+  run(() => copyForPrism(event.currentTarget), event.currentTarget);
+});
+for (const selector of ["#prism-peak", "#prism-layout"]) {
+  $(selector).addEventListener("change", () => {
+    $("#prism-copy").textContent = "Copy for Prism";
+    $("#prism-note").hidden = true;
+  });
+}
 
 const plotWidths = new Map();
 new ResizeObserver(() => {
@@ -1790,10 +2114,11 @@ $("#view-peak").addEventListener("change", (event) => {
   scheduleFigure();
 });
 
-for (const button of document.querySelectorAll(".seg__item")) {
+// Only the figure-kind buttons: the Overlay and Stack buttons of step 03 are .seg__item as well.
+for (const button of document.querySelectorAll("#viewer [data-kind]")) {
   button.addEventListener("click", () => {
     app.view.kind = button.dataset.kind;
-    for (const other of document.querySelectorAll(".seg__item")) {
+    for (const other of document.querySelectorAll("#viewer [data-kind]")) {
       other.setAttribute("aria-pressed", String(other === button));
     }
     scheduleFigure();
