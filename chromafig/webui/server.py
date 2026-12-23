@@ -79,8 +79,10 @@ ROLES = samplemap.ROLES
 FIGURE_KINDS = ("chromatogram", "quant")
 SOURCES = ("aia", "dad")
 VIEW_MODES = ("overlay", "stack")
+LABEL_SOURCES = ("condition", "sample", "both")
 MAX_BODY_BYTES = 1_000_000
 SESSION_FILE = "chromafig.json"
+SAMPLE_MAP_FILE = "sample_map.csv"
 # Remembered output folder per sequence, in the per-user config folder.
 OUTPUT_FOLDERS_FILE = "output_folders.json"
 # Peak names become file names, so keep them portable across Windows and Linux.
@@ -123,6 +125,8 @@ class AppState:
         # 피크 정의 이름마다 고른 검량선 (모델, 가중치)
         self.calibrations: dict[str, tuple[str, str]] = {}
         self.concentration_unit = ""
+        # Error bar of the quantification figure: one of figure.ERROR_BARS.
+        self.error_bar = "sd"
         # A saved session that matches the open sequence and has not been restored yet.
         self.session_offer: dict | None = None
         # What the last restore applied, shown once on the page.
@@ -350,6 +354,8 @@ class AppState:
                 if model in calibration.MODELS and weight in calibration.WEIGHTS:
                     self.calibrations[name] = (str(model), str(weight))
             self.set_unit(data.get("concentration_unit") or "")
+            saved_bar = (data.get("figure") or {}).get("error_bar")
+            self.error_bar = saved_bar if saved_bar in figure.ERROR_BARS else "sd"
         except ApiError as exc:
             self.edits, self.definitions, self.calibrations, self.concentration_unit = (
                 before
@@ -441,6 +447,7 @@ class AppState:
             self.definitions = []
             self.calibrations = {}
             self.concentration_unit = ""
+            self.error_bar = "sd"
             self.warnings = notes
             self.acquisition = acquisition
             self.error = None
@@ -599,17 +606,20 @@ class AppState:
         except calibration.CalibrationError as exc:
             payload["error"] = str(exc)
             return payload
-        back = iter(calibration.back_calculated(fitted, points))
+        back_rows = calibration.back_calculated(fitted, points)
+        back = iter(back_rows)
         for row in standards:
             if row["used"]:
                 b = next(back)
                 row["back"], row["error_pct"] = b["back"], b["error_pct"]
         for row in samples:
             conc = fitted.invert(row["area"]) if row["area"] is not None else None
-            row["concentration"] = conc
             row["flag"] = (
                 fitted.flag(conc) if row["area"] is not None else "not detected"
             )
+            # A negative concentration is not a value to report; the flag says why.
+            row["concentration"] = None if conc is not None and conc < 0 else conc
+        fit_warnings = calibration.assess(fitted, back_rows)
         xs = (
             np.geomspace(fitted.lo, fitted.hi, 80)
             if fitted.lo > 0
@@ -625,6 +635,8 @@ class AppState:
             "loq": fitted.loq,
             "lo": fitted.lo,
             "hi": fitted.hi,
+            "status": "check" if fit_warnings else "ok",
+            "warnings": fit_warnings,
         }
         payload["curve"] = {
             "x": _floats(xs),
@@ -662,6 +674,33 @@ class AppState:
             for field, value in update.items():
                 setattr(record, field, value)
         return report
+
+    def map_export(self, output_dir: object, overwrite: bool) -> str:
+        """Write the table as it is now to <output>/sample_map.csv. Importing that file
+        gives the same table back, so a corrected map can be kept and reused."""
+        self.require_open()
+        out = self._output_dir(output_dir)
+        path = out / SAMPLE_MAP_FILE
+        _check_overwrite([path], out, overwrite)
+        rows = []
+        for order, inj in enumerate(self.injections, start=1):
+            record = self.edits[inj.injection_id]
+            rows.append(
+                {
+                    "seq": order,
+                    "injection_id": inj.injection_id,
+                    "vial": inj.vial,
+                    "sample_name": record.sample_name,
+                    "condition": record.condition,
+                    "role": record.role,
+                    "concentration": record.concentration,
+                    "include": record.include,
+                }
+            )
+        with _writing(out):
+            out.mkdir(parents=True, exist_ok=True)
+            path.write_text(samplemap.export_csv(rows), encoding="utf-8", newline="")
+        return str(path)
 
     @staticmethod
     def _map_table(text: object) -> tuple[list[str], list[dict[str, str]]]:
@@ -716,18 +755,50 @@ class AppState:
                 return inj
         raise ApiError(f"Unknown injection_id: {injection_id!r}")
 
-    def labels(self, ids: list[str]) -> dict[str, str]:
-        """Trace label: condition, else sample name; shared labels get ' #<order>'."""
-        order = {inj.injection_id: n for n, inj in enumerate(self.injections, start=1)}
-        base = {}
-        for injection_id in ids:
+    def labels(self, ids: list[str], source: object = "condition") -> dict[str, str]:
+        """Trace label from source: 'condition' (else the sample name), 'sample' or
+        'both'. Shown traces that would share a label are told apart by sample name
+        when that differs, else by ' rep <n>', the replicate index within that label
+        over the whole sequence. The run order is never used: '#13' read like the
+        sample named '#13'."""
+        if source not in LABEL_SOURCES:
+            raise ApiError(f"label must be one of {', '.join(LABEL_SOURCES)}.")
+
+        def base_of(injection_id: str) -> str:
             record = self.edits[injection_id]
-            base[injection_id] = record.condition or record.sample_name or injection_id
+            name, condition = record.sample_name, record.condition
+            if source == "sample":
+                return name or injection_id
+            if source == "both" and condition and name and name != condition:
+                return f"{condition} · {name}"
+            return condition or name or injection_id
+
+        base = {i: base_of(i) for i in ids}
         counts = Counter(base.values())
-        return {
-            i: f"{label} #{order[i]}" if counts[label] > 1 else label
-            for i, label in base.items()
-        }
+        replicate: dict[str, int] = {}
+        seen: Counter = Counter()
+        for inj in self.injections:
+            label = base_of(inj.injection_id)
+            seen[label] += 1
+            replicate[inj.injection_id] = seen[label]
+        out = {}
+        for label in counts:
+            group = [i for i in ids if base[i] == label]
+            names = [self.edits[i].sample_name for i in group]
+            by_name = (
+                source == "condition"
+                and len(group) > 1
+                and all(n and n != label for n in names)
+                and len(set(names)) == len(names)
+            )
+            for i, name in zip(group, names):
+                if len(group) == 1:
+                    out[i] = label
+                elif by_name:
+                    out[i] = f"{label} ({name})"
+                else:
+                    out[i] = f"{label} rep {replicate[i]}"
+        return {i: out[i] for i in ids}
 
     def cube(self, injection_id: str) -> spectra.DadCube:
         seq_dir = self.require_open()
@@ -747,13 +818,18 @@ class AppState:
         return cube
 
     def signal_series(
-        self, ids: list[str], source: object, center: object, bandwidth: object
+        self,
+        ids: list[str],
+        source: object,
+        center: object,
+        bandwidth: object,
+        label_source: object = "condition",
     ) -> list[dict]:
         """Series in the order of ids. source 'dad' re-extracts from the DAD cube."""
         if source not in SOURCES:
             raise ApiError(f"source must be one of {', '.join(SOURCES)}.")
         injections = [self.injection(i) for i in ids]
-        labels = self.labels(ids)
+        labels = self.labels(ids, label_source)
         band = None
         if source == "dad":
             band = (_number(center, "center"), _number(bandwidth, "bw"))
@@ -855,7 +931,13 @@ class AppState:
         x_lo, x_hi = _range(body.get("x_range"), "x_range")
         y_range = body.get("y_range")
         y_range = None if y_range is None else _range(y_range, "y_range")
-        series = self.signal_series(ids, source, body.get("center"), body.get("bw"))
+        series = self.signal_series(
+            ids,
+            source,
+            body.get("center"),
+            body.get("bw"),
+            body.get("label", "condition"),
+        )
         if source == "dad":
             y_label = (
                 f"Absorbance at {_number(body.get('center'), 'center'):g} nm, "
@@ -1004,6 +1086,8 @@ class AppState:
             "warnings": self.warnings,
             "roles": list(ROLES),
             "concentration_unit": self.concentration_unit,
+            "error_bar": self.error_bar,
+            "error_bars": list(figure.ERROR_BARS),
             "injections": rows,
             "unassigned": sum(1 for r in rows if not r["condition"]),
             "definitions": report,
@@ -1028,8 +1112,20 @@ class AppState:
             views, definition, drawn, {"reference": reference}
         )
 
+    def error_bar_of(self, value: object) -> str:
+        """The error bar asked for, or the current one when value is None or empty."""
+        if value is None or value == "":
+            return self.error_bar
+        if value not in figure.ERROR_BARS:
+            raise ApiError(f"error_bar must be one of {', '.join(figure.ERROR_BARS)}.")
+        return str(value)
+
     def quant_figure(
-        self, views: list[Injection], definition: PeakDefinition, show_standards: bool
+        self,
+        views: list[Injection],
+        definition: PeakDefinition,
+        show_standards: bool,
+        error_bar: str = "sd",
     ):
         drawn, reference = self.figure_set(show_standards)
         wanted = set(drawn)
@@ -1042,7 +1138,9 @@ class AppState:
             self.edits[i].condition for i in drawn if i not in reference
         }
         grey = {self.edits[i].condition for i in reference} - sample_conditions
-        return figure.quant_bar(rows, definition.name, hits, views, {"reference": grey})
+        return figure.quant_bar(
+            rows, definition.name, hits, views, {"reference": grey, "error": error_bar}
+        )
 
     def build_figure(
         self,
@@ -1050,9 +1148,11 @@ class AppState:
         peak_name: str,
         show_standards: bool = False,
         annotate: bool = False,
+        error_bar: object = None,
     ):
         """Build a matplotlib Figure. Call inside _styled() so the style applies."""
         self.require_open()
+        bar = self.error_bar_of(error_bar)
         if kind == "calibration":
             payload = self.calibration_of(peak_name)
             if payload["fit"] is None:
@@ -1066,7 +1166,7 @@ class AppState:
         views = self.views()
         if kind == "chromatogram":
             return self.chromatogram_figure(views, definition, show_standards)
-        return self.quant_figure(views, definition, show_standards)
+        return self.quant_figure(views, definition, show_standards, bar)
 
     def results(self) -> dict:
         self.require_open()
@@ -1105,9 +1205,11 @@ class AppState:
         overwrite: bool,
         show_standards: bool = False,
         annotate: bool = False,
+        error_bar: object = None,
     ) -> list[str]:
         seq_dir = self.require_open()
         out = self._output_dir(output_dir)
+        bar = self.error_bar_of(error_bar)
         if not self.definitions:
             raise ApiError("Add at least one peak definition before saving.")
 
@@ -1140,7 +1242,7 @@ class AppState:
                 for d in self.definitions:
                     fig = self.chromatogram_figure(views, d, show_standards)
                     written += figure.save(fig, out, f"{d.name}_chromatogram")
-                    fig = self.quant_figure(views, d, show_standards)
+                    fig = self.quant_figure(views, d, show_standards, bar)
                     written += figure.save(fig, out, f"{d.name}_quant")
             wavelength = next(
                 (i.wavelength_nm for i in views if i.wavelength_nm is not None), None
@@ -1174,15 +1276,18 @@ class AppState:
                     )
                 )
             session_path = out / SESSION_FILE
-            session.save(session_path, self._session_payload(seq_dir, hits, str(out)))
+            session.save(
+                session_path, self._session_payload(seq_dir, hits, str(out), bar)
+            )
             written.append(str(session_path))
         self._remember_output_dir(seq_dir, str(out))
+        self.error_bar = bar
         # The saved session is the edits on screen now, so there is nothing left to offer.
         self.session_offer = None
         return written
 
     def _session_payload(
-        self, seq_dir: str, hits: list[PeakHit], output_dir: str
+        self, seq_dir: str, hits: list[PeakHit], output_dir: str, error_bar: str
     ) -> dict:
         chosen: dict[str, dict] = {}
         for hit in hits:
@@ -1216,7 +1321,7 @@ class AppState:
                 name: {"model": m, "weight": w}
                 for name, (m, w) in self.calibrations.items()
             },
-            "figure": {"error_bar": "sd"},
+            "figure": {"error_bar": error_bar},
             "style": None,
             "statistics": {"enabled": False},
             "output_dir": output_dir,
@@ -1538,9 +1643,10 @@ def render_svg(
     peak_name: str,
     show_standards: bool = False,
     annotate: bool = False,
+    error_bar: object = None,
 ) -> bytes:
     with state.lock, _styled():
-        fig = state.build_figure(kind, peak_name, show_standards, annotate)
+        fig = state.build_figure(kind, peak_name, show_standards, annotate, error_bar)
         buf = io.BytesIO()
         with matplotlib.rc_context({"svg.fonttype": "none"}):
             fig.savefig(buf, format="svg")
@@ -1625,6 +1731,7 @@ class Handler(BaseHTTPRequestHandler):
                     peak,
                     _flag(query.get("show_standards", [""])[0]),
                     _flag(query.get("annotate", [""])[0]),
+                    query.get("error", [""])[0],
                 )
                 self._send(HTTPStatus.OK, svg, "image/svg+xml")
                 return
@@ -1663,6 +1770,7 @@ class Handler(BaseHTTPRequestHandler):
                                 query.get("source", "aia"),
                                 query.get("center"),
                                 query.get("bw"),
+                                query.get("label", "condition"),
                             )
                         }
                     elif url.path == "/api/peaks-of":
@@ -1712,12 +1820,18 @@ class Handler(BaseHTTPRequestHandler):
                             HTTPStatus.OK,
                             {"report": report, "snapshot": state.snapshot()},
                         )
+                    elif url.path == "/api/map-export":
+                        path = state.map_export(
+                            body.get("output_dir"), bool(body.get("overwrite"))
+                        )
+                        self._json(HTTPStatus.OK, {"files": [path]})
                     elif url.path == "/api/save":
                         files = state.save(
                             body.get("output_dir"),
                             bool(body.get("overwrite")),
                             bool(body.get("show_standards")),
                             bool(body.get("annotate")),
+                            body.get("error_bar"),
                         )
                         self._json(HTTPStatus.OK, {"files": files})
                     elif url.path == "/api/view-figure":

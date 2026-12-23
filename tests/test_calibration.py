@@ -1,6 +1,12 @@
 import unittest
 
-from chromafig.calibration import CalibrationError, back_calculated, fit
+from chromafig.calibration import (
+    NEGATIVE_FLAG,
+    CalibrationError,
+    assess,
+    back_calculated,
+    fit,
+)
 from chromafig.figure import calibration_curve
 
 CONC = [1.0, 3.0, 10.0, 30.0, 100.0]
@@ -49,6 +55,28 @@ class Fits(unittest.TestCase):
         self.assertEqual(power.flag(0.5), "below range")
         self.assertEqual(power.flag(150.0), "above range")
         self.assertEqual(power.flag(50.0), "")
+
+    def test_assess_passes_a_good_line_and_names_each_failed_limit(self) -> None:
+        points = [(c, 4.0 * c + 2.0) for c in CONC]
+        good = fit(points, "linear")
+        self.assertEqual(assess(good, back_calculated(good, points)), [])
+        # Residual SD 12.2 on a slope of 10 puts LOD 4.0 and LOQ 12.2 above the top standard 3.
+        points = [(1.0, 10.0), (2.0, 5.0), (3.0, 30.0)]
+        poor = fit(points, "linear")
+        warnings = assess(poor, back_calculated(poor, points))
+        self.assertEqual(len(warnings), 3, warnings)
+        self.assertEqual(warnings[0], "R² 0.571 is below 0.99.")
+        self.assertTrue(warnings[1].startswith("3 of 3 standards back-calculate"))
+        self.assertEqual(warnings[2], "LOD and LOQ are above the top standard 3.")
+        self.assertEqual(poor.flag(-0.1), NEGATIVE_FLAG)
+
+    def test_lowest_standard_gets_the_wider_limit(self) -> None:
+        points = [(1.0, 1.18), (2.0, 2.0), (3.0, 3.0), (4.0, 4.0)]
+        result = fit(points, "origin")
+        back = back_calculated(result, points)
+        self.assertGreater(back[0]["error_pct"], 15.0)
+        self.assertLess(back[0]["error_pct"], 20.0)
+        self.assertFalse(any("back-calculate" in w for w in assess(result, back)), back)
 
     def test_refusals(self) -> None:
         for points, model, weight, needle in (

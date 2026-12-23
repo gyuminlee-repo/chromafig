@@ -193,7 +193,8 @@ def write_concentrations_csv(path: str, payload: dict) -> str:
 
 
 def build_concentrations_rows(payload: dict) -> tuple[list[str], list[list]]:
-    """포함된 시료 주입마다 1 행. flag 는 표준 범위 밖(below range, above range)이나 미검출이다."""
+    """포함된 시료 주입마다 1 행. flag 는 표준 범위 밖(below range, above range, < 0)이나 미검출이다.
+    fit_status 와 fit_warnings 는 검량선 판정을 행마다 되풀이해 파일만 본 사람도 보게 한다."""
     columns = [
         "peak_name",
         "injection_id",
@@ -205,8 +206,11 @@ def build_concentrations_rows(payload: dict) -> tuple[list[str], list[list]]:
         "flag",
         "model",
         "weight",
+        "fit_status",
+        "fit_warnings",
     ]
     fit = payload["fit"]
+    warnings = " ".join(fit.get("warnings", ()))
     rows = [
         [
             payload["peak"],
@@ -219,6 +223,8 @@ def build_concentrations_rows(payload: dict) -> tuple[list[str], list[list]]:
             s.get("flag"),
             fit["model"],
             fit["weight"],
+            fit.get("status", ""),
+            warnings,
         ]
         for s in payload["samples"]
     ]

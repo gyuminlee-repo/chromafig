@@ -67,6 +67,7 @@
         <div class="map-bar">
           <label class="btn" for="map-file">Import sample map (CSV)</label>
           <input id="map-file" type="file" accept=".csv,text/csv" hidden>
+          <button type="button" class="btn" id="map-export" title="Write this table (seq, .D name, vial, sample name, condition, role, concentration, include) to sample_map.csv in the output folder of step 06. Edit it in Excel and import it again.">Export sample map (CSV)</button>
           <p class="hint map-bar__report" id="map-report" aria-live="polite" hidden></p>
         </div>
         <div class="panel map" id="map-panel" hidden>
@@ -123,6 +124,14 @@
               <label class="field">
                 <span class="field__label">Bandwidth (nm)</span>
                 <input id="sig-bw" class="input input--num" type="number" step="any" min="0" disabled>
+              </label>
+              <label class="field">
+                <span class="field__label">Trace labels</span>
+                <select id="sig-label" class="input" title="Legend text of each trace. Traces that share a condition are told apart by sample name, or by replicate number within the condition.">
+                  <option value="condition">Condition</option>
+                  <option value="sample">Sample name</option>
+                  <option value="both">Condition · sample</option>
+                </select>
               </label>
               <label class="field">
                 <span class="field__label">RT labels</span>
@@ -223,6 +232,14 @@
               <button type="button" class="seg__item" data-kind="chromatogram" aria-pressed="true">Chromatogram</button>
               <button type="button" class="seg__item" data-kind="quant" aria-pressed="false">Quantification</button>
             </div>
+            <label class="field">
+              <span class="field__label">Error bars</span>
+              <select id="view-error" class="input" disabled title="Error bars of the quantification figure. Save writes this choice into the figures and the session.">
+                <option value="sd">SD</option>
+                <option value="sem">SEM</option>
+                <option value="ci95">95 % CI</option>
+              </select>
+            </label>
           </div>
           <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
         </div>
@@ -255,6 +272,7 @@
             </label>
           </div>
           <p class="alert alert--warn" id="calib-error" hidden></p>
+          <div class="calib__status" id="calib-status" aria-live="polite" hidden></div>
           <div class="calib__grid">
             <figure class="viewer__canvas" id="calib-figure" aria-live="polite"></figure>
             <div>

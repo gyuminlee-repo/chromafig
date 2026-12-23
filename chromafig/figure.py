@@ -18,6 +18,7 @@ import matplotlib.transforms as mtransforms
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from scipy import stats
 
 from chromafig.models import Injection, PeakDefinition, PeakHit
 
@@ -31,7 +32,9 @@ _QUANT_MIN_WIDTH_IN = 5.0
 _QUANT_WIDTH_PER_CONDITION_IN = 0.95
 _QUANT_EXTRA_WIDTH_IN = 2.0
 _QUANT_TICK_ROTATION_DEG = 30
-_ERROR_KINDS = {"sd": "sd_area", "sem": "sem_area"}
+_ERROR_KINDS = {"sd": "sd_area", "sem": "sem_area", "ci95": "sem_area"}
+ERROR_BARS = tuple(_ERROR_KINDS)
+_ERROR_TEXT = {"sd": "Mean ± SD", "sem": "Mean ± SEM", "ci95": "Mean ± 95 % CI"}
 # Standards and blanks shown next to samples are drawn in this grey so they never read
 # as one more sample condition.
 _REFERENCE_COLOR = "0.6"
@@ -238,7 +241,8 @@ def quant_bar(
 ) -> Figure:
     """Bar of mean area per condition for one peak, in the order rows arrive.
 
-    options['error'] is 'sd' (default) or 'sem'. When hits and injections are
+    options['error'] is 'sd' (default), 'sem' or 'ci95' (half-width SEM · t(0.975, n-1));
+    the choice is written above the plot. When hits and injections are
     given, detected areas are drawn as points; pass only hits of included
     injections so the points match the summary. options['reference'] holds the
     conditions of standards or blanks; their bars are grey.
@@ -246,7 +250,9 @@ def quant_bar(
     options = options or {}
     error = options.get("error", "sd")
     if error not in _ERROR_KINDS:
-        raise ValueError(f"options['error'] must be 'sd' or 'sem', got {error!r}")
+        raise ValueError(
+            f"options['error'] must be one of {', '.join(ERROR_BARS)}, got {error!r}"
+        )
     error_key = _ERROR_KINDS[error]
 
     reference = set(options.get("reference", ()))
@@ -276,6 +282,8 @@ def quant_bar(
         )
     for i, r in drawn:
         spread = r.get(error_key)
+        if spread is not None and error == "ci95":
+            spread *= float(stats.t.ppf(0.975, r["n_detected"] - 1))
         if spread is not None:
             ax.errorbar(
                 i,
@@ -342,6 +350,16 @@ def quant_bar(
     ax.set_xlim(-0.6, max(len(rows) - 0.4, 0.6))
     ax.set_ylim(bottom=0)
     ax.set_ylabel(AREA_LABEL)
+    # A paper figure has to say what its error bars are.
+    ax.text(
+        1.0,
+        1.01,
+        _ERROR_TEXT[error],
+        transform=ax.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize="small",
+    )
     return fig
 
 

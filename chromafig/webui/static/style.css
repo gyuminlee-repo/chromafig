@@ -422,6 +422,17 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 }
 .calib { margin-top: var(--space-5, 2rem); }
 .calib__bar { margin-bottom: var(--space-3); }
+.calib__status { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-3); }
+.badge {
+  display: inline-block;
+  padding: var(--space-1) var(--space-2);
+  border: var(--border-hair) solid;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+.badge--ok { color: var(--color-ok); border-color: var(--color-ok); background: var(--color-accent-soft); }
+.badge--warn { color: var(--color-warn); border-color: var(--color-warn); background: var(--color-warn-soft); }
 .calib__grid {
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);

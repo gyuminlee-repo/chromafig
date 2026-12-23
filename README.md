@@ -83,7 +83,10 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    number (the digits at the start of the .D name) or its vial; you pick which column
    goes into which field, and several columns can be joined into one condition. A
    chosen column replaces the value and an empty name, condition or concentration
-   cell clears it. If any row has a problem, nothing is changed.
+   cell clears it. If any row has a problem, nothing is changed. Export sample map
+   (CSV) writes the table as it is now to `sample_map.csv` in the output folder (seq,
+   .D name, vial, sample name, condition, role, concentration, include; UTF-8 with
+   BOM for Excel). Edit it and import it again to get the edited table back.
 3. Look at the signals in the Signal viewer (see below): overlay or stack injections,
    zoom, read the ChemStation peak table and check DAD spectra.
 4. Define one or more peaks: drag a window on the overlaid chromatogram, or type the
@@ -99,8 +102,8 @@ Each sequence saves into its own folder, `chromafig_out/<sequence name>` next to
 sequence, so two sequences of one project never overwrite the files of the other. The
 folder you last saved a sequence to is remembered for that sequence. When you open a
 sequence again, chromafig looks for its saved `chromafig.json` and offers to restore
-the names, conditions, roles, concentrations, include flags, colours, peak windows and
-calibration choices; it warns when an input file changed since the save. Open session
+the names, conditions, roles, concentrations, include flags, colours, peak windows,
+calibration choices and error bar choice; it warns when an input file changed since the save. Open session
 file (or Load on an output folder) does the same for a session saved elsewhere.
 Clicking the open sequence again only scrolls to its table, and Load on the same
 folder asks before it throws edits away.
@@ -118,10 +121,12 @@ The chromatogram panel works like the ChemStation signal view.
   and drop lines at the peak start and end) use the same colour.
 - The key above the plot shows the part of the ChemStation header that every trace
   shares once, for example `DAD1 A, Sig=280,4 Ref=off  ·  sequence`, then one chip per
-  trace with its colour, the sequence number from its .D name and its label. The label
-  is the condition, or the sample name when there is no condition; when several drawn
-  traces share a label, ` #N` is added, where N is the position of the injection in the
-  sequence table, not the sample name. Hover a chip for the full header. Click the
+  trace with its colour, the sequence number from its .D name and its label. Trace
+  labels picks the label: the condition (the sample name when there is no condition),
+  the sample name, or both. When several drawn traces share a condition, the sample
+  name is added in brackets, for example `Trp 0 (#7)`; when the sample names are the
+  same too, ` rep N` is added, where N counts the injections of that condition in
+  sequence order. Hover a chip for the full header. Click the
   colour square of a chip to change the colour of that trace. Save this view uses
   the same colours; the per-peak chromatogram and quantification figures saved in
   step 06 are still coloured by condition. Reset colours returns to the defaults.
@@ -153,10 +158,10 @@ For each peak definition `<peak>`:
 | File | Content |
 |---|---|
 | `<peak>_chromatogram.svg`, `.png` | Overlaid chromatograms of the included injections around the window |
-| `<peak>_quant.svg`, `.png` | Mean peak area per condition with individual injections and SD or SEM error bars |
+| `<peak>_quant.svg`, `.png` | Mean peak area per condition with individual injections and the error bars chosen next to the figure kind (SD, SEM or 95 % CI from the t distribution), named above the plot |
 | `<peak>_calibration.svg`, `.png` | Standards and the fitted curve (only when the peak has a calibration) |
 | `<peak>_calibration.csv` | One row per standard: concentration, area, whether it was used, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ) |
-| `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, and a flag for areas outside the standard range or not detected |
+| `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, a flag for areas outside the standard range, below 0 or not detected, and the fit status and warnings of the calibration |
 
 Once per run:
 
@@ -193,6 +198,12 @@ have a concentration and were detected:
   residual standard deviation over the slope (ICH Q2 calibration method). They are not
   the blank-based limits.
 - A calibration needs at least three usable standards at two or more concentrations.
+- Each fit gets a status. It is marked Check fit when R² is below 0.99, when a
+  standard back-calculates outside ±15 % of its concentration (±20 % for the
+  lowest standard; FDA 2018 and EMA 2011 bioanalytical method validation), or when
+  LOD or LOQ lies above the top standard. The warnings are shown in the panel and
+  repeated in `<peak>_concentrations.csv`. A negative computed concentration is
+  reported as `< 0 (below range)` with no value.
 
 ## Supported ChemStation input
 

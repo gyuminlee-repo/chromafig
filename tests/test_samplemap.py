@@ -1,6 +1,13 @@
 import unittest
 
-from chromafig.samplemap import MapError, guess_mapping, plan, read_table
+from chromafig.samplemap import (
+    EXPORT_COLUMNS,
+    MapError,
+    export_csv,
+    guess_mapping,
+    plan,
+    read_table,
+)
 
 IDS = ["001-P1-A1-S1.D", "002-P1-A2-S2.D", "007-P1-B1-R1.D"]
 VIALS = {
@@ -15,6 +22,42 @@ SYNTHETIC_MAP = (
     "002,S2,standard,,,,3,Std 3\n"
     "007,R1,culture,mid-exponential,0.0,1,,Culture A r1\n"
 )
+
+
+class ExportCsv(unittest.TestCase):
+    def test_export_reads_back_with_every_column_guessed(self) -> None:
+        text = export_csv(
+            [
+                {
+                    "seq": 1,
+                    "injection_id": IDS[0],
+                    "vial": "P1-A1",
+                    "sample_name": "Trp 0, A",
+                    "condition": "Trp 0",
+                    "role": "standard",
+                    "concentration": 2.5,
+                    "include": False,
+                }
+            ]
+        )
+        self.assertTrue(text.startswith("\ufeff"))
+        columns, rows = read_table(text)
+        self.assertEqual(columns, list(EXPORT_COLUMNS))
+        self.assertEqual(rows[0]["sample_name"], "Trp 0, A")
+        self.assertEqual(
+            (rows[0]["concentration"], rows[0]["include"]), ("2.5", "false")
+        )
+        self.assertEqual(
+            guess_mapping(columns),
+            {
+                "key": "injection_id",
+                "sample_name": ["sample_name"],
+                "condition": ["condition"],
+                "role": "role",
+                "concentration": "concentration",
+                "include": "include",
+            },
+        )
 
 
 class ReadTable(unittest.TestCase):

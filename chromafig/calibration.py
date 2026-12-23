@@ -22,6 +22,12 @@ import numpy as np
 MODELS = ("linear", "origin", "power")
 WEIGHTS = ("none", "1/x", "1/x2")
 MIN_POINTS = 3
+# Acceptance limits of a calibration (FDA 2018 and EMA 2011 bioanalytical method validation):
+# back-calculated standards within ±15 % of nominal, ±20 % at the lowest standard.
+MIN_R2 = 0.99
+MAX_BACK_ERROR_PCT = 15.0
+MAX_LOWEST_BACK_ERROR_PCT = 20.0
+NEGATIVE_FLAG = "< 0 (below range)"
 
 
 class CalibrationError(ValueError):
@@ -64,9 +70,12 @@ class Fit:
             return None
 
     def flag(self, conc: float | None) -> str:
-        """표준 범위 밖이면 'below range' 나 'above range', 값이 없으면 'no value', 안이면 빈 문자열."""
+        """표준 범위 밖이면 'below range' 나 'above range', 값이 없으면 'no value', 안이면 빈 문자열.
+        0 보다 작으면 NEGATIVE_FLAG 다. 음의 농도는 보고할 값이 아니다."""
         if conc is None:
             return "no value"
+        if conc < 0:
+            return NEGATIVE_FLAG
         if conc < self.lo:
             return "below range"
         if conc > self.hi:
@@ -149,6 +158,42 @@ def fit(points: list[tuple[float, float]], model: str, weight: str = "none") -> 
         result.lod = 3.3 * sd / params["slope"]
         result.loq = 10.0 * sd / params["slope"]
     return result
+
+
+def assess(result: Fit, back: list[dict]) -> list[str]:
+    """검량선을 그대로 써도 되는지 본다. 걸리는 기준마다 사용자에게 보일 경고 한 줄. 빈 목록이면 통과다.
+
+    back 은 back_calculated(result, points) 의 결과다.
+    """
+    warnings = []
+    if result.r2 < MIN_R2:
+        warnings.append(f"R² {result.r2:.3f} is below {MIN_R2:g}.")
+    worst = []
+    for row in back:
+        limit = (
+            MAX_LOWEST_BACK_ERROR_PCT
+            if row["concentration"] == result.lo
+            else MAX_BACK_ERROR_PCT
+        )
+        if row["error_pct"] is None or abs(row["error_pct"]) > limit:
+            worst.append(row)
+    if worst:
+        shown = ", ".join(
+            "no value"
+            if r["error_pct"] is None
+            else f"{r['error_pct']:+.0f} % at {r['concentration']:g}"
+            for r in worst[:3]
+        )
+        more = f" and {len(worst) - 3} more" if len(worst) > 3 else ""
+        warnings.append(
+            f"{len(worst)} of {len(back)} standards back-calculate outside "
+            f"±{MAX_BACK_ERROR_PCT:g} % (±{MAX_LOWEST_BACK_ERROR_PCT:g} % at the lowest): "
+            f"{shown}{more}."
+        )
+    if result.loq is not None and result.loq > result.hi:
+        which = "LOD and LOQ are" if (result.lod or 0) > result.hi else "LOQ is"
+        warnings.append(f"{which} above the top standard {result.hi:g}.")
+    return warnings
 
 
 def back_calculated(result: Fit, points: list[tuple[float, float]]) -> list[dict]:

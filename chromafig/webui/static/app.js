@@ -19,7 +19,7 @@ const app = {
   snap: null,
   tableShape: "",
   rows: new Map(),
-  view: { peak: null, kind: "chromatogram" },
+  view: { peak: null, kind: "chromatogram", error: "sd", errorFrom: null },
   figureTicket: 0,
   figureTimer: null,
   outDirFor: null,
@@ -143,6 +143,13 @@ function render(snap) {
   if (app.outDirShown !== snap.output_dir) {
     $("#out-dir").value = snap.output_dir;
     app.outDirShown = snap.output_dir;
+  }
+  // The server's error bar changes on open and restore; between those the choice on screen stays.
+  const errorFrom = JSON.stringify([snap.seq_dir, snap.restored?.path ?? null, snap.restored?.saved_at ?? null]);
+  if (app.view.errorFrom !== errorFrom) {
+    app.view.errorFrom = errorFrom;
+    app.view.error = snap.error_bar;
+    $("#view-error").value = snap.error_bar;
   }
   renderSession(snap);
   renderAcquisition(snap);
@@ -741,7 +748,9 @@ function scheduleFigure() {
 }
 
 async function fetchSvg(kind, peak) {
-  const text = await api("GET", `/api/figure?${new URLSearchParams({ kind, peak })}`);
+  const query = new URLSearchParams({ kind, peak });
+  if (kind === "quant") query.set("error", app.view.error);
+  const text = await api("GET", `/api/figure?${query}`);
   const svg = new DOMParser().parseFromString(text, "image/svg+xml").documentElement;
   if (svg.nodeName !== "svg") throw new Error("The server returned a figure that is not SVG.");
   svg.setAttribute("role", "img");
@@ -839,6 +848,16 @@ function renderCalibration(d) {
     if (f.lod !== null) params += `; LOD ${formatNumber(f.lod, 3)}${unit}, LOQ ${formatNumber(f.loq, 3)}${unit}`;
   }
   $("#calib-params").textContent = params;
+  // A poor fit still converts, so its warnings stay next to the numbers it produces.
+  const status = $("#calib-status");
+  status.hidden = !f;
+  status.replaceChildren(
+    ...(!f
+      ? []
+      : f.warnings.length
+        ? f.warnings.map((w) => el("span", { className: "badge badge--warn" }, `Check fit: ${w}`))
+        : [el("span", { className: "badge badge--ok" }, "Fit OK: R² ≥ 0.99, back-calculated standards within ±15 % (±20 % at the lowest)")]),
+  );
   $("#calib-standards tbody").replaceChildren(
     ...d.standards.map((s) =>
       el(
@@ -861,7 +880,7 @@ function renderCalibration(d) {
         el("td", {}, s.sample_name || s.injection_id),
         el("td", {}, s.condition),
         el("td", { className: "num" }, s.area === null ? "--" : formatArea(s.area)),
-        el("td", { className: "num" }, s.concentration === null || s.concentration === undefined ? "--" : formatNumber(s.concentration, 3)),
+        el("td", { className: "num" }, s.flag === "< 0 (below range)" ? "< 0" : s.concentration === null || s.concentration === undefined ? "--" : formatNumber(s.concentration, 3)),
         el("td", {}, s.flag ?? ""),
       ),
     ),
@@ -972,6 +991,7 @@ const sig = {
   offset: 0,
   offsetEdited: false,
   source: "aia",
+  labelSource: "condition",
   center: null,
   bw: null,
   key: "",
@@ -1138,11 +1158,9 @@ function shownIds() {
 }
 
 function signalKey(ids) {
-  const meta = ids.map((id) => {
-    const row = rowOf(id);
-    return [id, row.condition, row.sample_name];
-  });
-  return JSON.stringify([meta, sig.source, sig.source === "dad" ? [sig.center, sig.bw] : null]);
+  // Every row counts: the replicate number in a label depends on hidden injections too.
+  const meta = (app.snap?.injections ?? []).map((row) => [row.injection_id, row.condition, row.sample_name]);
+  return JSON.stringify([ids, meta, sig.source, sig.labelSource, sig.source === "dad" ? [sig.center, sig.bw] : null]);
 }
 
 function renderSignal() {
@@ -1252,7 +1270,7 @@ async function loadSignal() {
     } else {
       const key = signalKey(ids);
       if (key !== sig.key) {
-        const query = new URLSearchParams({ ids: ids.join(","), source: sig.source });
+        const query = new URLSearchParams({ ids: ids.join(","), source: sig.source, label: sig.labelSource });
         if (sig.source === "dad") {
           query.set("center", sig.center ?? "");
           query.set("bw", sig.bw ?? "");
@@ -1850,6 +1868,7 @@ async function saveView(button) {
     ids: sig.series.map((s) => s.id),
     colors: sig.series.map((s) => colorOf(s.id)),
     source: sig.source,
+    label: sig.labelSource,
     center: sig.center,
     bw: sig.bw,
     x_range: [u.scales.x.min, u.scales.x.max],
@@ -1897,6 +1916,11 @@ $("#sig-offset").addEventListener("input", (event) => {
 $("#sig-source").addEventListener("change", (event) => {
   sig.source = event.target.value;
   renderSignal();
+});
+
+$("#sig-label").addEventListener("change", (event) => {
+  sig.labelSource = event.target.value;
+  scheduleSignal();
 });
 
 for (const [selector, field] of [
@@ -2165,6 +2189,14 @@ $("#map-file").addEventListener("change", async (event) => {
   event.target.value = "";
   if (file) await openSampleMap(file);
 });
+$("#map-export").addEventListener("click", async (event) => {
+  await run(async () => {
+    const result = await postWithOverwrite("/api/map-export", { output_dir: $("#out-dir").value });
+    if (!result) return;
+    $("#map-report").textContent = `Sample map written to ${result.files[0]}. Edit it in Excel and import it here again.`;
+    $("#map-report").hidden = false;
+  }, event.currentTarget);
+});
 $("#map-cancel").addEventListener("click", () => {
   $("#map-panel").hidden = true;
 });
@@ -2204,16 +2236,22 @@ for (const button of document.querySelectorAll("#viewer [data-kind]")) {
     for (const other of document.querySelectorAll("#viewer [data-kind]")) {
       other.setAttribute("aria-pressed", String(other === button));
     }
+    $("#view-error").disabled = app.view.kind !== "quant";
     scheduleFigure();
   });
 }
+
+$("#view-error").addEventListener("change", (event) => {
+  app.view.error = event.target.value;
+  scheduleFigure();
+});
 
 $("#save-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = event.submitter;
   const outputDir = $("#out-dir").value;
   await run(async () => {
-    const result = await postWithOverwrite("/api/save", { output_dir: outputDir });
+    const result = await postWithOverwrite("/api/save", { output_dir: outputDir, error_bar: app.view.error });
     if (!result) return;
     $("#saved-count").textContent = `${result.files.length} files written.`;
     $("#saved-files").replaceChildren(...result.files.map((path) => el("li", {}, path)));

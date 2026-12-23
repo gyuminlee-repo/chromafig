@@ -378,9 +378,10 @@ class SignalApiTest(ServerCase):
         )
         series = data["series"]
         self.assertEqual([s["id"] for s in series], list(IDS))
-        # Shared condition gets the 1-based injection order; empty condition falls back to the sample name.
+        # A shared condition is told apart by sample name, never by run order; an empty
+        # condition falls back to the sample name.
         self.assertEqual(
-            [s["label"] for s in series], ["trp 0 #1", "trp 0 #2", "trp 5", "S4"]
+            [s["label"] for s in series], ["trp 0 (S1)", "trp 0 (S2)", "trp 5", "S4"]
         )
         for s in series:
             # ChemStation 머리줄처럼 시퀀스 폴더와 .D 이름으로 끝난다.
@@ -903,6 +904,8 @@ class ResultsApiTest(ServerCase):
                 "flag",
                 "model",
                 "weight",
+                "fit_status",
+                "fit_warnings",
             ],
         )
         out = os.path.join(self.tmp, "out")

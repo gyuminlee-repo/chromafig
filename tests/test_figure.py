@@ -207,6 +207,23 @@ class FigureTests(unittest.TestCase):
         self.assertEqual(len(errorbars), 1)
         self.assertEqual(ax.get_ylabel(), "Peak area (mAU·s)")
 
+    def test_error_bar_choice_sets_the_spread_and_the_caption(self):
+        rows = [_row("0", 3, 0, 100.0, 10.0)]
+        sem = 10.0 / np.sqrt(3)
+        # t(0.975, 2) = 4.303: three replicates widen the 95 % CI to 4.3 SEM.
+        for error, half, caption in (
+            ("sd", 10.0, "Mean ± SD"),
+            ("sem", sem, "Mean ± SEM"),
+            ("ci95", sem * 4.302653, "Mean ± 95 % CI"),
+        ):
+            ax = figure.quant_bar(rows, "PeakA", options={"error": error}).axes[0]
+            (bars,) = [c for c in ax.containers if isinstance(c, ErrorbarContainer)]
+            (segment,) = bars.lines[2][0].get_segments()
+            self.assertAlmostEqual(segment[1][1] - 100.0, half, places=4)
+            self.assertIn(caption, [t.get_text() for t in ax.texts])
+        with self.assertRaises(ValueError):
+            figure.quant_bar(rows, "PeakA", options={"error": "se"})
+
     def test_reference_conditions_are_grey_and_keep_sample_colours(self):
         rows = [_row("0", 3, 0, 100.0, 10.0), _row("Std 1", 1, 0, 50.0, None)]
         plain = figure.quant_bar(rows[:1], "PeakA").axes[0]

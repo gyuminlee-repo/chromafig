@@ -49,6 +49,43 @@ _GUESSES = {
 }
 
 
+EXPORT_COLUMNS = (
+    "seq",
+    "injection_id",
+    "vial",
+    "sample_name",
+    "condition",
+    "role",
+    "concentration",
+    "include",
+)
+
+
+def export_csv(rows: list[dict]) -> str:
+    """현재 표를 대응표 CSV 글로 낸다. 다시 가져오면 같은 표가 된다.
+
+    rows 는 EXPORT_COLUMNS 를 키로 갖는다. 앞에 UTF-8 BOM 을 붙여 Excel 이 한글과 µ 를 깨지 않고 연다.
+    """
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(EXPORT_COLUMNS)
+    for row in rows:
+        conc = row["concentration"]
+        writer.writerow(
+            [
+                row["seq"],
+                row["injection_id"],
+                row["vial"],
+                row["sample_name"],
+                row["condition"],
+                row["role"],
+                "" if conc is None else repr(float(conc)),
+                "true" if row["include"] else "false",
+            ]
+        )
+    return "\ufeff" + buf.getvalue()
+
+
 class MapError(ValueError):
     """대응표를 적용할 수 없을 때. 메시지는 사용자에게 그대로 보인다."""
 
