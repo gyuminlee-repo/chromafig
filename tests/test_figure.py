@@ -12,8 +12,8 @@ from matplotlib.colors import to_hex
 from matplotlib.container import BarContainer, ErrorbarContainer
 from matplotlib.text import Text
 
-from chromafig import figure
-from chromafig.models import Injection, Peak, PeakDefinition, PeakHit
+from chromafig import figure, peaks
+from chromafig.models import NO_SIGNAL_FILE, Injection, Peak, PeakDefinition, PeakHit
 
 
 def _injection(injection_id, condition, signal=True):
@@ -40,6 +40,7 @@ def _row(condition, n_detected, n_missing, mean, sd, peak_name="PeakA"):
         "n_total": n_detected + n_missing,
         "n_detected": n_detected,
         "n_missing": n_missing,
+        "n_not_detected": n_missing,
         "mean_area": mean,
         "sd_area": sd,
         "sem_area": sd / np.sqrt(n_detected) if sd is not None else None,
@@ -249,7 +250,7 @@ class FigureTests(FigureCase):
         self.assertEqual(len(bars), 1)
         self.assertIn("not detected", [t.get_text() for t in ax.texts])
         labels = [t.get_text() for t in ax.get_xticklabels()]
-        self.assertEqual(labels, ["0\nn=3", "5\nn=0 +3 missing"])
+        self.assertEqual(labels, ["0\nn=3", "5\nn=0 +3 n.d."])
 
     def test_points_overlay_detected_areas(self):
         injections = [_injection("a.D", "0"), _injection("b.D", "0")]
@@ -271,6 +272,25 @@ class FigureTests(FigureCase):
         ax = figure.quant_bar(rows, "PeakA", hits, injections).axes[0]
         self.assertEqual(sum(len(c.get_offsets()) for c in ax.collections), 1)
 
+    def test_not_detected_reads_nd_and_a_missing_signal_file_no_signal(self):
+        # R3-16: the area figure uses n.d. as the concentration figure does.
+        injections = [_injection(f"{i}.D", "5") for i in "abc"]
+        peak = Peak(
+            index=0, rt=4.85, start=4.8, end=4.9, width=0.05, area=100.0,
+            height=50.0, symmetry=1.0,
+        )
+        hits = [
+            PeakHit("a.D", "PeakA", True, peak, 1, None),
+            PeakHit("b.D", "PeakA", False, None, 0, "no_peak_in_window"),
+            PeakHit("c.D", "PeakA", False, None, 0, NO_SIGNAL_FILE),
+        ]
+        (row,) = peaks.summarize(hits, injections, ["a.D", "b.D", "c.D"])
+        self.assertEqual((row["n_missing"], row["n_not_detected"]), (2, 1))
+        ax = figure.quant_bar([row], "PeakA").axes[0]
+        self.assertEqual(
+            [t.get_text() for t in ax.get_xticklabels()], ["5\nn=1 +1 n.d. +1 no signal"]
+        )
+
     def test_quant_bar_text_does_not_overlap_with_nine_long_conditions(self):
         rows = [
             _row(c, 5, 0, 100.0 + 10 * i, 8.0) for i, c in enumerate(_LONG_CONDITIONS)
@@ -280,7 +300,7 @@ class FigureTests(FigureCase):
         fig = figure.quant_bar(rows, "PeakA")
         self.assertIn("not detected", [t.get_text() for t in fig.axes[0].texts])
         self.assertIn(
-            f"{_LONG_CONDITIONS[6]}\nn=4 +1 missing",
+            f"{_LONG_CONDITIONS[6]}\nn=4 +1 n.d.",
             [t.get_text() for t in fig.axes[0].get_xticklabels()],
         )
         self.assert_no_text_overlap(fig)

@@ -1163,5 +1163,148 @@ class PageTest(ServerCase):
         self.assertEqual(state["files"], [os.path.join(out, "chromafig.json")])
         self.assertTrue(state["count"].startswith("Only the session (chromafig.json) was written"))
 
+    def test_untick_on_a_peaks_row_names_the_other_peaks_with_undo(self) -> None:
+        # R3-04: Include is one switch for every peak; Peak B has no peak in the fixture.
+        self.load()
+        self.call(
+            "POST",
+            "/api/peaks",
+            {
+                "definitions": [
+                    {"name": "Peak A", "lo": 1.9, "hi": 2.1},
+                    {"name": "Peak B", "lo": 1.0, "hi": 1.2},
+                ]
+            },
+        )
+        state = self.js(
+            f"""
+            render(await api("GET", "/api/injections"));
+            await loadResults();
+            app.results.tab = "peaks";
+            renderResults(app.results.data);
+            const id = {json.dumps(IDS[0])};
+            const row = [...document.querySelectorAll("#results-table tbody tr")].find(
+              (tr) => tr.querySelector(`[aria-label="Include ${{id}}"]`)
+                && [...tr.cells].some((td) => td.textContent === "Peak A"));
+            const input = row.querySelector("input[type=checkbox]");
+            const original = sendEdit;
+            let sent = null;
+            sendEdit = (...args) => (sent = original(...args));
+            input.checked = false;
+            input.dispatchEvent(new Event("change"));
+            await sent;
+            const box = document.querySelector("#results-include-note");
+            const note = {{ text: box.textContent, hidden: box.hidden, title: input.title }};
+            const include = async () =>
+              (await api("GET", "/api/injections")).injections.find((r) => r.injection_id === id).include;
+            const unticked = await include();
+            document.querySelector("#results-include-undo").click();
+            await sent;
+            sendEdit = original;
+            return {{ note, unticked, undone: await include(), hiddenAfter: box.hidden }};
+            """
+        )
+        self.assertEqual(
+            state["note"]["text"],
+            f"Include is one switch for every peak: {IDS[0]} is also left out of Peak B "
+            "(not detected). Undo",
+        )
+        self.assertFalse(state["note"]["hidden"])
+        self.assertTrue(state["note"]["title"].endswith("of every peak"))
+        self.assertFalse(state["unticked"])
+        self.assertTrue(state["undone"])
+        self.assertTrue(state["hiddenAfter"])
+
+    def test_statistics_box_says_why_no_pair_is_tested(self) -> None:
+        # R3-14: trp 5 has no detected value, so only one condition can be tested.
+        self.load()
+        self.call("POST", "/api/statistics", {"enabled": True})
+        state = self.js(
+            """
+            render(await api("GET", "/api/injections"));
+            selectKind("quant");
+            await loadResults();
+            const box = document.querySelector("#stat-untested");
+            const onQuant = { text: box.textContent, hidden: box.hidden };
+            selectKind("chromatogram");
+            const method = () => document.querySelector("#stat-note").textContent;
+            const onlySignificant = method();
+            renderStatistics({ ...app.snap, statistics: { ...app.snap.statistics, show_ns: true } });
+            return { onQuant, onChromatogram: box.hidden, onlySignificant, every: method() };
+            """
+        )
+        self.assertEqual(
+            state["onQuant"],
+            {
+                "text": "Not tested: trp 5 has no value; a test needs two conditions "
+                "with 2 or more values.",
+                "hidden": False,
+            },
+        )
+        self.assertTrue(state["onChromatogram"])
+        self.assertIn("Only pairs with p < 0.05 get a bracket;", state["onlySignificant"])
+        self.assertIn("Every tested pair gets a bracket;", state["every"])
+
+    def test_save_lists_fits_to_check_with_a_way_to_their_panel(self) -> None:
+        # R3-03: the server builds calibration_notes; the page lists them above Save.
+        self.load()
+        state = self.js(
+            """
+            render(await api("GET", "/api/injections"));
+            await loadResults();
+            app.results.data.calibration_notes = [{ peak: "Peak A", check: true, r2: -2.369,
+              warning: "R² -2.37 is below 0.99.", shared: true, owners: ["IAA"] }];
+            renderCalibrationNotes();
+            const box = document.querySelector("#save-calib-note");
+            const shown = { text: box.textContent, hidden: box.hidden };
+            const original = openCalibrationOf;
+            let opened = null;
+            openCalibrationOf = (peak) => (opened = original(peak));
+            box.querySelector("button").click();
+            await opened;
+            openCalibrationOf = original;
+            return { shown, peak: app.view.peak, panel: !document.querySelector("#calib").hidden };
+            """
+        )
+        self.assertEqual(
+            state["shown"]["text"],
+            "Save also writes the calibration and concentration figures and CSVs of these "
+            "peaks; check them first:Peak A: Check fit (R² -2.37): R² -2.37 is below "
+            "0.99; every standard level comes from the shared Conc. column, while IAA has "
+            "levels of its own. Open calibration",
+        )
+        self.assertFalse(state["shown"]["hidden"])
+        self.assertEqual((state["peak"], state["panel"]), ("Peak A", True))
+
+    def test_prism_note_and_saved_list_carry_the_flag_note(self) -> None:
+        # R3-02: the flag note of a concentration table, in the Prism note and the file list.
+        self.load()
+        flag = "Of the 2 measured values copied, 2 are below the LOD."
+        state = self.js(
+            f"""
+            let copied = null;
+            writeClipboard = async (text) => {{ copied = text; }};
+            render(await api("GET", "/api/injections"));
+            await loadResults();
+            const tables = app.results.data.prism["Peak A"];
+            tables.concentration = {{ ...tables.area, unit: "µM", flag_note: {json.dumps(flag)} }};
+            document.querySelector("#prism-quantity").value = "concentration";
+            await copyForPrism(document.querySelector("#prism-copy"));
+            const csv = "/out/Peak A_concentration_prism.csv";
+            renderSavedFiles({{ files: ["/out/peaks.csv", csv], notes: {{ [csv]: {json.dumps(flag)} }},
+                                folder: null }});
+            return {{ note: document.querySelector("#prism-note").textContent,
+                      items: [...document.querySelectorAll("#saved-files li")].map((li) => li.textContent),
+                      spans: document.querySelectorAll("#saved-files .files__note").length }};
+            """
+        )
+        self.assertTrue(state["note"].startswith("Copied Peak A concentrations"), state["note"])
+        self.assertIn(flag, state["note"])
+        self.assertEqual(
+            state["items"], ["/out/peaks.csv", f"/out/Peak A_concentration_prism.csv{flag}"]
+        )
+        self.assertEqual(state["spans"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -155,7 +155,7 @@ class NotDetectedTest(_FigureCase):
         (conc,) = _dicts(result["concentration_summary"]["Peak A"])
         self.assertAlmostEqual(conc["mean_concentration"], lod / 2)
         self.assertEqual((conc["n_quantified"], conc["n_not_detected"]), (0, 1))
-        self.assertEqual(conc["not_detected_as"], f"LOD/2 = {lod / 2:.4g} µM")
+        self.assertEqual(conc["not_detected_as"], f"LOD/2 = {lod / 2:.4g} µM (n.d., < LOD and < 0)")
         self.assertEqual(
             result["prism"]["Peak A"]["concentration"]["values"], [[lod / 2]]
         )
@@ -164,7 +164,7 @@ class NotDetectedTest(_FigureCase):
         self.assertEqual(
             area["not_detected_as"], "left out (LOD/2 is for concentrations)"
         )
-        self.assertIn("n.d. = LOD/2", self.svg("concentration"))
+        self.assertIn("n.d., &lt; LOD, &lt; 0 = LOD/2", self.svg("concentration"))
 
         out = self.save()
         self.assertEqual(

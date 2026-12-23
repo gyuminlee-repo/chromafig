@@ -88,10 +88,15 @@ class ConditionListTest(_FigureCase):
 
     def test_narrow_preview_carries_the_fit_note(self) -> None:
         self.assertNotIn("<dc:description>", self.svg())
-        self.options(size="custom", custom_mm=40)
+        # Long display names: "+1 n.d." alone is short enough to lie level at 40 mm.
+        self.options(
+            size="custom",
+            custom_mm=40,
+            labels={"trp 0": "Tryptophan 0", "trp 5": "Tryptophan 5"},
+        )
         match = re.search(r"<dc:description>([^<]+)</dc:description>", self.svg())
         assert match is not None
-        self.assertIn("stand upright; from ", match.group(1))
+        self.assertIn("stand upright", match.group(1))
         self.assertIn(" mm they lie level.", match.group(1))
 
     def test_hide_name_colour_and_n_line(self) -> None:

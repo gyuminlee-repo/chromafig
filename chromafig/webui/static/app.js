@@ -241,7 +241,7 @@ function resultRowFlag(entry, row, outliers) {
   if (entry.id === "summary") return row[at("suggestion")] || "";
   if (entry.id !== "peaks") return "";
   const key = `${row[at("injection_id")]}|${row[at("peak_name")]}`;
-  return outliers.has(key) ? "Possible outlier (Grubbs, alpha 0.05). Untick Include to leave it out." : "";
+  return outliers.has(key) ? "Possible outlier (Grubbs, alpha 0.05). Untick Include to leave it out of every peak." : "";
 }
 
 function renderResultFlags(data) {
@@ -249,7 +249,7 @@ function renderResultFlags(data) {
   const flagged = (data?.summary?.rows || []).filter((row) => row[data.summary.columns.indexOf("suggestion")]);
   box.hidden = flagged.length === 0;
   box.textContent = flagged.length
-    ? `${plural(flagged.length, "summary row")} flagged (high CV or a possible outlier), highlighted in Summary and Peaks. These are suggestions only: untick Include on a Peaks row to leave an injection out.`
+    ? `${plural(flagged.length, "summary row")} flagged (high CV or a possible outlier), highlighted in Summary and Peaks. These are suggestions only: untick Include on a Peaks row to leave an injection out of every peak.`
     : "";
 }
 
@@ -573,8 +573,11 @@ function renderResults(data) {
                 type: "checkbox",
                 checked: value === true,
                 "aria-label": `Include ${id}`,
-                title: "Untick to leave this injection out of the summary, figures and statistics",
-                onchange: (event) => sendEdit(id, "include", event.target.checked),
+                title: "Untick to leave this injection out of the summary, figures and statistics of every peak",
+                onchange: (event) => {
+                  renderIncludeNote(event.target.checked ? null : id, row[table.columns.indexOf("peak_name")]);
+                  sendEdit(id, "include", event.target.checked);
+                },
               }),
             );
           }
@@ -599,12 +602,62 @@ function renderResults(data) {
   copy.textContent = "Copy table";
 }
 
+/* Include is one switch per injection, so unticking a Peaks row for one peak also takes the
+   injection out of every other peak. Name those peaks and the value there, with Undo. */
+function includeNoteText(id, peak, data) {
+  const table = data?.peaks;
+  if (!table || (app.snap?.definitions?.length ?? 0) < 2) return "";
+  const at = (column) => table.columns.indexOf(column);
+  const outliers = new Set((data.outliers || []).map((o) => `${o.injection_id}|${o.peak_name}`));
+  const others = table.rows
+    .filter((row) => row[at("injection_id")] === id && row[at("peak_name")] !== peak)
+    .map((row) => {
+      const other = row[at("peak_name")];
+      const area = row[at("area")];
+      if (area === null || area === undefined) return `${other} (not detected)`;
+      const flagged = outliers.has(`${id}|${other}`) ? "flagged" : "not flagged";
+      return `${other} (${formatArea(area)}, ${flagged})`;
+    });
+  if (!others.length) return "";
+  const listed = others.length > 1 ? `${others.slice(0, -1).join(", ")} and ${others.at(-1)}` : others[0];
+  return `Include is one switch for every peak: ${id} is also left out of ${listed}.`;
+}
+
+function renderIncludeNote(id, peak) {
+  const box = $("#results-include-note");
+  const text = id ? includeNoteText(id, peak, app.results.data) : "";
+  box.hidden = !text;
+  box.replaceChildren(
+    ...(text
+      ? [
+          el("span", {}, `${text} `),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "btn",
+              id: "results-include-undo",
+              onclick: () => {
+                renderIncludeNote(null);
+                sendEdit(id, "include", true);
+              },
+            },
+            "Undo",
+          ),
+        ]
+      : []),
+  );
+}
+
 function scheduleResults() {
   clearTimeout(app.results.timer);
   app.results.timer = setTimeout(loadResults, 180);
 }
 
 async function loadResults() {
+  // A load now supersedes one scheduled for later; that one would take a newer ticket while
+  // this load is in flight and leave its caller with the results from before.
+  clearTimeout(app.results.timer);
   if (!app.snap?.open) {
     renderResults(null);
     return;
@@ -616,6 +669,7 @@ async function loadResults() {
     app.results.data = data;
     renderResults(data);
     renderUnitNote();
+    renderStatUntested();
   } catch (error) {
     if (ticket === app.results.ticket) showError(error.message);
   }
@@ -699,6 +753,7 @@ function prismTable(prism, layout, quantity = "area") {
     left: prism.left,
     quantity: column === "area" ? "areas" : "concentrations",
     fillText: prism.fill_text,
+    flagNote: prism.flag_note || "",
   };
 }
 
@@ -717,7 +772,12 @@ function prismNote(peak, result) {
   } else {
     parts.push(`${peak}: no sample condition is shown in the figure, so nothing was copied.`);
   }
-  if (left.filled) parts.push(`${left.filled} not detected counted as ${result.fillText}.`);
+  if (left.filled) {
+    const what = result.quantity === "concentrations" ? "without a value to report (not detected, < LOD or < 0)" : "not detected";
+    parts.push(`${left.filled} ${what} counted as ${result.fillText}.`);
+  }
+  // Limits, range and fit status: the copied numbers alone do not show them.
+  if (result.flagNote) parts.push(result.flagNote);
   const skipped = [
     [left.excluded, "excluded"],
     [left.not_detected, "not detected"],
@@ -1537,8 +1597,20 @@ function renderStatistics(snap) {
     $(id).disabled = !options.enabled;
   }
   $("#stat-note").textContent = options.enabled
-    ? `${STAT_METHODS[`${options.test} ${options.comparison}`]} Conditions with fewer than two values are not tested. ${options.show_ns ? "Every tested pair" : "Only pairs with p < 0.05"} get a bracket; see the stats tab in step 05 for every p value.`
+    ? `${STAT_METHODS[`${options.test} ${options.comparison}`]} Conditions with fewer than two values are not tested. ${options.show_ns ? "Every tested pair gets" : "Only pairs with p < 0.05 get"} a bracket; see the stats tab in step 05 for every p value.`
     : "Off: figures have no significance marks.";
+  renderStatUntested();
+}
+
+/* With no pair tested the figure has no bracket at all; say why, so "not tested" never reads
+   as "no difference". The reason comes with the stats table of the peak and kind on show. */
+function renderStatUntested() {
+  const data = app.results.data;
+  const kind = app.view.kind;
+  const tables = kind === "quant" ? data?.statistics : kind === "concentration" ? data?.concentration_statistics : null;
+  const note = (app.snap?.statistics?.enabled && tables?.[app.view.peak]?.note) || "";
+  $("#stat-untested").hidden = !note;
+  $("#stat-untested").textContent = note;
 }
 
 $("#stat-enabled").addEventListener("change", (event) => postStatistics({ enabled: event.target.checked }));
@@ -1573,6 +1645,7 @@ function selectKind(kind) {
   $("#view-error").disabled = kind === "chromatogram" || kind === "calibration";
   $("#fig-annotate-field").hidden = kind !== "calibration";
   renderUnitNote();
+  renderStatUntested();
   renderPrismQuantity();
   renderAxisFields();
   scheduleFigure();
@@ -1831,6 +1904,57 @@ function renderUnitNote() {
   $("#fig-unit-note").textContent = shown ? text : "";
   $("#save-unit-note").hidden = !unitless.length;
   $("#save-unit-note").textContent = text;
+  renderCalibrationNotes();
+}
+
+/* Save writes calibration and concentration files for every fitted peak. Before Save, list
+   the fits marked Check fit and the peaks fitted only from the shared Conc. column while
+   another peak has levels of its own, each with a way to its Calibration panel. */
+function calibrationNoteText(note) {
+  const parts = [];
+  if (note.check) {
+    // Three significant figures, as the fit warnings and the Prism note print R².
+    const r2 = note.r2 === null || note.r2 === undefined ? "" : ` (R² ${Number(note.r2.toPrecision(3))})`;
+    parts.push(`Check fit${r2}${note.warning ? `: ${note.warning.replace(/\.$/, "")}` : ""}`);
+  }
+  if (note.shared) {
+    const verb = note.owners.length === 1 ? "has" : "have";
+    parts.push(`every standard level comes from the shared Conc. column, while ${note.owners.join(", ")} ${verb} levels of its own`);
+  }
+  return `${note.peak}: ${parts.join("; ")}.`;
+}
+
+function renderCalibrationNotes() {
+  const notes = app.results.data?.calibration_notes ?? [];
+  const box = $("#save-calib-note");
+  box.hidden = !notes.length;
+  box.replaceChildren(
+    ...(notes.length
+      ? [
+          el("span", {}, "Save also writes the calibration and concentration figures and CSVs of these peaks; check them first:"),
+          el(
+            "ul",
+            { className: "save__calib-list" },
+            ...notes.map((note) =>
+              el(
+                "li",
+                {},
+                `${calibrationNoteText(note)} `,
+                el("button", { type: "button", className: "btn", onclick: () => openCalibrationOf(note.peak) }, "Open calibration"),
+              ),
+            ),
+          ),
+        ]
+      : []),
+  );
+}
+
+async function openCalibrationOf(peak) {
+  const select = $("#view-peak");
+  select.value = peak;
+  select.dispatchEvent(new Event("change"));
+  await loadCalibration();
+  $("#calib").scrollIntoView({ block: "start" });
 }
 
 $("#calib-model").addEventListener("change", (event) => loadCalibration({ model: event.target.value }));
@@ -4797,16 +4921,26 @@ $("#save-form").addEventListener("submit", async (event) => {
   await run(async () => {
     const result = await postWithOverwrite("/api/save", { output_dir: outputDir, error_bar: app.view.error });
     if (!result) return;
-    $("#saved-count").textContent = app.snap.definitions.length
-      ? `${plural(result.files.length, "file")} written.`
-      : "Only the session (chromafig.json) was written, as no peak is defined yet; it keeps the table for the next start. Add a peak in step 04 for figures and CSVs.";
-    $("#saved-files").replaceChildren(...result.files.map((path) => el("li", {}, path)));
-    showOpenFolder("#saved", result.folder);
-    $("#saved").hidden = false;
+    renderSavedFiles(result);
     // Save resets the count of changes not saved yet.
     render(await api("GET", "/api/injections"));
   }, button);
 });
+
+function renderSavedFiles(result) {
+  $("#saved-count").textContent = app.snap.definitions.length
+    ? `${plural(result.files.length, "file")} written.`
+    : "Only the session (chromafig.json) was written, as no peak is defined yet; it keeps the table for the next start. Add a peak in step 04 for figures and CSVs.";
+  // A concentration Prism CSV holds the numbers alone; its limits and fit status go here.
+  const notes = result.notes || {};
+  $("#saved-files").replaceChildren(
+    ...result.files.map((path) =>
+      el("li", {}, path, ...(notes[path] ? [el("span", { className: "files__note" }, notes[path])] : [])),
+    ),
+  );
+  showOpenFolder("#saved", result.folder);
+  $("#saved").hidden = false;
+}
 
 /* Open folder under a list of written files: the server shows the folder in Explorer, Finder or
    the file manager; it opens only folders this run wrote into. */

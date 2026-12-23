@@ -34,10 +34,16 @@ from PIL import Image
 from scipy import stats
 
 from chromafig.models import Injection, Peak, PeakDefinition, PeakHit
-from chromafig.peaks import OUT_OF_RANGE_FLAGS
+from chromafig.peaks import OUT_OF_RANGE_FLAGS, unquantified
 
 # Point style of a concentration under the LOD or LOQ: a hollow down triangle.
 BELOW_LIMIT = "below limit"
+# Point style of a value put in by Not detected counts as (0 or LOD/2): a grey x, so a
+# substituted value never looks measured.
+FILLED = "filled in"
+# The concentration axis runs up to the LOQ line only while the LOQ lies within this factor
+# of the data top; further up it would press every bar and point onto the x axis.
+LOQ_AXIS_FACTOR = 1.5
 
 DEFAULT_STYLE = Path(__file__).resolve().parent / "styles" / "default.mplstyle"
 
@@ -875,8 +881,9 @@ def _condition_bars(
 
     An entry holds condition, n, mean, sd, sem and count (the text under the label). points
     maps a condition to (value, style) pairs: style False is a filled dot, True a hollow
-    one and BELOW_LIMIT a hollow down triangle. Shared by the area and concentration
-    figures.
+    one, BELOW_LIMIT a hollow down triangle and FILLED a grey x. Shared by the area and
+    concentration figures. options['fill_what'] names what the fill stands in for in the
+    note (default n.d.).
     """
     error = options.get("error", "sd")
     if error not in _ERROR_KINDS:
@@ -943,9 +950,20 @@ def _condition_bars(
             tops[position[condition]] = max(
                 tops[position[condition]], *(v for v, _ in values)
             )
-        for style in (False, True, BELOW_LIMIT):
+        for style in (False, True, BELOW_LIMIT, FILLED):
             pick = [j for j, (_, h) in enumerate(values) if h is style]
             if not pick:
+                continue
+            if style is FILLED:
+                ax.scatter(
+                    xs[pick],
+                    [values[j][0] for j in pick],
+                    s=18,
+                    marker="x",
+                    color="0.4",
+                    linewidths=0.9,
+                    zorder=3,
+                )
                 continue
             ax.scatter(
                 xs[pick],
@@ -992,7 +1010,10 @@ def _condition_bars(
     # replicate counts as when it enters the mean.
     note = _ERROR_TEXT[error]
     if options.get("fill") is not None:
-        note += f"; n.d. = {options.get('fill_text') or _fill_number(options['fill'])}"
+        what = options.get("fill_what", "n.d.")
+        note += (
+            f"; {what} = {options.get('fill_text') or _fill_number(options['fill'])}"
+        )
     ax.text(
         1.0,
         1.01,
@@ -1224,7 +1245,13 @@ def quant_bar(
         if filled:
             count += f" +{filled} {_fill_label(options)}"
         elif r["n_missing"] > 0:
-            count += f" +{r['n_missing']} missing"
+            # Not detected is n.d., as in the concentration figure; an injection without a
+            # signal file has no chromatogram to look in.
+            not_detected = r.get("n_not_detected", r["n_missing"])
+            if not_detected:
+                count += f" +{not_detected} n.d."
+            if r["n_missing"] > not_detected:
+                count += f" +{r['n_missing'] - not_detected} no signal"
         entries.append(
             {
                 "condition": r["condition"],
@@ -1235,7 +1262,7 @@ def quant_bar(
                 "count": count,
             }
         )
-    points: dict[str, list[tuple[float, bool]]] = {}
+    points: dict[str, list[tuple[float, bool | str]]] = {}
     if hits is not None and injections is not None:
         condition_of = {inj.injection_id: inj.condition for inj in injections}
         for hit in hits:
@@ -1245,9 +1272,11 @@ def quant_bar(
             if hit.detected and hit.peak is not None:
                 points.setdefault(condition, []).append((hit.peak.area, False))
             elif fill is not None:
-                points.setdefault(condition, []).append((fill, False))
+                points.setdefault(condition, []).append((fill, FILLED))
     _, y_label = default_axis_labels("quant", peak_name, "")
-    fig, _ = _condition_bars(entries, points, y_label, "not detected", options)
+    fig, ax = _condition_bars(entries, points, y_label, "not detected", options)
+    if any(h is FILLED for vs in points.values() for _, h in vs):
+        _point_key(ax, [f"× n.d. counted as {_fill_text(options)}"])
     return fig
 
 
@@ -1262,25 +1291,32 @@ def concentration_bar(
     """Mean calibrated concentration per condition, in the order summary_rows arrive.
 
     summary_rows come from peaks.summarize_concentrations, samples from a calibration
-    payload. Points outside the standard range are hollow and a dashed line marks the LOQ.
-    The n line counts not detected (n.d.) and below zero (<0) injections apart. Options are
-    those of quant_bar; options['fill'] is a concentration here.
+    payload. Points outside the standard range are hollow and a dashed line marks the LOQ
+    while it lies within LOQ_AXIS_FACTOR of the data top; above that the axis keeps to the
+    data and the key line gives the LOQ. The n line counts not detected (n.d.) and below
+    zero (<0) injections apart. Options are those of quant_bar; options['fill'] is a
+    concentration here and stands in for every peaks.unquantified sample (n.d., < LOD and
+    < 0), each drawn as a grey x.
     """
     options = options or {}
     fill = options.get("fill")
+    has_lod = fit.get("lod") is not None and fit["lod"] > 0
+    what = "n.d., < LOD, < 0" if has_lod else "n.d., < 0"
     entries = []
     for r in summary_rows:
         filled = r.get("n_filled", 0)
         not_detected = r.get("n_not_detected", 0)
         below_zero = r.get("n_below_zero", 0)
-        other = r["n_total"] - r["n_quantified"] - not_detected - below_zero
         count = f"n={r['n_quantified']}"
         if filled:
-            count += f" +{filled} {_fill_label(options)}"
-        elif not_detected:
-            count += f" +{not_detected} n.d."
-        if below_zero:
-            count += f" +{below_zero} <0"
+            count += f" +{filled} {_fill_label(options, '<LOD' if has_lod else 'n.d.')}"
+            other = r["n_total"] - r["n_quantified"] - filled
+        else:
+            if not_detected:
+                count += f" +{not_detected} n.d."
+            if below_zero:
+                count += f" +{below_zero} <0"
+            other = r["n_total"] - r["n_quantified"] - not_detected - below_zero
         if other > 0:
             count += f" +{other} no value"
         entries.append(
@@ -1295,33 +1331,17 @@ def concentration_bar(
         )
     points: dict[str, list[tuple[float, bool | str]]] = {}
     for s in samples:
-        if s.get("concentration") is not None:
+        if fill is not None and unquantified(s):
+            points.setdefault(s["condition"], []).append((fill, FILLED))
+        elif s.get("concentration") is not None:
             style: bool | str = (
                 BELOW_LIMIT if s.get("limit") else s.get("flag") in OUT_OF_RANGE_FLAGS
             )
             points.setdefault(s["condition"], []).append((s["concentration"], style))
-        elif fill is not None and s.get("area") is None:
-            points.setdefault(s["condition"], []).append((fill, False))
     _, y_label = default_axis_labels("concentration", peak_name, unit)
-    fig, ax = _condition_bars(entries, points, y_label, "no value", options)
-    loq = fit.get("loq")
-    if loq is not None and loq > 0:
-        ax.axhline(loq, color="0.4", lw=0.8, ls="--", zorder=0)
-        ax.text(
-            1.0,
-            loq,
-            " LOQ",
-            transform=mtransforms.blended_transform_factory(ax.transAxes, ax.transData),
-            ha="left",
-            va="center",
-            fontsize="small",
-        )
-        values = [v for vs in points.values() for v, _ in vs]
-        top = max([loq, *values]) * 1.12
-        # Brackets have already raised the top; the LOQ line must not cut them off.
-        if options.get("brackets"):
-            top = max(top, ax.get_ylim()[1])
-        ax.set_ylim(0, top)
+    fig, ax = _condition_bars(
+        entries, points, y_label, "no value", {**options, "fill_what": what}
+    )
     styles = {h for vs in points.values() for _, h in vs}
     keys = [
         text
@@ -1331,6 +1351,35 @@ def concentration_bar(
         )
         if any(h is style for h in styles)
     ]
+    if FILLED in styles:
+        keys.append(f"× {what} counted as {_fill_text(options)}")
+    loq = fit.get("loq")
+    if loq is not None and loq > 0:
+        # The autoscaled top already holds the points, error bars and brackets.
+        data_top = ax.get_ylim()[1]
+        if not styles or loq <= LOQ_AXIS_FACTOR * data_top:
+            ax.axhline(loq, color="0.4", lw=0.8, ls="--", zorder=0)
+            ax.text(
+                1.0,
+                loq,
+                " LOQ",
+                transform=mtransforms.blended_transform_factory(
+                    ax.transAxes, ax.transData
+                ),
+                ha="left",
+                va="center",
+                fontsize="small",
+            )
+            ax.set_ylim(0, max(loq * 1.12, data_top))
+        else:
+            unit_text = f" {unit}" if unit else ""
+            keys.append(f"LOQ = {loq:.3g}{unit_text} (above the axis)")
+    _point_key(ax, keys)
+    return fig
+
+
+def _point_key(ax: Axes, keys: Sequence[str]) -> None:
+    """The key of the point markers on the left above the plot, opposite the error bar note."""
     if keys:
         ax.text(
             0.0,
@@ -1341,16 +1390,19 @@ def concentration_bar(
             va="bottom",
             fontsize="small",
         )
-    return fig
 
 
 def _fill_number(value: float) -> str:
     return f"{value:.3g}"
 
 
-def _fill_label(options: dict) -> str:
-    """'n.d.=0' or 'n.d.=LOD/2' under a bar: the not detected injections counted in."""
-    return f"n.d.={options.get('fill_text') or _fill_number(options['fill'])}"
+def _fill_text(options: dict) -> str:
+    return options.get("fill_text") or _fill_number(options["fill"])
+
+
+def _fill_label(options: dict, what: str = "n.d.") -> str:
+    """'n.d.=0' or '<LOD=LOD/2' under a bar: the injections counted in with the fill."""
+    return f"{what}={_fill_text(options)}"
 
 
 _MODEL_TEXT = {"linear": "linear", "origin": "linear through origin", "power": "power"}

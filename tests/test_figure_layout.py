@@ -13,6 +13,7 @@ matplotlib.use("Agg")
 import numpy as np
 from matplotlib.collections import PathCollection
 from matplotlib.colors import to_hex
+from matplotlib.markers import MarkerStyle
 
 from chromafig import calibration, figure, peaks
 from tests.test_figure import (
@@ -44,7 +45,7 @@ class ConditionOptionsTest(FigureCase):
         options = {"labels": {"0": "Control"}, "colors": {"5": "#123456"}}
         ax = figure.quant_bar(rows, "PeakA", options=options).axes[0]
         ticks = [t.get_text() for t in ax.get_xticklabels()]
-        self.assertEqual(ticks, ["Control\nn=3", "5\nn=3 +2 missing"])
+        self.assertEqual(ticks, ["Control\nn=3", "5\nn=3 +2 n.d."])
         bars = ax.containers[0]
         self.assertEqual(to_hex(bars[1].get_facecolor()), "#123456")
 
@@ -135,7 +136,7 @@ class NarrowWidthTest(FigureCase):
         self,
     ):
         words = {w for c in _PAPER_CONDITIONS for w in c.split()}
-        words |= {"n=3", "+1", "missing", "(n=3", "missing)"}
+        words |= {"n=3", "+1", "n.d.", "(n=3", "n.d.)"}
         fig = figure.quant_bar(self.rows(), "PeakA", options={"width_mm": 40.0})
         ticks = fig.axes[0].get_xticklabels()
         self.assertEqual({t.get_rotation() for t in ticks}, {90.0})
@@ -331,8 +332,9 @@ class ConcentrationFigureTest(FigureCase):
         )
 
         (row,) = peaks.summarize_concentrations(samples, "IAA", loq=1.0, fill=0.25)
-        self.assertEqual((row["n_quantified"], row["n_filled"]), (1, 2))
-        self.assertAlmostEqual(row["mean_concentration"], (2.0 + 0.25 + 0.25) / 3)
+        # The fill stands in for the below-zero sample too (R3-01), not only for n.d.
+        self.assertEqual((row["n_quantified"], row["n_filled"]), (1, 3))
+        self.assertAlmostEqual(row["mean_concentration"], (2.0 + 3 * 0.25) / 4)
         self.assertEqual(row["n_below_loq"], 0)
         fig = figure.concentration_bar(
             [row],
@@ -344,16 +346,70 @@ class ConcentrationFigureTest(FigureCase):
         )
         ax = fig.axes[0]
         self.assertEqual(
-            [t.get_text() for t in ax.get_xticklabels()], ["b\nn=1 +2 n.d.=LOD/2 +1 <0"]
+            [t.get_text() for t in ax.get_xticklabels()], ["b\nn=1 +3 n.d.=LOD/2"]
         )
-        self.assertIn("Mean ± SD; n.d. = LOD/2", [t.get_text() for t in ax.texts])
+        self.assertIn("Mean ± SD; n.d., < 0 = LOD/2", [t.get_text() for t in ax.texts])
         points = [
             float(y)
             for c in ax.collections
             if isinstance(c, PathCollection)
             for _, y in np.asarray(c.get_offsets())
         ]
-        self.assertEqual(sorted(points), [0.25, 0.25, 2.0])
+        self.assertEqual(sorted(points), [0.25, 0.25, 0.25, 2.0])
+
+    def test_substituted_points_are_a_grey_x_under_the_measured_ones(self):
+        # R3-01: n.d., < LOD and < 0 all take the fill and get their own marker and key.
+        samples = [
+            _sample("b", 5.0),
+            _sample("b", None, "not detected", area=None),
+            {**_sample("b", 0.3), "limit": calibration.BELOW_LOD},
+            _sample("b", None, calibration.NEGATIVE_FLAG, area=0.5),
+        ]
+        (row,) = peaks.summarize_concentrations(samples, "Trp", loq=3.0, fill=0.5)
+        self.assertEqual((row["n_quantified"], row["n_filled"]), (1, 3))
+        self.assertAlmostEqual(row["mean_concentration"], (5.0 + 3 * 0.5) / 4)
+        fig = figure.concentration_bar(
+            [row],
+            samples,
+            {"loq": 3.0, "lod": 1.0},
+            "Trp",
+            "µM",
+            {"fill": 0.5, "fill_text": "LOD/2"},
+        )
+        ax = fig.axes[0]
+        cross = MarkerStyle("x").get_path().vertices.shape
+        crosses = [
+            np.asarray(c.get_offsets())[:, 1]
+            for c in ax.collections
+            if isinstance(c, PathCollection)
+            and c.get_paths()[0].vertices.shape == cross
+            and to_hex(c.get_edgecolor()[0]) == "#666666"
+        ]
+        self.assertEqual([list(ys) for ys in crosses], [[0.5, 0.5, 0.5]])
+        texts = [t.get_text() for t in ax.texts]
+        self.assertIn("× n.d., < LOD, < 0 counted as LOD/2", texts)
+        self.assertIn("Mean ± SD; n.d., < LOD, < 0 = LOD/2", texts)
+        self.assertEqual(
+            [t.get_text() for t in ax.get_xticklabels()], ["b\nn=1 +3 <LOD=LOD/2"]
+        )
+        self.assert_no_text_overlap(fig)
+
+    def test_loq_far_above_the_data_is_named_instead_of_stretching_the_axis(self):
+        # R3-15: LOQ 48.78 against values of 0.1 to 0.3.
+        samples = [_sample("a", 0.12), _sample("a", 0.31), _sample("b", 0.2)]
+        rows = peaks.summarize_concentrations(samples, "Trp", loq=48.78)
+        ax = figure.concentration_bar(rows, samples, {"loq": 48.78}, "Trp", "µM").axes[0]
+        self.assertLess(ax.get_ylim()[1], 1.0)
+        texts = [t.get_text() for t in ax.texts]
+        self.assertIn("LOQ = 48.8 µM (above the axis)", texts)
+        self.assertNotIn(" LOQ", texts)
+        self.assertFalse(
+            [l for l in ax.lines if np.allclose(np.asarray(l.get_ydata(), float), 48.78)]
+        )
+        # Within 1.5x of the data top the axis still runs to the dashed LOQ line.
+        ax = figure.concentration_bar(rows, samples, {"loq": 0.4}, "Trp", "µM").axes[0]
+        self.assertGreaterEqual(ax.get_ylim()[1], 0.4)
+        self.assertIn(" LOQ", [t.get_text() for t in ax.texts])
 
 
 if __name__ == "__main__":

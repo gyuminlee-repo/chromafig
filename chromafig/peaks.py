@@ -7,7 +7,7 @@ from collections.abc import Iterable, Sequence
 
 from scipy import stats as scistats
 
-from chromafig.calibration import NEGATIVE_FLAG
+from chromafig.calibration import BELOW_LOD, NEGATIVE_FLAG
 
 from chromafig.models import (
     NO_PEAK_IN_WINDOW,
@@ -102,6 +102,7 @@ def summarize(
             if h.detected and h.peak is not None
         ]
         n_detected = len(detected)
+        n_no_signal = sum(1 for h in group if h.missing_reason == NO_SIGNAL_FILE)
         if fill is not None:
             detected += [
                 (h.injection_id, fill)
@@ -126,6 +127,9 @@ def summarize(
                 "n_total": len(group),
                 "n_detected": n_detected,
                 "n_missing": len(group) - n_detected,
+                # Read without the peak: the figures say n.d. Missing also counts the
+                # injections without a signal file.
+                "n_not_detected": len(group) - n_detected - n_no_signal,
                 "n_filled": len(areas) - n_detected,
                 "n_excluded": n_excluded.get((condition, peak_name), 0),
                 "mean_area": mean,
@@ -171,6 +175,17 @@ def _describe(values: list[float]):
 OUT_OF_RANGE_FLAGS = ("below range", "above range")
 
 
+def unquantified(sample: dict) -> bool:
+    """True for a calibrated sample with no value to report: not detected, under the LOD of
+    the fit or below 0. A Not detected counts as choice puts its value in place of all three,
+    so a substituted value never ranks above a measured one in the same group."""
+    return (
+        sample.get("area") is None
+        or sample.get("flag") == NEGATIVE_FLAG
+        or sample.get("limit") == BELOW_LOD
+    )
+
+
 def summarize_concentrations(
     samples: Sequence[dict],
     peak_name: str,
@@ -180,8 +195,8 @@ def summarize_concentrations(
     """검량선 페이로드의 시료 행을 condition 마다 1 행으로 요약한다. 행 순서는 처음 나온 순서다.
 
     통계는 농도가 있는 행만으로 낸다. 미검출(n_not_detected)과 음의 농도(n_below_zero)는
-    n_quantified 에서 빠지고 따로 센다. fill 을 주면 미검출 행이 그 값으로 통계에 들어가고
-    n_filled 로 센다. 음의 농도는 fill 과 상관없이 빠진다.
+    n_quantified 에서 빠지고 따로 센다. fill 을 주면 unquantified 행(미검출, LOD 미만, 음의 농도)이
+    모두 그 값으로 통계에 들어가고 n_filled 로 센다. 그때 LOD 미만의 측정값은 n_quantified 에서 빠진다.
     표준 범위 밖에서 외삽한 값은 평균에 들어가고 n_out_of_range 로 따로 센다.
     condition 이 빈 행은 들어가지 않는다.
     """
@@ -192,12 +207,15 @@ def summarize_concentrations(
     rows: list[dict] = []
     for condition, group in groups.items():
         values = [
-            s["concentration"] for s in group if s.get("concentration") is not None
+            s["concentration"]
+            for s in group
+            if s.get("concentration") is not None
+            and not (fill is not None and unquantified(s))
         ]
         n_quantified = len(values)
         n_not_detected = sum(1 for s in group if s.get("area") is None)
         if fill is not None:
-            values += [fill] * n_not_detected
+            values += [fill] * sum(1 for s in group if unquantified(s))
         mean, sd, sem, cv = _describe(values)
         rows.append(
             {

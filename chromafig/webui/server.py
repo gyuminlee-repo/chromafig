@@ -1231,7 +1231,11 @@ class AppState:
             if lod is None or not lod > 0:
                 return None, "", f"{left_out} (the fit has no LOD)"
             unit = f" {payload['unit']}" if payload.get("unit") else ""
-            return lod / 2, "LOD/2", f"LOD/2 = {lod / 2:.4g}{unit}"
+            return (
+                lod / 2,
+                "LOD/2",
+                f"LOD/2 = {lod / 2:.4g}{unit} (n.d., < LOD and < 0)",
+            )
         return None, "", left_out
 
     def set_statistics(self, body: object) -> None:
@@ -1271,6 +1275,25 @@ class AppState:
             groups, options["test"], options["comparison"], options["reference"]
         )
 
+    def untested_note(self, groups: dict[str, list[float]], result: dict) -> str:
+        """Why a figure has no bracket at all: the conditions with too few values. Empty when
+        some pair was tested."""
+        if result["rows"]:
+            return ""
+        if not groups:
+            return "Not tested: no condition with a value is drawn."
+        labels = self.figure_options["labels"]
+        few = [
+            f"{labels.get(c) or c} has "
+            + ("no value" if not groups[c] else f"{len(groups[c])} value")
+            for c in result["skipped"]
+        ]
+        reason = "; ".join(few)
+        return (
+            f"Not tested: {reason + '; ' if reason else ''}a test needs two conditions "
+            "with 2 or more values."
+        )
+
     def brackets_for(self, groups: dict[str, list[float]]) -> list[dict]:
         if not self.statistics["enabled"]:
             return []
@@ -1308,10 +1331,10 @@ class AppState:
             if not s["condition"] or s["condition"] in hidden:
                 continue
             values = groups.setdefault(s["condition"], [])
-            if s.get("concentration") is not None:
-                values.append(s["concentration"])
-            elif fill is not None and s.get("area") is None:
+            if fill is not None and peaks.unquantified(s):
                 values.append(fill)
+            elif s.get("concentration") is not None:
+                values.append(s["concentration"])
         return dict(sorted(groups.items(), key=lambda kv: self.figure_rank(kv[0])))
 
     def prism_tables(self) -> dict[str, dict]:
@@ -1355,25 +1378,69 @@ class AppState:
                 and self.edits[h.injection_id].condition in shown
                 and not (h.detected and h.peak is not None)
             )
+            filled = bool(fill_text)
             tables = {
                 "area": self._prism_table(
-                    shown, names, groups, left_base, not_detected, 0, fill_text, ""
+                    shown,
+                    names,
+                    groups,
+                    {
+                        **left_base,
+                        "filled": not_detected if filled else 0,
+                        "not_detected": 0 if filled else not_detected,
+                        "below_zero": 0,
+                    },
+                    fill_text,
+                    "",
                 )
             }
             payload = self.calibration_of(d.name)
             if payload["fit"] is not None:
                 fill_text = self.fill_of(payload)[1]
+                filled = bool(fill_text)
                 mine = [s for s in payload["samples"] if s["condition"] in shown]
-                tables["concentration"] = self._prism_table(
+                table = self._prism_table(
                     shown,
                     names,
                     self.concentration_groups(payload),
-                    left_base,
-                    sum(1 for s in mine if s.get("area") is None),
-                    sum(1 for s in mine if s.get("flag") == calibration.NEGATIVE_FLAG),
+                    {
+                        **left_base,
+                        "filled": (
+                            sum(1 for s in mine if peaks.unquantified(s))
+                            if filled
+                            else 0
+                        ),
+                        "not_detected": (
+                            0
+                            if filled
+                            else sum(1 for s in mine if s.get("area") is None)
+                        ),
+                        "below_zero": (
+                            0
+                            if filled
+                            else sum(
+                                1
+                                for s in mine
+                                if s.get("flag") == calibration.NEGATIVE_FLAG
+                            )
+                        ),
+                    },
                     fill_text,
                     payload["unit"],
                 )
+                # The measured values copied, not those put in by Not detected counts as.
+                measured = [
+                    s
+                    for s in mine
+                    if s.get("concentration") is not None
+                    and not (filled and peaks.unquantified(s))
+                ]
+                table["flag_note"] = _prism_flag_note(
+                    measured,
+                    payload["fit"],
+                    self.figure_options["below_loq"] == "text",
+                )
+                tables["concentration"] = table
             out[d.name] = tables
         return out
 
@@ -1382,25 +1449,31 @@ class AppState:
         shown: list[str],
         names: list[str],
         groups: dict[str, list[float]],
-        left_base: dict,
-        not_detected: int,
-        below_zero: int,
+        left: dict,
         fill_text: str,
         unit: str,
     ) -> dict:
-        filled = bool(fill_text)
         return {
             "conditions": shown,
             "names": names,
             "values": [groups.get(c, []) for c in shown],
             "unit": unit,
             "fill_text": fill_text,
-            "left": {
-                **left_base,
-                "filled": not_detected if filled else 0,
-                "not_detected": 0 if filled else not_detected,
-                "below_zero": below_zero,
-            },
+            "left": left,
+            # Concentrations: what the numbers alone do not show (limits, range, fit).
+            "flag_note": "",
+        }
+
+    def prism_file_notes(self, files: list[str]) -> dict[str, str]:
+        """The flag note of each written <peak>_concentration_prism.csv, by path; the CSV
+        itself stays a pure Prism table."""
+        notes = {
+            f"{name}_concentration_prism.csv": tables["concentration"]["flag_note"]
+            for name, tables in self.prism_tables().items()
+            if tables.get("concentration", {}).get("flag_note")
+        }
+        return {
+            f: notes[os.path.basename(f)] for f in files if os.path.basename(f) in notes
         }
 
     def statistics_tables(self) -> tuple[dict[str, dict], dict[str, dict]]:
@@ -1412,21 +1485,27 @@ class AppState:
             return by_area, by_concentration
         views = self.views()
         for d in self.definitions:
-            columns, rows = export.build_stats_rows(
-                d.name,
-                AREA_QUANTITY,
-                self.significance(self.area_groups(views, d)),
-            )
-            by_area[d.name] = {"columns": columns, "rows": rows}
+            groups = self.area_groups(views, d)
+            result = self.significance(groups)
+            columns, rows = export.build_stats_rows(d.name, AREA_QUANTITY, result)
+            by_area[d.name] = {
+                "columns": columns,
+                "rows": rows,
+                "note": self.untested_note(groups, result),
+            }
             payload = self.calibration_of(d.name)
             if payload["fit"] is None:
                 continue
+            groups = self.concentration_groups(payload)
+            result = self.significance(groups)
             columns, rows = export.build_stats_rows(
-                d.name,
-                _concentration_quantity(payload),
-                self.significance(self.concentration_groups(payload)),
+                d.name, _concentration_quantity(payload), result
             )
-            by_concentration[d.name] = {"columns": columns, "rows": rows}
+            by_concentration[d.name] = {
+                "columns": columns,
+                "rows": rows,
+                "note": self.untested_note(groups, result),
+            }
         return by_area, by_concentration
 
     def excluded(self) -> list[str]:
@@ -2648,8 +2727,9 @@ class AppState:
         concentration_summary: dict[str, dict] = {}
         # Fitted peaks without a unit: their figures and CSVs say "concentration units".
         unitless: list[str] = []
+        payloads = {d.name: self.calibration_of(d.name) for d in self.definitions}
         for definition in self.definitions:
-            payload = self.calibration_of(definition.name)
+            payload = payloads[definition.name]
             if payload["fit"] is None:
                 continue
             columns, rows = export.build_concentrations_rows(
@@ -2671,6 +2751,7 @@ class AppState:
                     "concentrations": concentrations,
                     "concentration_summary": concentration_summary,
                     "unitless_calibrated": unitless,
+                    "calibration_notes": _calibration_notes(payloads),
                     "outliers": outliers,
                     "statistics": statistics,
                     "concentration_statistics": concentration_statistics,
@@ -3127,6 +3208,79 @@ BELOW_LOQ_CHOICES = ("value", "text")
 
 
 AREA_QUANTITY = "area (mAU·s)"
+
+
+def _prism_flag_note(measured: list[dict], fit: dict, below_loq_text: bool) -> str:
+    """One line on the concentrations a Prism table holds that the numbers do not show:
+    how many measured values are under the LOD or LOQ or outside the standard range, and a
+    fit marked Check fit. Empty when there is nothing to say."""
+    counts = [
+        (
+            sum(1 for s in measured if s.get("limit") == calibration.BELOW_LOD),
+            "below the LOD",
+        ),
+        (
+            sum(1 for s in measured if s.get("limit") == calibration.BELOW_LOQ),
+            "below the LOQ",
+        ),
+        (
+            sum(1 for s in measured if s.get("flag") == "above range"),
+            "above the top standard",
+        ),
+        (
+            sum(1 for s in measured if s.get("flag") == "below range"),
+            "below the lowest standard",
+        ),
+    ]
+    found = [(n, what) for n, what in counts if n]
+    parts = []
+    if found:
+        (n, what), rest = found[0], found[1:]
+        said = [f"{n} {'is' if n == 1 else 'are'} {what}"] + [
+            f"{m} {w}" for m, w in rest
+        ]
+        values = "value" if len(measured) == 1 else "values"
+        listed = ", ".join(said[:-1]) + (" and " if len(said) > 1 else "") + said[-1]
+        parts.append(f"Of the {len(measured)} measured {values} copied, {listed}.")
+        if below_loq_text and counts[0][0] + counts[1][0]:
+            parts.append("Prism gets the numbers, not the < LOQ text.")
+    if fit["status"] == "check":
+        r2 = f" (R² {fit['r2']:.3g})" if fit.get("r2") is not None else ""
+        first = f": {fit['warnings'][0]}" if fit.get("warnings") else ""
+        parts.append(f"The fit is marked Check fit{r2}{first}")
+        if not parts[-1].endswith("."):
+            parts[-1] += "."
+    return " ".join(parts)
+
+
+def _calibration_notes(payloads: dict[str, dict]) -> list[dict]:
+    """Fitted peaks Save writes concentration files for that deserve a look first: a fit
+    marked Check fit, and a peak whose standard levels all come from the shared Conc. column
+    while another peak has levels of its own (standards meant for that other compound)."""
+    own = {
+        name: any(s["source"] == "peak" for s in p["standards"])
+        for name, p in payloads.items()
+    }
+    notes = []
+    for name, p in payloads.items():
+        fit = p["fit"]
+        if fit is None:
+            continue
+        owners = [o for o, has in own.items() if has and o != name]
+        shared = not own[name] and bool(owners)
+        check = fit["status"] == "check"
+        if check or shared:
+            notes.append(
+                {
+                    "peak": name,
+                    "check": check,
+                    "r2": fit["r2"],
+                    "warning": fit["warnings"][0] if fit["warnings"] else "",
+                    "shared": shared,
+                    "owners": owners,
+                }
+            )
+    return notes
 
 
 def _concentration_quantity(payload: dict) -> str:
@@ -3911,7 +4065,10 @@ class Handler(BaseHTTPRequestHandler):
                             bool(body.get("annotate")),
                             body.get("error_bar"),
                         )
-                        self._json(HTTPStatus.OK, _written(files))
+                        self._json(
+                            HTTPStatus.OK,
+                            _written(files) | {"notes": state.prism_file_notes(files)},
+                        )
                     elif url.path == "/api/view-figure":
                         self._json(HTTPStatus.OK, _written(state.view_figure(body)))
                     elif url.path == "/api/purity-defined":

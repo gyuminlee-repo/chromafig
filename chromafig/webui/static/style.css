@@ -842,6 +842,9 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 }
 .files li + li { margin-top: var(--space-1); }
 .files__more { list-style: none; color: var(--color-ink-muted); }
+.files__note { display: block; color: var(--color-ink-muted); font-family: var(--font-sans, inherit); }
+.save__calib-list { margin: var(--space-1) 0 0; padding-left: var(--space-5); }
+.save__calib-list li + li { margin-top: var(--space-1); }
 
 .badge--tiny { padding: 0 var(--space-1); font-size: var(--text-xs); white-space: nowrap; }
 

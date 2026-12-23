@@ -483,6 +483,7 @@
                 </div>
                 <label class="toggle"><input type="checkbox" id="stat-show-ns"> Show ns pairs</label>
                 <p class="hint conds__hint" id="stat-note"></p>
+                <p class="hint signal__note--warn" id="stat-untested" aria-live="polite" hidden></p>
               </div>
             </aside>
           </div>
@@ -616,6 +617,7 @@
           </div>
           <p class="hint results__note" id="prism-note" aria-live="polite" hidden></p>
           <p class="results__flags" id="results-flags" aria-live="polite" hidden></p>
+          <p class="results__flags" id="results-include-note" aria-live="polite" hidden></p>
           <div class="results__meta" id="results-meta" hidden>
             <p class="results__count" id="results-count" aria-live="polite"></p>
             <details class="results__columns" id="results-columns">
@@ -648,6 +650,7 @@
         </form>
         <p class="hint save__changes" id="unsaved-note" aria-live="polite" hidden></p>
         <p class="hint signal__note--warn" id="save-unit-note" hidden></p>
+        <div class="hint signal__note--warn" id="save-calib-note" aria-live="polite" hidden></div>
         <fieldset class="formats" id="fig-formats">
           <legend class="field__label">Figure formats</legend>
           <label class="toggle"><input type="checkbox" data-format="svg"> SVG (editable text)</label>

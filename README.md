@@ -129,8 +129,14 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    Traces (chromatogram only) and the X and Y axis label fields are next to Width (see
    Figure conditions and width below).
 5. Review the live Results tables for peaks, condition summaries and calibrated concentrations. Filter rows, sort columns or copy a table into Excel or Prism without saving files. Copy for Prism copies one peak as a Prism Column table in the order and with the display names of the Conditions list, hidden conditions left out; Prism values picks Area or Concentration for a calibrated peak and starts at what the figure preview draws.
+   For a calibrated peak the note under Copy for Prism also says how many copied values
+   are under the LOD or LOQ or outside the standard range, and when the fit is marked
+   Check fit (`Of the 8 measured values copied, 8 are below the LOD and 6 above the top
+   standard. The fit is marked Check fit (R² -2.37): ...`); Prism gets the numbers only.
    Untick Include on a Peaks row to leave an injection out, the same switch as in
-   step 02; Summary counts it in `n_excluded`. Summary rows whose CV is above 20 % or
+   step 02, so it leaves every peak: with more than one peak a note under the table names
+   the other peaks and the value there (`006 is also left out of IAA (438.3, not flagged).`), with
+   Undo. Summary counts it in `n_excluded`. Summary rows whose CV is above 20 % or
    whose replicates hold a Grubbs outlier (two-sided, alpha 0.05, three or more
    values) are highlighted with the reason, and the Peaks row of the outlier is highlighted
    too. These are suggestions only: nothing is excluded until you untick it. With
@@ -139,7 +145,12 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    folder walks the Data folders panel to the output folder; Open folder under the
    written files (and under Save this view) shows that folder in Explorer, Finder or
    the file manager. Before any peak is defined, Save keeps the table in
-   `chromafig.json` alone.
+   `chromafig.json` alone. Save writes calibration and concentration files for every
+   fitted peak, so above Save a note lists each fit marked Check fit (R² and the first
+   warning) and each peak whose standard levels all come from the shared Conc. column
+   while another peak has levels of its own, with Open calibration to check it first.
+   In the written files each `<peak>_concentration_prism.csv` is followed by the same
+   limit and fit note as Copy for Prism; the CSV itself stays a plain Prism table.
 
 Edits are stored in a session file. The original ChemStation files are only read,
 never changed. Between Saves every accepted change is also kept in an autosave file
@@ -274,17 +285,22 @@ that reaches half height only at the edge of the peak window.
   condition comes from its place in the whole list, hidden ones included, so hiding a
   group leaves the colours of the others as they were and two figures of one paper
   use the same colour for the same condition.
-- Show n under labels adds the line `n=5 +1 missing` under each bar label, or leaves
-  it out. In the Concentration figure the line counts not detected injections and
-  concentrations below 0 apart, for example `n=3 +6 n.d. +2 <0`.
+- Show n under labels adds the line `n=5 +1 n.d.` under each bar label, or leaves
+  it out; an injection without a signal file counts as `no signal`. In the Concentration
+  figure the line counts not detected injections and concentrations below 0 apart, for
+  example `n=3 +6 n.d. +2 <0`.
 - Not detected counts as, next to Error bars, sets what an included injection without
   the peak counts as: Left out (the default), 0, or LOD ÷ 2 of the calibration of that
   peak. The choice applies to the bars, points, error bars, statistics, summaries and
   Prism tables, is named above the plot (`Mean ± SD; n.d. = 0`) and under each bar
   (`n=5 +6 n.d.=0`), is written in the `not_detected_as` column of `summary.csv` and
   `<peak>_concentration_summary.csv`, and is saved in the session. LOD ÷ 2 is a
-  concentration, so areas then stay left out; concentrations below 0 are always left
-  out.
+  concentration, so areas then stay left out. For concentrations 0 and LOD ÷ 2 stand in
+  for every sample without a value to report: not detected, under the LOD of the fit
+  and below 0 (`Mean ± SD; n.d., < LOD, < 0 = LOD/2`, `n=0 +11 <LOD=LOD/2`, counted in
+  `n_filled`), so a substituted value never lies above a measured one. Left out leaves
+  out not detected and below 0 and keeps the measured values under the LOD. Substituted
+  points are drawn as a grey x with their own key above the plot.
 - Below LOQ shown as, next to it, sets how a sample concentration under the LOD or LOQ
   of the fit is reported. Either way its Flag reads `< LOD` or `< LOQ` in the panel and
   in `<peak>_concentrations.csv`, and the Concentration figure draws it as an open
@@ -341,7 +357,9 @@ until you tick Test and mark significance.
 - The test uses the values the figure draws: detected areas of included samples in the
   Quantification figure, calibrated concentrations in the Concentration figure, and not
   detected injections when Not detected counts as is 0 or LOD ÷ 2. Hidden
-  conditions and conditions with fewer than two values are not tested.
+  conditions and conditions with fewer than two values are not tested. When no pair of
+  the figure on show is tested, a note under the Statistics box says why, for example
+  `Not tested: Trp2.5wo has 1 value; a test needs two conditions with 2 or more values.`
 - Marks: stars (`*` p < 0.05, `**` < 0.01, `***` < 0.001, `****` < 0.0001) or
   p values. Only pairs with p < 0.05 get a bracket unless Show ns pairs is ticked.
 
@@ -354,8 +372,8 @@ For each peak definition `<peak>`:
 | `<peak>_chromatogram.svg`, `.png` | Overlaid chromatograms of the included injections around the window, coloured as set by Traces |
 | `<peak>_quant.svg`, `.png` | Mean peak area per condition with individual injections and the error bars chosen next to the figure kind (SD, SEM or 95 % CI from the t distribution), named above the plot |
 | `<peak>_calibration.svg`, `.png` | Standards and the fitted curve (only when the peak has a calibration) |
-| `<peak>_concentration.svg`, `.png` | Mean calibrated concentration per condition with each sample, the chosen error bars and the unit on the axis; samples outside the standard range are open circles, samples under the LOD or LOQ open down triangles, and a dashed line marks the LOQ (only when the peak has a calibration) |
-| `<peak>_concentration_summary.csv` | One row per condition: samples, how many have a concentration, how many were not detected (`n_not_detected`) or came out below 0 (`n_below_zero`), how many lie outside the standard range or below the LOQ, mean, SD, SEM and CV of the concentration, with the unit, model, weight, LOQ, fit status and `not_detected_as` (only when the peak has a calibration) |
+| `<peak>_concentration.svg`, `.png` | Mean calibrated concentration per condition with each sample, the chosen error bars and the unit on the axis; samples outside the standard range are open circles, samples under the LOD or LOQ open down triangles, values put in by Not detected counts as a grey x, and a dashed line marks the LOQ; when the LOQ lies more than 1.5 times above the data top, the axis keeps to the data and the key above the plot reads `LOQ = 48.8 µM (above the axis)` (only when the peak has a calibration) |
+| `<peak>_concentration_summary.csv` | One row per condition: samples, how many have a concentration, how many were not detected (`n_not_detected`) or came out below 0 (`n_below_zero`), how many lie outside the standard range or below the LOQ, how many took the Not detected counts as value (`n_filled`), mean, SD, SEM and CV of the concentration, with the unit, model, weight, LOQ, fit status and `not_detected_as` (only when the peak has a calibration) |
 | `<peak>_prism.csv` | The areas as a Prism Column table, the same as Copy for Prism: one column per condition in the order and with the display names of the Conditions list, hidden conditions left out, a condition whose injections are all excluded kept as an empty column, one row per replicate |
 | `<peak>_concentration_prism.csv` | The same table of calibrated concentrations (only when the peak has a calibration) |
 | `<peak>_calibration.csv` | One row per standard (`row_type` standard): concentration, area, whether it was used and why not, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ); then one row per level (`row_type` level) with the mean area, the number of standards in the fit in `used`, the mean back-calculated error, `level_n` and `level_rsd_percent` |
@@ -383,8 +401,9 @@ kept as text, not converted to paths, so it stays editable.
 
 An injection with no peak in the window is reported as not detected, never as an
 area of 0. Means and spreads use detected injections only unless Not detected counts
-as is set to 0 or LOD ÷ 2, and `summary.csv` reports how many injections were missing
-next to each mean.
+as is set to 0 or LOD ÷ 2, and `summary.csv` reports next to each mean how many
+injections were not detected (`n_not_detected`, the `n.d.` of the figures) and how many
+had no area at all (`n_missing`, which adds injections without a signal file).
 
 ## Calibration
 
