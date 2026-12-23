@@ -105,6 +105,9 @@ jobs:
             echo "No desktop bundle files were downloaded." >&2
             exit 1
           fi
+          # This job has no checkout, so gh cannot infer the repository from .git.
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
             --title "$GITHUB_REF_NAME" \
             --generate-notes
