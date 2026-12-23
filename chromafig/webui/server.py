@@ -10,8 +10,10 @@ Endpoints:
     POST /api/restore           {path}  re-apply a saved session to the open sequence
     GET  /api/injections
     GET  /api/results
-    POST /api/edit              {injection_id, field, value}
-    POST /api/peaks             {definitions: [{name, lo, hi}]}
+    POST /api/edit              {injection_id, field, value} or {edits: [{injection_id,
+                                field, value}, ...]}; a batch applies all or none
+    POST /api/peaks             {definitions: [{name, lo, hi, was?}]}; was is the old name
+                                of a renamed peak, whose calibration choice moves along
     GET  /api/figure?kind=chromatogram|quant&peak=<name>   image/svg+xml
     POST /api/save              {output_dir, overwrite?}
     GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm>&bw=<nm>
@@ -497,6 +499,27 @@ class AppState:
                 f"{', '.join((*TEXT_FIELDS, 'role', 'include', 'concentration', 'color'))}."
             )
 
+    def edit_many(self, items: object) -> None:
+        """Apply every {injection_id, field, value}, or none when one of them is refused."""
+        self.require_open()
+        if not isinstance(items, list) or not items:
+            raise ApiError(
+                "edits must be a non-empty list of {injection_id, field, value}."
+            )
+        before = {k: dataclasses.replace(v) for k, v in self.edits.items()}
+        try:
+            for i, item in enumerate(items, start=1):
+                if not isinstance(item, dict):
+                    raise ApiError(
+                        f"Edit {i} must be an object with injection_id, field, value."
+                    )
+                self.edit(
+                    item.get("injection_id"), item.get("field"), item.get("value")
+                )
+        except ApiError as exc:
+            self.edits = before
+            raise ApiError(f"No row was changed. {exc}") from None
+
     def set_unit(self, unit: object) -> None:
         self.require_open()
         if not isinstance(unit, str) or len(unit.strip()) > 20:
@@ -717,6 +740,8 @@ class AppState:
             raise ApiError("definitions must be a list of {name, lo, hi}.")
         parsed: list[PeakDefinition] = []
         seen: set[str] = set()
+        # Old name -> new name of renamed peaks; their calibration choice moves along.
+        renames: dict[str, str] = {}
         for i, item in enumerate(raw, start=1):
             if not isinstance(item, dict):
                 raise ApiError(
@@ -746,7 +771,18 @@ class AppState:
                 )
             seen.add(name)
             parsed.append(PeakDefinition(name=name, lo=lo, hi=hi))
+            was = item.get("was")
+            if isinstance(was, str) and was.strip() and was.strip() != name:
+                renames[was.strip()] = name
         self.definitions = parsed
+        moved = {
+            new: self.calibrations[old]
+            for old, new in renames.items()
+            if old in self.calibrations
+        }
+        for old in renames:
+            self.calibrations.pop(old, None)
+        self.calibrations.update(moved)
 
     def injection(self, injection_id: object) -> Injection:
         self.require_open()
@@ -1795,11 +1831,14 @@ class Handler(BaseHTTPRequestHandler):
                         state.restore(body.get("path"))
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/edit":
-                        state.edit(
-                            body.get("injection_id"),
-                            body.get("field"),
-                            body.get("value"),
-                        )
+                        if "edits" in body:
+                            state.edit_many(body.get("edits"))
+                        else:
+                            state.edit(
+                                body.get("injection_id"),
+                                body.get("field"),
+                                body.get("value"),
+                            )
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/peaks":
                         state.set_definitions(body.get("definitions"))

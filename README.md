@@ -87,11 +87,18 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    (CSV) writes the table as it is now to `sample_map.csv` in the output folder (seq,
    .D name, vial, sample name, condition, role, concentration, include; UTF-8 with
    BOM for Excel). Edit it and import it again to get the edited table back.
+   To change many rows at once, select them (tick Overlay, Ctrl+click or Shift+click
+   an injection name, or pick a condition in Select rows with condition) and set role,
+   condition, Conc. or Include for all of them from the bar above the table. Fill Conc.
+   from condition reads the 1st, 2nd or last number of each condition (2.5 from
+   `Trp2.5`), shows the new values before anything changes, and can set the role too;
+   it works on the selected rows, or every row when none is selected.
 3. Look at the signals in the Signal viewer (see below): overlay or stack injections,
    zoom, read the ChemStation peak table and check DAD spectra.
 4. Define one or more peaks: drag a window on the overlaid chromatogram, or type the
-   start and end times, and give each peak a name. Preview the figures and choose
-   calibration settings in the same step.
+   start and end times, and give each peak a name. Name, From and To of a defined
+   peak can be edited in its row; a renamed peak keeps its calibration settings.
+   Preview the figures and choose calibration settings in the same step.
 5. Review the live Results tables for peaks, condition summaries and calibrated concentrations. Filter rows, sort columns or copy a table into Excel or Prism without saving files.
 6. Save the figures, CSV tables and session when the review is finished.
 

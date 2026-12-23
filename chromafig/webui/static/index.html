@@ -85,6 +85,59 @@
           </div>
         </div>
         <div id="unassigned" class="alert alert--warn" hidden></div>
+        <div class="bulk" id="bulk" role="group" aria-label="Edit the selected rows">
+          <span class="bulk__count" id="bulk-count" aria-live="polite">No rows selected</span>
+          <select id="bulk-pick" class="input" aria-label="Select every row with a condition"></select>
+          <span class="bulk__group">
+            <select id="bulk-role" class="input" aria-label="Role for the selected rows"></select>
+            <button type="button" class="btn" id="bulk-role-set" data-needs-selection>Set role</button>
+          </span>
+          <span class="bulk__group">
+            <input id="bulk-condition" class="input" type="text" autocomplete="off" placeholder="Condition" aria-label="Condition for the selected rows">
+            <button type="button" class="btn" id="bulk-condition-set" data-needs-selection>Set condition</button>
+          </span>
+          <span class="bulk__group">
+            <input id="bulk-conc" class="input input--num" type="text" inputmode="decimal" autocomplete="off" placeholder="Conc." aria-label="Concentration for the selected rows">
+            <button type="button" class="btn" id="bulk-conc-set" data-needs-selection>Set Conc.</button>
+          </span>
+          <span class="bulk__group">
+            <button type="button" class="btn" id="bulk-include" data-needs-selection>Include</button>
+            <button type="button" class="btn" id="bulk-exclude" data-needs-selection>Exclude</button>
+          </span>
+          <button type="button" class="btn" id="bulk-fill" title="Read a number out of each condition (for example 2.5 from Trp2.5) and preview it as Conc. before anything changes. Works on the selected rows, or every row when none is selected.">Fill Conc. from condition</button>
+          <button type="button" class="btn btn--ghost" id="bulk-clear" data-needs-selection>Clear selection</button>
+        </div>
+        <p class="hint bulk__hint">Select rows with Overlay, Ctrl+click or Shift+click on an injection name, or pick a condition, then set role, condition, Conc. or Include for all of them at once.</p>
+        <div class="panel fill" id="fill-panel" hidden>
+          <div class="panel__head">
+            <h3 class="panel__title">Fill Conc. from condition <span class="panel__sub" id="fill-scope"></span></h3>
+          </div>
+          <div class="row fill__bar">
+            <label class="field">
+              <span class="field__label">Number to use</span>
+              <select id="fill-which" class="input">
+                <option value="0">1st number in the condition</option>
+                <option value="1">2nd number</option>
+                <option value="-1">Last number</option>
+              </select>
+            </label>
+            <label class="field fill__role">
+              <span class="field__label">Also set role</span>
+              <select id="fill-role" class="input"><option value="">Leave role unchanged</option></select>
+            </label>
+          </div>
+          <p class="hint" id="fill-summary"></p>
+          <div class="table-wrap table-wrap--panel">
+            <table class="grid grid--compact" id="fill-preview">
+              <thead><tr><th>Injection</th><th>Condition</th><th class="num">Conc. now</th><th class="num">New Conc.</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="row fill__actions">
+            <button type="button" class="btn" id="fill-cancel">Cancel</button>
+            <button type="button" class="btn btn--primary" id="fill-apply">Apply</button>
+          </div>
+        </div>
         <div class="table-wrap">
           <table class="grid" id="injections">
             <thead></thead>
@@ -216,10 +269,11 @@
         <div class="table-wrap table-wrap--defs" id="definitions-wrap" hidden>
           <table class="grid grid--compact" id="definitions">
             <thead>
-              <tr><th>Peak</th><th>Window (min)</th><th class="num">Detected</th><th class="num">Not detected</th><th class="num">Included</th><th></th></tr>
+              <tr><th>Peak</th><th>From (min)</th><th>To (min)</th><th class="num">Detected</th><th class="num">Not detected</th><th class="num">Included</th><th></th></tr>
             </thead>
             <tbody></tbody>
           </table>
+          <p class="hint defs__hint">Click a name, From or To to change it; a renamed peak keeps its calibration settings.</p>
         </div>
 
         <div class="viewer" id="viewer" hidden>

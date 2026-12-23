@@ -699,18 +699,45 @@ function hitBadge(hit, hasSignal) {
   return badge;
 }
 
-function renderDefinitions(definitions) {
+/* Name, From and To are edited in place. The shape key keeps a field the user is typing in:
+   a render from another edit only refreshes the counts. */
+function renderDefinitions(definitions, force = false) {
   const table = $("#definitions");
   $("#definitions-wrap").hidden = definitions.length === 0;
+  const shape = JSON.stringify(definitions.map(({ name, lo, hi }) => [name, lo, hi]));
+  if (!force && shape === app.definitionShape) {
+    for (const d of definitions) {
+      const tr = table.querySelector(`tr[data-def="${CSS.escape(d.name)}"]`);
+      if (!tr) continue;
+      tr.querySelector("[data-count=detected]").textContent = String(d.detected);
+      const miss = tr.querySelector("[data-count=not_detected]");
+      miss.textContent = String(d.not_detected);
+      miss.classList.toggle("count--miss", d.not_detected > 0);
+      tr.querySelector("[data-count=included]").textContent = String(d.included);
+    }
+    return;
+  }
+  app.definitionShape = shape;
+  const field = (d, key, label, props) =>
+    el("input", {
+      className: `input input--cell${key === "name" ? "" : " input--num"}`,
+      value: key === "name" ? d.name : String(d[key]),
+      autocomplete: "off",
+      dataset: { defField: key },
+      "aria-label": `${label} of ${d.name}`,
+      onchange: (event) => editDefinition(d.name, key, event.target),
+      ...props,
+    });
   const rows = definitions.map((d) =>
     el(
       "tr",
-      {},
-      el("td", {}, d.name),
-      el("td", { className: "mono" }, `${formatNumber(d.lo, 2)} to ${formatNumber(d.hi, 2)}`),
-      el("td", { className: "num count--ok" }, String(d.detected)),
-      el("td", { className: `num ${d.not_detected ? "count--miss" : ""}` }, String(d.not_detected)),
-      el("td", { className: "num" }, String(d.included)),
+      { dataset: { def: d.name } },
+      el("td", { className: "col-text" }, field(d, "name", "Name", { type: "text" })),
+      el("td", { className: "num" }, field(d, "lo", "From (min)", { type: "number", step: "any", min: "0" })),
+      el("td", { className: "num" }, field(d, "hi", "To (min)", { type: "number", step: "any", min: "0" })),
+      el("td", { className: "num count--ok", dataset: { count: "detected" } }, String(d.detected)),
+      el("td", { className: `num ${d.not_detected ? "count--miss" : ""}`, dataset: { count: "not_detected" } }, String(d.not_detected)),
+      el("td", { className: "num", dataset: { count: "included" } }, String(d.included)),
       el(
         "td",
         {},
@@ -955,6 +982,154 @@ async function removeDefinition(name, button) {
   );
 }
 
+/* One field of one definition changed: send the whole list with the old name as `was`,
+   so the server moves the calibration choice of a renamed peak. A refused value is put back. */
+async function editDefinition(name, key, input) {
+  const text = input.value.trim();
+  const definitions = currentDefinitions().map((d) => {
+    if (d.name !== name) return d;
+    const next = { ...d, was: name };
+    next[key] = key === "name" ? text : text === "" ? NaN : Number(text);
+    return next;
+  });
+  const edited = definitions.find((d) => d.was === name);
+  if (key !== "name" && !Number.isFinite(edited[key])) {
+    showError(`${name}: ${key === "lo" ? "From" : "To"} must be a number in minutes.`);
+    renderDefinitions(app.snap.definitions, true);
+    return;
+  }
+  if (!(edited.hi > edited.lo)) {
+    showError(`${name}: To must be greater than From (got ${edited.lo} and ${edited.hi}).`);
+    renderDefinitions(app.snap.definitions, true);
+    return;
+  }
+  if (key === "name" && app.view.peak === name) app.view.peak = text;
+  const ok = await postDefinitions(definitions);
+  if (!ok) {
+    if (key === "name" && app.view.peak === text) app.view.peak = name;
+    renderDefinitions(app.snap.definitions, true);
+  }
+}
+
+/* Bulk edit: the rows ticked in Overlay plus the focused row are the selection, the same set
+   Ctrl+click and Shift+click on an injection name build. */
+function selectedIds() {
+  if (!app.snap?.open) return [];
+  return app.snap.injections
+    .map((row) => row.injection_id)
+    .filter((id) => sig.checked.has(id) || id === sig.focus);
+}
+
+function renderBulk() {
+  if (!app.snap?.open) return;
+  const ids = selectedIds();
+  $("#bulk-count").textContent = ids.length === 0 ? "No rows selected" : `${plural(ids.length, "row")} selected`;
+  for (const button of document.querySelectorAll("#bulk [data-needs-selection]")) button.disabled = ids.length === 0;
+  for (const select of [$("#bulk-role"), $("#fill-role")]) {
+    const have = [...select.options].filter((o) => o.value).map((o) => o.value);
+    if (JSON.stringify(have) !== JSON.stringify(app.snap.roles)) {
+      const keep = select.value;
+      for (const o of [...select.options]) if (o.value) o.remove();
+      select.append(...app.snap.roles.map((r) => el("option", { value: r }, r)));
+      select.value = keep;
+    }
+  }
+  const counts = new Map();
+  for (const row of app.snap.injections) if (row.condition) counts.set(row.condition, (counts.get(row.condition) ?? 0) + 1);
+  const pick = $("#bulk-pick");
+  const options = [...counts].map(([condition, n]) => [condition, `${condition} (${n})`]);
+  const shape = JSON.stringify(options);
+  if (pick.dataset.shape !== shape) {
+    pick.dataset.shape = shape;
+    pick.replaceChildren(
+      el("option", { value: "" }, "Select rows with condition"),
+      ...options.map(([value, text]) => el("option", { value }, text)),
+    );
+  }
+  pick.disabled = counts.size === 0;
+  if (!$("#fill-panel").hidden) renderFillPreview();
+}
+
+function selectCondition(condition) {
+  const ids = app.snap.injections.filter((row) => row.condition === condition).map((row) => row.injection_id);
+  sig.checked = new Set(ids);
+  if (sig.focus && !sig.checked.has(sig.focus)) sig.focus = null;
+  renderSignal();
+}
+
+async function sendEdits(edits, button) {
+  if (edits.length === 0) return true;
+  return run(async () => {
+    render(await api("POST", "/api/edit", { edits }));
+    return true;
+  }, button);
+}
+
+async function bulkSet(field, value, button) {
+  const ids = selectedIds();
+  return sendEdits(
+    ids.map((id) => ({ injection_id: id, field, value })),
+    button,
+  );
+}
+
+// Numbers written in a condition, in order: "Trp2.5 10 IAA" gives [2.5, 10].
+function conditionNumbers(condition) {
+  return (condition.match(/\d+(?:\.\d+)?|\.\d+/g) || []).map(Number);
+}
+
+function fillScope() {
+  const ids = selectedIds();
+  const rows = app.snap.injections;
+  return ids.length ? rows.filter((row) => ids.includes(row.injection_id)) : rows;
+}
+
+/* Rows of the preview: the number picked from each condition, or null when it has none. */
+function fillPlan() {
+  const which = Number($("#fill-which").value);
+  return fillScope().map((row) => {
+    const numbers = conditionNumbers(row.condition || "");
+    const value = which < 0 ? numbers[numbers.length - 1] : numbers[which];
+    return { row, value: value === undefined ? null : value };
+  });
+}
+
+function renderFillPreview() {
+  const plan = fillPlan();
+  const selected = selectedIds().length;
+  $("#fill-scope").textContent = selected ? `${plural(selected, "selected row")}` : "every row";
+  const filled = plan.filter((p) => p.value !== null);
+  const changed = filled.filter((p) => p.value !== p.row.concentration);
+  const skipped = plan.length - filled.length;
+  $("#fill-summary").textContent =
+    `${plural(changed.length, "row")} will change` +
+    (skipped ? `; ${plural(skipped, "row")} without that number ${skipped === 1 ? "keeps its" : "keep their"} Conc.` : ".");
+  $("#fill-preview").tBodies[0].replaceChildren(
+    ...plan.map(({ row, value }) =>
+      el(
+        "tr",
+        { className: value === null ? "is-excluded" : value !== row.concentration ? "fill__changed" : "" },
+        el("td", { className: "mono" }, row.injection_id),
+        el("td", {}, row.condition || "(none)"),
+        el("td", { className: "num" }, row.concentration ?? ""),
+        el("td", { className: "num" }, value === null ? "no number, unchanged" : String(value)),
+      ),
+    ),
+  );
+  $("#fill-apply").disabled = changed.length === 0 && !$("#fill-role").value;
+}
+
+async function applyFill(button) {
+  const role = $("#fill-role").value;
+  const edits = [];
+  for (const { row, value } of fillPlan()) {
+    if (value === null) continue;
+    if (value !== row.concentration) edits.push({ injection_id: row.injection_id, field: "concentration", value });
+    if (role && row.role !== role) edits.push({ injection_id: row.injection_id, field: "role", value: role });
+  }
+  if (await sendEdits(edits, button)) $("#fill-panel").hidden = true;
+}
+
 /* POST that asks before overwriting: on HTTP 409 show the file list, confirm, resend. */
 async function postWithOverwrite(url, body) {
   try {
@@ -1165,6 +1340,7 @@ function signalKey(ids) {
 
 function renderSignal() {
   syncOverlayControls();
+  renderBulk();
   updateSourceControls();
   scheduleSignal();
 }
@@ -2223,6 +2399,41 @@ $("#peak-form").addEventListener("submit", async (event) => {
   const ok = await postDefinitions([...currentDefinitions(), { name, lo, hi }], event.submitter);
   if (ok) event.target.reset();
 });
+
+$("#bulk-pick").addEventListener("change", (event) => {
+  const condition = event.target.value;
+  event.target.value = "";
+  if (condition) selectCondition(condition);
+});
+$("#bulk-role-set").addEventListener("click", (event) => bulkSet("role", $("#bulk-role").value, event.currentTarget));
+$("#bulk-condition-set").addEventListener("click", (event) =>
+  bulkSet("condition", $("#bulk-condition").value.trim(), event.currentTarget),
+);
+$("#bulk-conc-set").addEventListener("click", (event) => {
+  const parsed = parseConcentration($("#bulk-conc").value);
+  if (parsed.error) {
+    showError(`Conc. for the selected rows: ${parsed.error} No row was changed.`);
+    return;
+  }
+  bulkSet("concentration", parsed.value, event.currentTarget);
+});
+$("#bulk-include").addEventListener("click", (event) => bulkSet("include", true, event.currentTarget));
+$("#bulk-exclude").addEventListener("click", (event) => bulkSet("include", false, event.currentTarget));
+$("#bulk-clear").addEventListener("click", () => {
+  sig.checked = new Set();
+  sig.focus = null;
+  renderSignal();
+});
+$("#bulk-fill").addEventListener("click", () => {
+  $("#fill-panel").hidden = false;
+  renderFillPreview();
+});
+$("#fill-which").addEventListener("change", renderFillPreview);
+$("#fill-role").addEventListener("change", renderFillPreview);
+$("#fill-cancel").addEventListener("click", () => {
+  $("#fill-panel").hidden = true;
+});
+$("#fill-apply").addEventListener("click", (event) => applyFill(event.currentTarget));
 
 $("#view-peak").addEventListener("change", (event) => {
   app.view.peak = event.target.value;
