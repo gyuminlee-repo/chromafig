@@ -1511,6 +1511,88 @@ class PageTest(ServerCase):
         self.assertEqual(state["confirmed"], "changed")
         self.assertEqual(self.injection(IDS[0])["condition"], "typed now")
 
+    def test_save_over_the_offered_autosave_asks_and_cancel_keeps_it(self) -> None:
+        # Save removes the autosave on offer, so it asks as a change does: Cancel writes
+        # nothing, OK sends the save again with discard.
+        self.load()
+        self.call("POST", "/api/open", {"path": self.seq, "discard": True})
+        out = os.path.join(self.tmp, "page_saved")
+        state = self.js(
+            f"""
+            render(await api("GET", "/api/injections"));
+            const asked = [];
+            const original = window.confirm;
+            const attempt = async (answer) => {{
+              window.confirm = (message) => {{ asked.push(message); return answer; }};
+              try {{ return (await postSave({{ output_dir: {json.dumps(out)} }})).files; }}
+              catch (error) {{ return error.message; }}
+              finally {{ window.confirm = original; }}
+            }};
+            const cancelled = await attempt(false);
+            const written = await attempt(true);
+            return {{ asked, cancelled, written }};
+            """
+        )
+        self.assertEqual(len(state["asked"]), 2)
+        self.assertTrue(state["asked"][0].startswith("Save? It removes"))
+        self.assertTrue(state["cancelled"].startswith("Not saved."), state["cancelled"])
+        self.assertIn(os.path.join(out, "chromafig.json"), state["written"])
+        self.assertFalse(server_module.autosave_path(self.seq).exists())
+
+    def test_overlapping_changes_over_the_offered_autosave_ask_once(self) -> None:
+        # Two change requests sent before the first answer are both refused. After OK on
+        # the first question, the other refusal is resent with discard and not asked again;
+        # opening a sequence clears that answer.
+        self.load()
+        self.call("POST", "/api/open", {"path": self.seq, "discard": True})
+        body = {"injection_id": IDS[0], "field": "condition", "value": "typed now"}
+        state = self.js(
+            f"""
+            render(await api("GET", "/api/injections"));
+            const asked = [];
+            const answers = [true, false];
+            const originalConfirm = window.confirm;
+            const originalFetch = window.fetch;
+            // The first answer is held until the second has arrived, so both requests reach
+            // the server before any question is answered and resent.
+            let secondArrived;
+            const second = new Promise((resolve) => {{ secondArrived = resolve; }});
+            let calls = 0;
+            window.fetch = (...args) => {{
+              const [url, init] = args;
+              const asking = CHANGE_URLS.has(String(url)) && !JSON.parse(init?.body || "{{}}").discard;
+              if (!asking) return originalFetch(...args);
+              calls += 1;
+              const answer = originalFetch(...args);
+              if (calls === 1) return second.then(() => answer);
+              if (calls === 2) answer.then(secondArrived, secondArrived);
+              return answer;
+            }};
+            window.confirm = (message) => {{ asked.push(message); return answers.shift(); }};
+            const attempt = async (url, change) => {{
+              try {{ await api("POST", url, change); return "changed"; }}
+              catch (error) {{ return error.message; }}
+            }};
+            let results;
+            try {{
+              results = await Promise.all([
+                attempt("/api/edit", {json.dumps(body)}),
+                attempt("/api/figure-options", {{ annotate: true }}),
+              ]);
+            }} finally {{
+              window.confirm = originalConfirm;
+              window.fetch = originalFetch;
+            }}
+            const flagged = app.offerDiscarded;
+            await openPath({{ path: {json.dumps(self.seq)}, discard: true }});
+            return {{ asked, results, flagged, afterOpen: app.offerDiscarded }};
+            """
+        )
+        self.assertEqual(len(state["asked"]), 1, state["asked"])
+        self.assertEqual(state["results"], ["changed", "changed"])
+        self.assertIs(state["flagged"], True)
+        self.assertIs(state["afterOpen"], False)
+
     def test_save_before_any_peak_says_only_the_session_was_written(self) -> None:
         self.call("POST", "/api/open", {"path": self.seq})
         self.call(

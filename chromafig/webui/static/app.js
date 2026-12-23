@@ -29,6 +29,9 @@ const app = {
   changesInFlight: 0,
   // Their requests, so Undo can wait until the change it should undo has an answer.
   pendingChanges: new Set(),
+  // The user said OK to replacing the autosave on offer: later refusals of change requests sent
+  // before that answer are resent with discard, not asked again. Cleared on open.
+  offerDiscarded: false,
   // The Data folders panel picks the step 06 output folder instead of opening sequences.
   pickOutput: false,
   browsePath: "",
@@ -99,7 +102,10 @@ async function sendChange(method, url, body) {
       // The first change while an autosave is on offer and not restored would replace it:
       // the server undid the change and asks. OK sends it again; Cancel keeps the offer.
       if (error.status !== 409 || error.data.confirm !== "discard") throw error;
-      if (window.confirm(error.message)) return await fetchApi(method, url, { ...(body || {}), discard: true });
+      if (app.offerDiscarded || window.confirm(error.message)) {
+        app.offerDiscarded = true;
+        return await fetchApi(method, url, { ...(body || {}), discard: true });
+      }
       render(await fetchApi("GET", "/api/injections"));
       throw new ApiFailure("Not changed. Your changes not saved are still offered: choose Restore to keep them.", 409, error.data);
     }
@@ -2570,7 +2576,8 @@ async function postWithOverwrite(url, body) {
   try {
     return await api("POST", url, body);
   } catch (error) {
-    if (error.status !== 409) throw error;
+    // A 409 that asks about the autosave on offer is the caller's question (see postSave).
+    if (error.status !== 409 || error.data.confirm === "discard") throw error;
     const folder = body.output_dir || app.snap.output_dir;
     const choice = await askOverwrite(error.message, error.data.existing || [], folder);
     if (choice === "overwrite") return api("POST", url, { ...body, overwrite: true });
@@ -4563,6 +4570,7 @@ async function openPath(body, button) {
     }
     app.tableShape = "";
     app.ignoredOffer = null;
+    app.offerDiscarded = false;
     dropSignalCache();
     render(snap);
   }, button);
@@ -5125,13 +5133,29 @@ $("#save-form").addEventListener("submit", async (event) => {
   const button = event.submitter;
   const outputDir = $("#out-dir").value;
   await run(async () => {
-    const result = await postWithOverwrite("/api/save", { output_dir: outputDir, error_bar: app.view.error });
+    const result = await postSave({ output_dir: outputDir, error_bar: app.view.error });
     if (!result) return;
     renderSavedFiles(result);
     // Save resets the count of changes not saved yet.
     render(await api("GET", "/api/injections"));
   }, button);
 });
+
+/* POST /api/save. While an autosave is on offer and not restored, Save would remove it, so the
+   server asks first as it does for a change (see sendChange): OK saves with discard, Cancel
+   writes nothing and the offer stays. */
+async function postSave(body) {
+  try {
+    return await postWithOverwrite("/api/save", body);
+  } catch (error) {
+    if (error.status !== 409 || error.data.confirm !== "discard") throw error;
+    if (!app.offerDiscarded && !window.confirm(error.message)) {
+      throw new ApiFailure("Not saved. Your changes not saved are still offered: choose Restore to keep them.", 409, error.data);
+    }
+    app.offerDiscarded = true;
+    return postWithOverwrite("/api/save", { ...body, discard: true });
+  }
+}
 
 function renderSavedFiles(result) {
   $("#saved-count").textContent = app.snap.definitions.length

@@ -545,6 +545,34 @@ class AutosaveTest(SessionFlowCase):
         snap = self.call("POST", "/api/open", {"path": self.seq})
         self.assertEqual(snap["session_offer"]["changes"], 2)
 
+    def test_save_before_restore_asks_before_it_removes_the_offered_autosave(
+        self,
+    ) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        for injection_id in IDS[:3]:
+            self.edit(injection_id, "condition", f"kept {injection_id}")
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(snap["session_offer"]["changes"], 3)
+        out = os.path.join(self.tmp, "saved")
+
+        # Save of the untouched table asks and writes nothing: the autosave stays at 3.
+        err = self.call("POST", "/api/save", {"output_dir": out}, expect=409)
+        self.assertEqual(err["confirm"], "discard")
+        self.assertEqual(err["changes"], 3)
+        self.assertTrue(err["error"].startswith("Save? It removes"), err["error"])
+        self.assertFalse(os.path.exists(out))
+        kept = json.loads(autosave_path(self.seq).read_text(encoding="utf-8"))
+        self.assertEqual(kept["unsaved_changes"], 3)
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(snap["session_offer"]["changes"], 3)
+
+        # Confirmed, Save goes ahead and removes the autosave.
+        res = self.call("POST", "/api/save", {"output_dir": out, "discard": True})
+        self.assertEqual(res["files"], [os.path.join(out, "chromafig.json")])
+        self.assertFalse(autosave_path(self.seq).exists())
+
     def test_opening_another_sequence_starts_from_default_statistics(self) -> None:
         self.call("POST", "/api/open", {"path": self.seq})
         self.call(

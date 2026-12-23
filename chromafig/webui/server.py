@@ -28,8 +28,10 @@ Endpoints:
                                 overlay, axis labels of the figures, what a not
                                 detected injection counts as (omit, zero, lod_half) and
                                 the error bar of the bar figures (sd, sem, ci95)
-    POST /api/save              {output_dir, overwrite?}  without peak definitions only the
-                                session (chromafig.json) is written
+    POST /api/save              {output_dir, overwrite?, discard?}  without peak definitions
+                                only the session (chromafig.json) is written; while an
+                                autosave is on offer and not restored it answers 409
+                                (confirm: discard) unless discard is set
     POST /api/reveal            {path}  open a folder this run wrote into in Explorer, Finder
                                 or the desktop file manager
     GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm[,nm...]>&bw=<nm>
@@ -801,22 +803,7 @@ class AppState:
                 self.statistics,
                 self.undo_stack,
             ) = held
-            count = offer["changes"] or offer["edits"]
-            plural = "s" if count != 1 else ""
-            what = (
-                f"{count} change{plural} not saved"
-                if offer["changes"]
-                else f"{count} edit{plural}"
-            )
-            raise ApiError(
-                f"Make this change? It replaces the autosave of your {what}"
-                f" from {offer['saved_at']}, so they are no longer offered when you "
-                f"open {os.path.basename(self.seq_dir)} again. Cancel and choose "
-                "Restore to keep them.",
-                HTTPStatus.CONFLICT,
-                confirm="discard",
-                changes=count,
-            )
+            raise _offer_conflict(offer, self.seq_dir, "Make this change? It replaces")
         if offer is not None and offer["autosave"]:
             self._offer_replaced = True
         self._autosaved = key
@@ -2944,8 +2931,14 @@ class AppState:
         show_standards: bool = False,
         annotate: bool = False,
         error_bar: object = None,
+        discard: bool = False,
     ) -> list[str]:
         seq_dir = self.require_open()
+        offer = self.session_offer
+        if offer and offer["autosave"] and not self._offer_replaced and not discard:
+            # Save removes the autosave (see _saved): ask first, as a change does, so the
+            # changes on offer are not lost without a yes.
+            raise _offer_conflict(offer, seq_dir, "Save? It removes")
         out = self._output_dir(output_dir)
         bar = self.error_bar_of(error_bar)
         annotate = annotate or self.figure_options["annotate"]
@@ -3273,6 +3266,25 @@ def _read_session(path: str) -> dict:
         raise ApiError(f"{path} is not a chromafig session file: {exc}") from exc
     except OSError as exc:
         raise ApiError(f"Cannot read {path}: {exc}") from exc
+
+
+def _offer_conflict(offer: dict, seq_dir: str, ask: str) -> ApiError:
+    """The 409 that asks before the autosave on offer is replaced or removed."""
+    count = offer["changes"] or offer["edits"]
+    plural = "s" if count != 1 else ""
+    what = (
+        f"{count} change{plural} not saved"
+        if offer["changes"]
+        else f"{count} edit{plural}"
+    )
+    return ApiError(
+        f"{ask} the autosave of your {what} from {offer['saved_at']}, so they are "
+        f"no longer offered when you open {os.path.basename(seq_dir)} again. "
+        "Cancel and choose Restore to keep them.",
+        HTTPStatus.CONFLICT,
+        confirm="discard",
+        changes=count,
+    )
 
 
 def _count_edits(
@@ -4304,6 +4316,7 @@ class Handler(BaseHTTPRequestHandler):
                             bool(body.get("show_standards")),
                             bool(body.get("annotate")),
                             body.get("error_bar"),
+                            bool(body.get("discard")),
                         )
                         self._json(
                             HTTPStatus.OK,
