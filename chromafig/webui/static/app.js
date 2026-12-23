@@ -817,6 +817,7 @@ function prismNote(peak, result) {
   const skipped = [
     [left.excluded, "excluded"],
     [left.not_detected, "not detected"],
+    [left.no_signal, "without a signal file"],
     [left.below_zero, "below 0"],
     [left.unassigned, "without a condition"],
     [left.other_roles, "standards and blanks"],

@@ -9,8 +9,10 @@ from __future__ import annotations
 import csv
 import json
 import os
+from unittest import mock
 
-from tests.test_webui import IDS
+from tests.test_reader import _write_d
+from tests.test_webui import IDS, build_sequence
 from tests.test_webui_figure_options import _FigureCase
 
 
@@ -155,7 +157,9 @@ class NotDetectedTest(_FigureCase):
         (conc,) = _dicts(result["concentration_summary"]["Peak A"])
         self.assertAlmostEqual(conc["mean_concentration"], lod / 2)
         self.assertEqual((conc["n_quantified"], conc["n_not_detected"]), (0, 1))
-        self.assertEqual(conc["not_detected_as"], f"LOD/2 = {lod / 2:.4g} µM (n.d., < LOD and < 0)")
+        self.assertEqual(
+            conc["not_detected_as"], f"LOD/2 = {lod / 2:.4g} µM (n.d., < LOD and < 0)"
+        )
         self.assertEqual(
             result["prism"]["Peak A"]["concentration"]["values"], [[lod / 2]]
         )
@@ -171,3 +175,62 @@ class NotDetectedTest(_FigureCase):
             _rows(os.path.join(out, "Peak A_concentration_prism.csv")),
             [["trp 5"], [str(lod / 2)]],
         )
+
+
+_NO_SIGNAL_ID = "005-P1-A5-S5.D"
+
+
+def _with_no_signal_file(root: str) -> str:
+    """The test sequence plus S5 (trp 0): a .D folder that no signal file belongs to."""
+    seq = build_sequence(root)
+    _write_d(seq, _NO_SIGNAL_ID, "S5", "trp 0")
+    return seq
+
+
+class NoSignalFileTest(_FigureCase):
+    """rv-science finding 1: a missing signal file is a data gap, not a non-detection."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch("tests.test_webui.build_sequence", _with_no_signal_file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def test_zero_fill_leaves_it_out_of_areas_stats_and_prism(self) -> None:
+        # trp 5 gets S4 (area 90) next to the not detected S3, so both groups are tested.
+        self.edit(IDS[3], "condition", "trp 5")
+        self.call("POST", "/api/statistics", {"enabled": True, "show_ns": True})
+        self.options(not_detected="zero")
+        result = self.call("GET", "/api/results")
+        row = next(r for r in _dicts(result["summary"]) if r["condition"] == "trp 0")
+        self.assertEqual(
+            (row["n_detected"], row["n_missing"], row["n_not_detected"]), (2, 1, 0)
+        )
+        self.assertEqual(row["mean_area"], 110.0)
+        (pair,) = _dicts(result["statistics"]["Peak A"])
+        self.assertEqual(pair["n_a"], 2)
+        table = result["prism"]["Peak A"]["area"]
+        self.assertEqual(table["values"], [[100.0, 120.0], [0.0, 90.0]])
+        self.assertEqual((table["left"]["filled"], table["left"]["no_signal"]), (1, 1))
+        self.assertIn("n=2 +1 no signal", self.svg())
+
+    def test_lod_half_leaves_it_out_of_concentrations(self) -> None:
+        for injection_id, conc in ((IDS[3], 9.0), (IDS[0], 10.0), (IDS[1], 12.1)):
+            self.edit(injection_id, "role", "standard")
+            self.edit(injection_id, "concentration", conc)
+        self.options(not_detected="lod_half")
+        payload = self.call("GET", "/api/calibration?peak=Peak%20A")
+        flags = {s["injection_id"]: s["flag"] for s in payload["samples"]}
+        self.assertEqual(flags[_NO_SIGNAL_ID], "no signal")
+        self.assertEqual(flags[IDS[2]], "not detected")
+        result = self.call("GET", "/api/results")
+        rows = {
+            r["condition"]: r for r in _dicts(result["concentration_summary"]["Peak A"])
+        }
+        self.assertEqual(
+            (rows["trp 0"]["n_filled"], rows["trp 0"]["n_not_detected"]), (0, 0)
+        )
+        self.assertIsNone(rows["trp 0"]["mean_concentration"])
+        table = result["prism"]["Peak A"]["concentration"]
+        self.assertEqual(table["values"][table["conditions"].index("trp 0")], [])
+        self.assertEqual(table["left"]["no_signal"], 1)

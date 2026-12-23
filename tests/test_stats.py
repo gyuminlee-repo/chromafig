@@ -183,5 +183,34 @@ class FigureBracketTest(unittest.TestCase):
         self.assertGreater(marked.get_ylim()[1], plain.get_ylim()[1])
 
 
+class StatisticKindTest(unittest.TestCase):
+    """rv-science finding 3: the statistic column holds a t-like value or nothing."""
+
+    def test_tukey_rows_leave_the_statistic_empty(self) -> None:
+        result = stats.compare(GROUPS, "anova", "all")
+        self.assertEqual(
+            [(r["statistic"], r["statistic_kind"]) for r in result["rows"]],
+            [(None, "")] * 3,
+        )
+        tukey = scistats.tukey_hsd(*GROUPS.values())
+        self.assertAlmostEqual(result["rows"][0]["p_value"], float(tukey.pvalue[0][1]))
+
+    def test_welch_and_dunnett_name_their_statistic(self) -> None:
+        welch = stats.compare(GROUPS, "welch", "reference", "ctrl")
+        self.assertEqual({r["statistic_kind"] for r in welch["rows"]}, {"Welch t"})
+        dunnett = stats.compare(GROUPS, "anova", "reference", "ctrl")
+        self.assertEqual({r["statistic_kind"] for r in dunnett["rows"]}, {"Dunnett t"})
+
+    def test_stats_csv_carries_the_kind_next_to_the_statistic(self) -> None:
+        from chromafig import export
+
+        columns, rows = export.build_stats_rows(
+            "IAA", "area", stats.compare(GROUPS, "anova", "all")
+        )
+        at = columns.index("statistic")
+        self.assertEqual(columns[at + 1], "statistic_kind")
+        self.assertEqual({(r[at], r[at + 1]) for r in rows}, {(None, "")})
+
+
 if __name__ == "__main__":
     unittest.main()

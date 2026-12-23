@@ -8,6 +8,7 @@ matplotlib.use("Agg")
 
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.collections import PathCollection
 from matplotlib.colors import to_hex
 from matplotlib.container import BarContainer, ErrorbarContainer
 from matplotlib.text import Text
@@ -968,6 +969,41 @@ class AxisLabelAndFormatTest(FigureCase):
         )
         self.assertTrue(figure.font_available("DejaVu Sans"))
         self.assertFalse(figure.font_available("No Such Font chromafig"))
+
+
+class FilledPointsTest(unittest.TestCase):
+    def test_fill_draws_no_point_for_an_injection_without_a_signal_file(self):
+        # rv-science finding 1: only a read chromatogram without the peak is filled in.
+        injections = [_injection(f"{i}.D", "5") for i in "abc"]
+        peak = Peak(
+            index=0,
+            rt=4.85,
+            start=4.8,
+            end=4.9,
+            width=0.05,
+            area=100.0,
+            height=50.0,
+            symmetry=1.0,
+        )
+        hits = [
+            PeakHit("a.D", "PeakA", True, peak, 1, None),
+            PeakHit("b.D", "PeakA", False, None, 0, "no_peak_in_window"),
+            PeakHit("c.D", "PeakA", False, None, 0, NO_SIGNAL_FILE),
+        ]
+        (row,) = peaks.summarize(hits, injections, ["a.D", "b.D", "c.D"], fill=0.0)
+        self.assertEqual(row["n_filled"], 1)
+        ax = figure.quant_bar([row], "PeakA", hits, injections, {"fill": 0.0}).axes[0]
+        points = [
+            tuple(xy)
+            for c in ax.collections
+            if isinstance(c, PathCollection)
+            for xy in np.asarray(c.get_offsets()).tolist()
+        ]
+        self.assertEqual(len(points), 2)
+        self.assertEqual(
+            [t.get_text() for t in ax.get_xticklabels()],
+            ["5\nn=1 +1 n.d.=0 +1 no signal"],
+        )
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ from chromafig import (
     spectra,
     stats,
 )
-from chromafig.models import Injection, Peak, PeakDefinition, PeakHit
+from chromafig.models import NO_SIGNAL_FILE, Injection, Peak, PeakDefinition, PeakHit
 
 HOST = "127.0.0.1"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -1053,6 +1053,9 @@ class AppState:
             }
             if record.role != "standard":
                 if record.role == "sample" and record.include:
+                    if hit is not None and hit.missing_reason == NO_SIGNAL_FILE:
+                        # Never measured: Not detected counts as leaves it out.
+                        row["flag"] = peaks.NO_SIGNAL_FLAG
                     samples.append(row)
                 continue
             if not record.include:
@@ -1221,7 +1224,9 @@ class AppState:
         for row in samples:
             conc = fitted.invert(row["area"]) if row["area"] is not None else None
             row["flag"] = (
-                fitted.flag(conc) if row["area"] is not None else "not detected"
+                fitted.flag(conc)
+                if row["area"] is not None
+                else row.get("flag", "not detected")
             )
             # A negative concentration is not a value to report; the flag says why.
             row["concentration"] = None if conc is not None and conc < 0 else conc
@@ -1467,7 +1472,7 @@ class AppState:
             values = groups.setdefault(condition, [])
             if hit.detected and hit.peak is not None:
                 values.append(hit.peak.area)
-            elif fill is not None:
+            elif fill is not None and peaks.fillable(hit):
                 values.append(fill)
         return dict(sorted(groups.items(), key=lambda kv: self.figure_rank(kv[0])))
 
@@ -1518,14 +1523,15 @@ class AppState:
         for d in self.definitions:
             groups = self.area_groups(views, d)
             fill_text = self.fill_of()[1]
-            not_detected = sum(
-                1
+            drawn_hits = [
+                h
                 for h in peaks.select(views, [d])
                 if h.injection_id in included
                 and self.edits[h.injection_id].role == "sample"
                 and self.edits[h.injection_id].condition in shown
-                and not (h.detected and h.peak is not None)
-            )
+            ]
+            not_detected = sum(1 for h in drawn_hits if peaks.fillable(h))
+            no_signal = sum(1 for h in drawn_hits if h.missing_reason == NO_SIGNAL_FILE)
             filled = bool(fill_text)
             tables = {
                 "area": self._prism_table(
@@ -1536,6 +1542,7 @@ class AppState:
                         **left_base,
                         "filled": not_detected if filled else 0,
                         "not_detected": 0 if filled else not_detected,
+                        "no_signal": no_signal,
                         "below_zero": 0,
                     },
                     fill_text,
@@ -1561,7 +1568,10 @@ class AppState:
                         "not_detected": (
                             0
                             if filled
-                            else sum(1 for s in mine if s.get("area") is None)
+                            else sum(1 for s in mine if peaks.not_detected(s))
+                        ),
+                        "no_signal": sum(
+                            1 for s in mine if s.get("flag") == peaks.NO_SIGNAL_FLAG
                         ),
                         "below_zero": (
                             0

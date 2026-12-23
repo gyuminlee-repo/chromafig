@@ -34,7 +34,7 @@ from PIL import Image
 from scipy import stats
 
 from chromafig.models import Injection, Peak, PeakDefinition, PeakHit
-from chromafig.peaks import OUT_OF_RANGE_FLAGS, unquantified
+from chromafig.peaks import OUT_OF_RANGE_FLAGS, fillable, unquantified
 
 # Point style of a concentration under the LOD or LOQ: a hollow down triangle.
 BELOW_LIMIT = "below limit"
@@ -1275,16 +1275,15 @@ def quant_bar(
     for r in rows:
         filled = r.get("n_filled", 0)
         count = f"n={r['n_detected']}"
+        # Not detected is n.d., as in the concentration figure; an injection without a
+        # signal file has no chromatogram to look in and is never filled in.
+        not_detected = r.get("n_not_detected", r["n_missing"])
         if filled:
             count += f" +{filled} {_fill_label(options)}"
-        elif r["n_missing"] > 0:
-            # Not detected is n.d., as in the concentration figure; an injection without a
-            # signal file has no chromatogram to look in.
-            not_detected = r.get("n_not_detected", r["n_missing"])
-            if not_detected:
-                count += f" +{not_detected} n.d."
-            if r["n_missing"] > not_detected:
-                count += f" +{r['n_missing'] - not_detected} no signal"
+        elif not_detected:
+            count += f" +{not_detected} n.d."
+        if r["n_missing"] > not_detected:
+            count += f" +{r['n_missing'] - not_detected} no signal"
         entries.append(
             {
                 "condition": r["condition"],
@@ -1304,7 +1303,7 @@ def quant_bar(
             condition = condition_of.get(hit.injection_id, "")
             if hit.detected and hit.peak is not None:
                 points.setdefault(condition, []).append((hit.peak.area, False))
-            elif fill is not None:
+            elif fill is not None and fillable(hit):
                 points.setdefault(condition, []).append((fill, FILLED))
     _, y_label = default_axis_labels("quant", peak_name, "")
     fig, ax = _condition_bars(entries, points, y_label, "not detected", options)

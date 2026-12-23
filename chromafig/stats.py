@@ -84,7 +84,11 @@ def compare(
         pairs = list(itertools.combinations(names, 2))
 
     found: dict[tuple[str, str], tuple[float | None, float | None]] = {}
+    # What the statistic column holds. Tukey HSD gives the pair a p value but no t-like
+    # statistic (SciPy's statistic is the mean difference), so that column stays empty.
+    kind = ""
     if test == "welch":
+        kind = "Welch t"
         for a, b in pairs:
             t, p = scistats.ttest_ind(usable[a], usable[b], equal_var=False)
             found[(a, b)] = (_finite(t), _finite(p))
@@ -93,6 +97,7 @@ def compare(
         result["anova_f"] = _finite(anova.statistic)
         result["anova_p"] = _finite(anova.pvalue)
         if comparison == "reference":
+            kind = "Dunnett t"
             others = [c for c in names if c != ref]
             res = scistats.dunnett(
                 *(usable[c] for c in others), control=usable[ref], rng=DUNNETT_SEED
@@ -106,10 +111,7 @@ def compare(
             res = scistats.tukey_hsd(*(usable[c] for c in names))
             for a, b in pairs:
                 i, j = names.index(a), names.index(b)
-                found[(a, b)] = (
-                    _finite(res.statistic[i][j]),
-                    _finite(res.pvalue[i][j]),
-                )
+                found[(a, b)] = (None, _finite(res.pvalue[i][j]))
 
     for a, b in pairs:
         statistic, p = found[(a, b)]
@@ -122,6 +124,7 @@ def compare(
                 "mean_a": sum(usable[a]) / len(usable[a]),
                 "mean_b": sum(usable[b]) / len(usable[b]),
                 "statistic": statistic,
+                "statistic_kind": kind if statistic is not None else "",
                 "p_value": p,
                 "mark": stars(p),
             }

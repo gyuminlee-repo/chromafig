@@ -60,6 +60,13 @@ def select(
     return hits
 
 
+def fillable(hit: PeakHit) -> bool:
+    """True for a hit that Not detected counts as stands in for: its chromatogram was read
+    and holds no peak in the window. An injection without a signal file was never measured,
+    so it is a gap in the data, not a non-detection, and stays out."""
+    return hit.missing_reason == NO_PEAK_IN_WINDOW
+
+
 # A replicate CV above this is flagged in the summary as a suggestion to look at the points.
 HIGH_CV_PERCENT = 20.0
 # Two-sided significance level of the Grubbs outlier suggestion.
@@ -75,12 +82,14 @@ def summarize(
 ) -> list[dict]:
     """(condition, peak_name) 마다 요약 1 행을 낸다.
 
-    fill 이 None(기본)이면 통계는 검출된 주입만으로 낸다. fill 을 주면 미검출 주입이
-    그 값으로 통계에 들어가고 n_filled 로 센다(Not detected counts as).
+    fill 이 None(기본)이면 통계는 검출된 주입만으로 낸다. fill 을 주면 미검출 주입(fillable)이
+    그 값으로 통계에 들어가고 n_filled 로 센다(Not detected counts as). 신호 파일이 없는 주입은
+    채우지 않는다.
     include 에 든 injection_id 만 센다. 행 순서는 처음 나온 순서다.
     excluded 는 사용자가 뺀 주입이다. 같은 condition 의 행이 있으면 n_excluded 로 센다.
     suggestion 은 CV 가 HIGH_CV_PERCENT 를 넘거나 Grubbs 검정이 이상치 후보를 찾으면
-    그 사실을 적는다. 제안일 뿐이고 어떤 값도 빼지 않는다.
+    그 사실을 적는다. 둘 다 검출된 면적만으로 판단하므로 채운 값이 이상치로 지목되지 않는다.
+    제안일 뿐이고 어떤 값도 빼지 않는다.
     """
     included = set(include)
     left_out = set(excluded) - included
@@ -103,18 +112,18 @@ def summarize(
         ]
         n_detected = len(detected)
         n_no_signal = sum(1 for h in group if h.missing_reason == NO_SIGNAL_FILE)
-        if fill is not None:
-            detected += [
-                (h.injection_id, fill)
-                for h in group
-                if not (h.detected and h.peak is not None)
-            ]
-        areas = [area for _, area in detected]
+        measured = [area for _, area in detected]
+        areas = measured + (
+            [fill for h in group if fillable(h)] if fill is not None else []
+        )
         mean, sd, sem, cv = _describe(areas)
+        # The suggestions judge the measured areas only: a value chromafig put in is never
+        # the injection to look at.
+        measured_cv = _describe(measured)[3]
         notes = []
-        if cv is not None and cv > HIGH_CV_PERCENT:
+        if measured_cv is not None and measured_cv > HIGH_CV_PERCENT:
             notes.append(f"CV above {HIGH_CV_PERCENT:g} %")
-        outlier = grubbs_outlier(areas)
+        outlier = grubbs_outlier(measured)
         if outlier is not None:
             notes.append(
                 f"possible outlier {detected[outlier][0]} "
@@ -173,17 +182,25 @@ def _describe(values: list[float]):
 
 
 OUT_OF_RANGE_FLAGS = ("below range", "above range")
+# Flag of a calibrated sample injection without a signal file: no chromatogram to look in.
+NO_SIGNAL_FLAG = "no signal"
 
 
 def unquantified(sample: dict) -> bool:
     """True for a calibrated sample with no value to report: not detected, under the LOD of
     the fit or below 0. A Not detected counts as choice puts its value in place of all three,
-    so a substituted value never ranks above a measured one in the same group."""
+    so a substituted value never ranks above a measured one in the same group. A sample
+    without a signal file (flag NO_SIGNAL_FLAG) was never measured and is not one of them."""
     return (
-        sample.get("area") is None
+        not_detected(sample)
         or sample.get("flag") == NEGATIVE_FLAG
         or sample.get("limit") == BELOW_LOD
     )
+
+
+def not_detected(sample: dict) -> bool:
+    """True for a calibrated sample whose chromatogram holds no peak in the window."""
+    return sample.get("area") is None and sample.get("flag") != NO_SIGNAL_FLAG
 
 
 def summarize_concentrations(
@@ -213,7 +230,7 @@ def summarize_concentrations(
             and not (fill is not None and unquantified(s))
         ]
         n_quantified = len(values)
-        n_not_detected = sum(1 for s in group if s.get("area") is None)
+        n_not_detected = sum(1 for s in group if not_detected(s))
         if fill is not None:
             values += [fill] * sum(1 for s in group if unquantified(s))
         mean, sd, sem, cv = _describe(values)
