@@ -14,6 +14,7 @@ import urllib.request
 from unittest import mock
 
 from chromafig import cli, session
+from chromafig.webui import server as server_module
 from chromafig.webui.server import STATIC_DIR, ChromafigServer, create_server
 from tests.conftest_paths import reference_sequence
 from tests.test_reader import _write_cdf, _write_d
@@ -209,7 +210,7 @@ class WebUiApiTest(ServerCase):
         self.assertEqual(snap["acquisition"]["wavelength"], "280 nm")
         self.assertEqual(
             snap["default_output_dir"],
-            os.path.join(os.path.dirname(self.seq), "chromafig_out"),
+            os.path.join(os.path.dirname(self.seq), "chromafig_out", "SEQ demo"),
         )
 
     def test_edit_changes_returned_fields(self) -> None:
@@ -294,6 +295,7 @@ class WebUiApiTest(ServerCase):
             "Peak A_chromatogram.png",
             "Peak A_quant.svg",
             "Peak A_quant.png",
+            "Peak A_prism.csv",
             "peaks.csv",
             "summary.csv",
             "chromafig.json",
@@ -330,11 +332,11 @@ class WebUiApiTest(ServerCase):
         out = os.path.join(self.tmp, "out")
         self.call("POST", "/api/save", {"output_dir": out})
         err = self.call("POST", "/api/save", {"output_dir": out}, expect=409)
-        self.assertEqual(len(err["existing"]), 7)
+        self.assertEqual(len(err["existing"]), 8)
         files = self.call("POST", "/api/save", {"output_dir": out, "overwrite": True})[
             "files"
         ]
-        self.assertEqual(len(files), 7)
+        self.assertEqual(len(files), 8)
 
     def test_reader_errors_come_back_as_text(self) -> None:
         shutil.rmtree(os.path.join(self.seq, "SEQ.aia"))
@@ -377,9 +379,10 @@ class SignalApiTest(ServerCase):
         )
         series = data["series"]
         self.assertEqual([s["id"] for s in series], list(IDS))
-        # Shared condition gets the 1-based injection order; empty condition falls back to the sample name.
+        # A shared condition is told apart by sample name, never by run order; an empty
+        # condition falls back to the sample name.
         self.assertEqual(
-            [s["label"] for s in series], ["trp 0 #1", "trp 0 #2", "trp 5", "S4"]
+            [s["label"] for s in series], ["trp 0 (S1)", "trp 0 (S2)", "trp 5", "S4"]
         )
         for s in series:
             # ChemStation 머리줄처럼 시퀀스 폴더와 .D 이름으로 끝난다.
@@ -451,7 +454,7 @@ class SignalApiTest(ServerCase):
         with open(
             os.path.join(out, "Peak A_calibration.csv"), encoding="utf-8-sig"
         ) as fh:
-            rows = list(csv.DictReader(fh))
+            rows = [r for r in csv.DictReader(fh) if r["row_type"] == "standard"]
         self.assertEqual([r["back_calculated"] for r in rows], ["10.0", "12.0", "9.0"])
 
     def test_browse_marks_sequence_folders(self) -> None:
@@ -476,6 +479,85 @@ class SignalApiTest(ServerCase):
             "GET", f"/api/browse?{_query(path=os.path.join(root, 'nope'))}", expect=400
         )
         self.assertIn("No such folder", err["error"])
+        # Walking up never leaves a drive, so the payload lists the places to jump to.
+        roots = [r["path"] for r in data["roots"]]
+        self.assertIn(os.path.expanduser("~"), roots)
+        self.assertIn("/", roots)
+
+    def test_browse_roots_are_drives_on_windows(self) -> None:
+        with (
+            mock.patch.object(server_module.os, "name", "nt"),
+            mock.patch.object(
+                server_module.os,
+                "listdrives",
+                create=True,
+                return_value=["C:\\", "D:\\"],
+            ),
+        ):
+            roots = server_module._roots()
+        self.assertEqual(
+            roots, [{"name": "C:", "path": "C:\\"}, {"name": "D:", "path": "D:\\"}]
+        )
+
+    def test_browse_mounted_drives(self) -> None:
+        """A WSL-style /mnt: drive labels, no WSL internals, Up stops at the drive, system
+        folders are hidden and a drive with nothing mounted says it is not connected."""
+        base = os.path.join(tempfile.mkdtemp(prefix="chromafig_mnt_"), "mnt")
+        self.addCleanup(shutil.rmtree, os.path.dirname(base))
+        drive = os.path.join(base, "d")
+        for d in (
+            "d/$RECYCLE.BIN",
+            "d/System Volume Information",
+            "d/Config.Msi",
+            "d/data/runs",
+            "wsl/x",
+            "wslg/x",
+            "e",
+        ):
+            os.makedirs(os.path.join(base, d))
+        real_ismount = os.path.ismount
+        with (
+            mock.patch.object(server_module, "_volume_bases", return_value=[base]),
+            mock.patch.object(
+                server_module.os.path,
+                "ismount",
+                side_effect=lambda p: p == drive or real_ismount(p),
+            ),
+        ):
+            top = self.call("GET", f"/api/browse?{_query(path=drive)}")
+            inside = self.call(
+                "GET", f"/api/browse?{_query(path=os.path.join(drive, 'data'))}"
+            )
+            err = self.call(
+                "GET", f"/api/browse?{_query(path=os.path.join(base, 'e'))}", expect=400
+            )
+        names = {r["path"]: r["name"] for r in top["roots"]}
+        self.assertEqual(names[drive], f"D: ({drive})")
+        self.assertEqual(
+            names[os.path.join(base, "e")], f"E: ({base}/e), not connected"
+        )
+        self.assertNotIn(os.path.join(base, "wsl"), names)
+        self.assertNotIn(os.path.join(base, "wslg"), names)
+        self.assertIsNone(top["parent"])
+        self.assertEqual([e["name"] for e in top["entries"]], ["data"])
+        self.assertEqual(inside["parent"], drive)
+        self.assertIn("E: (", err["error"])
+        self.assertIn("is not connected", err["error"])
+
+    def test_hidden_and_system_folders_are_not_listed(self) -> None:
+        def entry(name: str, attributes: int = 0):
+            fake = mock.Mock()
+            fake.name = name
+            fake.stat.return_value = mock.Mock(st_file_attributes=attributes)
+            return fake
+
+        listed = server_module._listed_folder
+        self.assertTrue(listed(entry("Data")))
+        for name in ("$RECYCLE.BIN", "$WinREAgent", "config.msi", ".git"):
+            self.assertFalse(listed(entry(name)), name)
+        self.assertFalse(listed(entry("Hidden", 0x2)))
+        self.assertFalse(listed(entry("Boot", 0x4)))
+        self.assertTrue(listed(entry("Archive", 0x20)))
 
     def test_concentration_edit(self) -> None:
         snap = self.call(
@@ -501,7 +583,7 @@ class SignalApiTest(ServerCase):
 
     def test_sample_map_preview_and_apply(self) -> None:
         text = "injection_id,label,kind,conc\n" + "".join(
-            f"{i},name {n},{'standard' if n == 0 else 'culture'},{n or ''}\n"
+            f"{i},name {n},{'standard' if n == 0 else 'sample'},{n or ''}\n"
             for n, i in enumerate(IDS)
         )
         preview = self.call("POST", "/api/map-preview", {"text": text})
@@ -542,7 +624,12 @@ class SignalApiTest(ServerCase):
         for query, status, needle in (
             (_query(ids="nope.D", source="aia"), 400, "Unknown injection_id"),
             (_query(ids=IDS[0], source="xyz"), 400, "source must be one of"),
-            (_query(ids=IDS[0], source="dad"), 400, "center must be a number"),
+            (_query(ids=IDS[0], source="dad"), 400, "at least one wavelength"),
+            (
+                _query(ids=IDS[0], source="dad", center="x", bw=4),
+                400,
+                "center must be a number",
+            ),
             (
                 _query(ids=IDS[0], source="dad", center=280, bw=0),
                 400,
@@ -609,20 +696,74 @@ class SignalApiTest(ServerCase):
             "output_dir": out,
         }
         files = self.call("POST", "/api/view-figure", body)["files"]
-        names = {"view_1.50-2.50min.svg", "view_1.50-2.50min.png"}
+        stem = os.path.splitext(os.path.basename(files[0]))[0]
+        # Range, layout, trace count and a key of the rest, in the views subfolder.
+        self.assertRegex(stem, r"^view_1\.50-2\.50min_stack_2tr_[0-9a-f]{6}$")
+        names = {f"{stem}.svg", f"{stem}.png", f"{stem}.csv"}
         self.assertEqual({os.path.basename(p) for p in files}, names)
-        self.assertEqual(set(os.listdir(out)), names)
+        self.assertEqual(os.listdir(out), ["views"])
+        self.assertEqual(set(os.listdir(os.path.join(out, "views"))), names)
         for path in files:
             self.assertGreater(os.path.getsize(path), 0)
+        # The CSV holds the shown time range, without the stack offset; each column names
+        # its injection, so injections sharing a display label stay apart (R3-05).
+        series = self.server.state.signal_series([IDS[0], IDS[2]], "aia", None, None)
+        with open(files[2], encoding="utf-8-sig", newline="") as fh:
+            table = list(csv.reader(fh))
+        self.assertEqual(
+            table[0],
+            ["time_min"] + [f"{s['label']} [{s['id']}] (mAU)" for s in series],
+        )
+        shown = [
+            (t, y0, y2)
+            for t, y0, y2 in zip(series[0]["t"], series[0]["y"], series[1]["y"])
+            if 1.5 <= t <= 2.5
+        ]
+        self.assertEqual(len(table) - 1, len(shown))
+        for row, values in zip(table[1:], shown):
+            for cell, value in zip(row, values):
+                self.assertAlmostEqual(float(cell), value)
 
         err = self.call("POST", "/api/view-figure", body, expect=409)
-        self.assertEqual(len(err["existing"]), 2)
+        self.assertEqual(len(err["existing"]), 3)
         again = self.call("POST", "/api/view-figure", {**body, "overwrite": True})
-        self.assertEqual(len(again["files"]), 2)
+        self.assertEqual(len(again["files"]), 3)
 
         overlay = {**body, "mode": "overlay", "y_range": None, "x_range": [0.0, 5.996]}
         files = self.call("POST", "/api/view-figure", overlay)["files"]
-        self.assertEqual(os.path.basename(files[0]), "view_0.00-6.00min.svg")
+        self.assertRegex(
+            os.path.basename(files[0]),
+            r"^view_0\.00-6\.00min_overlay_2tr_[0-9a-f]{6}\.svg$",
+        )
+
+    def test_trace_color_edit_and_session(self) -> None:
+        self.open_and_define()
+        snap = self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "color", "value": "#A1B2C3"},
+        )
+        self.assertEqual(snap["injections"][0]["color"], "#a1b2c3")
+        for value in ("red", "#12345", "#1234567", 5, True):
+            err = self.call(
+                "POST",
+                "/api/edit",
+                {"injection_id": IDS[0], "field": "color", "value": value},
+                expect=400,
+            )
+            self.assertIn("#rrggbb", err["error"])
+        out = os.path.join(self.tmp, "out")
+        self.call("POST", "/api/save", {"output_dir": out})
+        with open(os.path.join(out, "chromafig.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)["injections"]
+        self.assertEqual(saved[IDS[0]]["color"], "#a1b2c3")
+        self.assertIsNone(saved[IDS[1]]["color"])
+        snap = self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "color", "value": None},
+        )
+        self.assertIsNone(snap["injections"][0]["color"])
 
     def test_view_figure_rejects_bad_requests(self) -> None:
         out = os.path.join(self.tmp, "out")
@@ -642,6 +783,8 @@ class SignalApiTest(ServerCase):
             ({"output_dir": self.seq}, "other than the sequence folder"),
             ({"output_dir": os.path.join(self.seq, "sub")}, "inside it"),
             ({"offset": True}, "offset must be a number"),
+            ({"colors": ["#000000", "#ffffff"]}, "list of 1 #rrggbb"),
+            ({"colors": ["blue"]}, "#rrggbb"),
         ):
             err = self.call("POST", "/api/view-figure", {**base, **change}, expect=400)
             self.assertIn(needle, err["error"])
@@ -681,7 +824,13 @@ class ReferenceDadApiTest(_Client):
             f"/api/signal?{_query(ids=ref_id, source='dad', center=600, bw=4)}",
             expect=400,
         )
-        self.assertIn("no wavelength within", err["error"])
+        self.assertIn("600 nm is outside the DAD range", err["error"])
+        self.assertEqual(err["wl_range"], [190.0, 400.0])
+        both = self.call(
+            "GET",
+            f"/api/signal?{_query(ids=ref_id, source='dad', center='220,280', bw=4)}",
+        )["series"]
+        self.assertEqual([s["wl"] for s in both], [220.0, 280.0])
 
     def test_spectrum_at_time(self) -> None:
         ref_id = _reference_id(self.server)
@@ -726,8 +875,10 @@ class ReferenceDadApiTest(_Client):
         }
         files = self.call("POST", "/api/view-figure", view)["files"]
         self.assertEqual(
-            {os.path.basename(p) for p in files},
-            {"view_1.00-3.00min.svg", "view_1.00-3.00min.png"},
+            [os.path.splitext(p)[1] for p in files], [".svg", ".png", ".csv"]
+        )
+        self.assertRegex(
+            os.path.basename(files[0]), r"^view_1\.00-3\.00min_overlay_1tr_[0-9a-f]{6}"
         )
         spectra = {
             "items": [
@@ -748,10 +899,28 @@ class ReferenceDadApiTest(_Client):
         }
         files = self.call("POST", "/api/spectra-figure", spectra)["files"]
         self.assertEqual(
-            {os.path.basename(p) for p in files}, {"spectra_2.svg", "spectra_2.png"}
+            [os.path.splitext(p)[1] for p in files], [".svg", ".png", ".csv"]
         )
+        self.assertRegex(os.path.basename(files[0]), r"^spectra_2_[0-9a-f]{6}\.svg$")
+        self.assertEqual(os.path.basename(os.path.dirname(files[0])), "views")
         with open(files[0], encoding="utf-8") as fh:
             self.assertIn("Condition A @ 2.000 min", fh.read())
+        # Measured absorbance per wavelength, even though the figure is normalized.
+        with open(files[2], encoding="utf-8-sig", newline="") as fh:
+            table = list(csv.reader(fh))
+        source = _reference_id(self.server)
+        self.assertEqual(
+            table[0],
+            [
+                "wavelength_nm",
+                f"Condition A @ 1.250 min [{source}] (mAU)",
+                f"Condition A @ 2.000 min [{source}] (mAU)",
+            ],
+        )
+        first = self.server.state.spectrum(_reference_id(self.server), 1.25)
+        self.assertEqual(len(table) - 1, len(first["wl"]))
+        self.assertAlmostEqual(float(table[1][0]), first["wl"][0])
+        self.assertAlmostEqual(float(table[1][1]), first["a"][0])
 
 
 class CliTest(unittest.TestCase):
@@ -778,8 +947,25 @@ class ResultsApiTest(ServerCase):
     def test_results_shape_and_rows_match_saved_csvs(self) -> None:
         self.open_and_define()
         result = self.call("GET", "/api/results")
-        self.assertEqual(set(result), {"peaks", "summary", "concentrations"})
+        self.assertEqual(
+            set(result),
+            {
+                "peaks",
+                "summary",
+                "concentrations",
+                "concentration_summary",
+                "unitless_calibrated",
+                "calibration_notes",
+                "outliers",
+                "statistics",
+                "concentration_statistics",
+                "prism",
+            },
+        )
+        self.assertEqual(set(result["prism"]), {"Peak A"})
+        self.assertEqual(result["statistics"], {})
         self.assertEqual(result["concentrations"], {})
+        self.assertEqual(result["concentration_summary"], {})
         for table in (result["peaks"], result["summary"]):
             self.assertIsInstance(table["columns"], list)
             self.assertIsInstance(table["rows"], list)
@@ -852,6 +1038,8 @@ class ResultsApiTest(ServerCase):
                 "flag",
                 "model",
                 "weight",
+                "fit_status",
+                "fit_warnings",
             ],
         )
         out = os.path.join(self.tmp, "out")

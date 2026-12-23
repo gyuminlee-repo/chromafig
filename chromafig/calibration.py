@@ -22,6 +22,17 @@ import numpy as np
 MODELS = ("linear", "origin", "power")
 WEIGHTS = ("none", "1/x", "1/x2")
 MIN_POINTS = 3
+# Acceptance limits of a calibration (FDA 2018 and EMA 2011 bioanalytical method validation):
+# back-calculated standards within ±15 % of nominal, ±20 % at the lowest standard.
+MIN_R2 = 0.99
+MAX_BACK_ERROR_PCT = 15.0
+MAX_LOWEST_BACK_ERROR_PCT = 20.0
+NEGATIVE_FLAG = "< 0 (below range)"
+# Per-sample flags of a concentration under the detection or quantification limit of the fit.
+BELOW_LOD = "< LOD"
+BELOW_LOQ = "< LOQ"
+# Reason on a standard at concentration 0 that a weighted or power fit leaves out.
+ZERO_LEVEL_REASON = "not used: zero level"
 
 
 class CalibrationError(ValueError):
@@ -64,14 +75,38 @@ class Fit:
             return None
 
     def flag(self, conc: float | None) -> str:
-        """표준 범위 밖이면 'below range' 나 'above range', 값이 없으면 'no value', 안이면 빈 문자열."""
+        """표준 범위 밖이면 'below range' 나 'above range', 값이 없으면 'no value', 안이면 빈 문자열.
+        0 보다 작으면 NEGATIVE_FLAG 다. 음의 농도는 보고할 값이 아니다."""
         if conc is None:
             return "no value"
+        if conc < 0:
+            return NEGATIVE_FLAG
         if conc < self.lo:
             return "below range"
         if conc > self.hi:
             return "above range"
         return ""
+
+    def limit(self, conc: float | None) -> str:
+        """BELOW_LOD or BELOW_LOQ when a concentration of 0 or more is under that limit of the
+        fit, else an empty string. Fits without LOD and LOQ never flag."""
+        if conc is None or conc < 0:
+            return ""
+        if self.lod is not None and conc < self.lod:
+            return BELOW_LOD
+        if self.loq is not None and conc < self.loq:
+            return BELOW_LOQ
+        return ""
+
+
+def needs_positive_levels(model: str, weight: str) -> bool:
+    """True when the fit cannot take a standard at concentration 0: 1/x and 1/x² divide by
+    it and the power model takes its log. The unweighted straight lines take it."""
+    return model == "power" or weight != "none"
+
+
+def without_zero_levels(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    return [p for p in points if p[0] != 0]
 
 
 def fit(points: list[tuple[float, float]], model: str, weight: str = "none") -> Fit:
@@ -149,6 +184,100 @@ def fit(points: list[tuple[float, float]], model: str, weight: str = "none") -> 
         result.lod = 3.3 * sd / params["slope"]
         result.loq = 10.0 * sd / params["slope"]
     return result
+
+
+def assess(result: Fit, back: list[dict]) -> list[str]:
+    """검량선을 그대로 써도 되는지 본다. 걸리는 기준마다 사용자에게 보일 경고 한 줄. 빈 목록이면 통과다.
+
+    back 은 back_calculated(result, points) 의 결과다.
+    """
+    warnings = []
+    if result.r2 < MIN_R2:
+        warnings.append(f"R² {result.r2:.3f} is below {MIN_R2:g}.")
+    # A 0 level has no relative error, so it is not held to ±15 %; it should read below the
+    # LOD instead, which only the unweighted straight lines give.
+    nonzero = [row for row in back if row["concentration"] != 0]
+    lowest = min((row["concentration"] for row in nonzero), default=None)
+    worst = []
+    for row in nonzero:
+        limit = (
+            MAX_LOWEST_BACK_ERROR_PCT
+            if row["concentration"] == lowest
+            else MAX_BACK_ERROR_PCT
+        )
+        if row["error_pct"] is None or abs(row["error_pct"]) > limit:
+            worst.append(row)
+    if worst:
+        shown = ", ".join(
+            "no value"
+            if r["error_pct"] is None
+            else f"{r['error_pct']:+.0f} % at {r['concentration']:g}"
+            for r in worst[:3]
+        )
+        more = f" and {len(worst) - 3} more" if len(worst) > 3 else ""
+        warnings.append(
+            f"{len(worst)} of {len(nonzero)} non-zero standards back-calculate outside "
+            f"±{MAX_BACK_ERROR_PCT:g} % (±{MAX_LOWEST_BACK_ERROR_PCT:g} % at the lowest): "
+            f"{shown}{more}."
+        )
+    zeros = [row for row in back if row["concentration"] == 0]
+    if zeros and result.lod is not None:
+        above = [r for r in zeros if r["back"] is None or r["back"] >= result.lod]
+        if above:
+            shown = ", ".join(
+                "no value" if r["back"] is None else f"{r['back']:.3g}"
+                for r in above[:3]
+            )
+            more = f" and {len(above) - 3} more" if len(above) > 3 else ""
+            warnings.append(
+                f"{len(above)} of {len(zeros)} zero-level standards back-calculate at or "
+                f"above the LOD {result.lod:.3g}: {shown}{more}."
+            )
+    if result.loq is not None and result.loq > result.hi:
+        which = "LOD and LOQ are" if (result.lod or 0) > result.hi else "LOQ is"
+        warnings.append(f"{which} above the top standard {result.hi:g}.")
+    return warnings
+
+
+def level_note(standards: list[dict], used: list[tuple[float, float]]) -> str:
+    """One line naming the standard levels the fit has no point at, or an empty string.
+
+    standards are the included standard rows of a peak with a concentration (the
+    calibration payload rows), used the (concentration, area) points the fit takes. A level
+    whose standards all lack the peak "has no detected standard"; one whose detected
+    standards are all left out is "left out of the fit".
+    """
+    listed = sorted({s["concentration"] for s in standards})
+    fitted = sorted({c for c, _ in used})
+    missing = [c for c in listed if c not in fitted]
+    if not missing:
+        return ""
+    detected = {s["concentration"] for s in standards if s["area"] is not None}
+    undetected = [c for c in missing if c not in detected]
+    unused = [c for c in missing if c in detected]
+    what = "a standard in the fit" if unused else "the peak detected"
+    head = (
+        f"No level has {what}"
+        if not fitted
+        else f"Only {len(fitted)} level{'s' if len(fitted) > 1 else ''} "
+        f"{'have' if len(fitted) > 1 else 'has'} {what} ({_levels(fitted)})"
+    )
+    parts = []
+    if undetected:
+        parts.append(
+            f"{_levels(undetected)} {'have' if len(undetected) > 1 else 'has'} "
+            "no detected standard"
+        )
+    if unused:
+        parts.append(
+            f"{_levels(unused)} {'are' if len(unused) > 1 else 'is'} left out of the fit"
+        )
+    return f"{head}; {' and '.join(parts)}."
+
+
+def _levels(values: list[float]) -> str:
+    text = [f"{v:g}" for v in values]
+    return text[0] if len(text) == 1 else f"{', '.join(text[:-1])} and {text[-1]}"
 
 
 def back_calculated(result: Fit, points: list[tuple[float, float]]) -> list[dict]:

@@ -34,7 +34,9 @@ class SessionTest(unittest.TestCase):
                     "condition": "trp_2.5",
                     "role": "sample",
                     "include": True,
-                    "chosen_peak": {"PeakA": {"ordinal": 3, "rt": 5.42, "area": 1234.5}},
+                    "chosen_peak": {
+                        "PeakA": {"ordinal": 3, "rt": 5.42, "area": 1234.5}
+                    },
                 }
             },
             "figure": {"error_bar": "sd"},
@@ -77,6 +79,19 @@ class SessionTest(unittest.TestCase):
         (self.seq / "S1.D" / "DATA.MS").write_bytes(b"abcdef")
         loaded = session.load(self.session_path)
         self.assertEqual(loaded["stale_inputs"], [str(self.seq / "S1.D")])
+
+    def test_saved_at_is_stamped_and_old_files_fall_back_to_mtime(self):
+        session.save(self.session_path, self._payload())
+        stamped = session.load(self.session_path)["saved_at"]
+        self.assertRegex(stamped, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+
+        data = json.loads(self.session_path.read_text(encoding="utf-8"))
+        del data["saved_at"]
+        self.session_path.write_text(json.dumps(data), encoding="utf-8")
+        os.utime(self.session_path, (0, 86400))
+        self.assertEqual(
+            session.load(self.session_path)["saved_at"], "1970-01-02T00:00:00+00:00"
+        )
 
     def test_stale_inputs_not_persisted(self):
         payload = self._payload()

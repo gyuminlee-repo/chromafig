@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>chromafig</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/vendor/uplot/uPlot.min.css">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -18,6 +19,29 @@
 
   <div id="error" class="alert alert--error" role="alert" hidden></div>
 
+  <div class="layout">
+  <aside class="sidebar browser" id="browser" aria-label="Data folders">
+    <div class="sidebar__head">
+      <h2 class="sidebar__title">Data folders</h2>
+      <button type="button" class="btn btn--ghost" id="browse-close" title="Hide the folder panel">Hide</button>
+    </div>
+    <div class="browser__bar">
+      <select class="input browser__root" id="browse-root" aria-label="Drive or volume"></select>
+      <button type="button" class="btn" id="browse-up" title="Parent folder">Up</button>
+      <button type="button" class="btn" id="browse-current" title="Back to the folder that holds the open sequence" disabled>Current</button>
+    </div>
+    <code class="browser__path" id="browse-path"></code>
+    <div class="browser__pick" id="browse-pick" role="group" aria-label="Choose the output folder" hidden>
+      <p class="browser__pick-text">Choose the output folder of step 06: walk to it, then use it. Save creates a folder you type below it.</p>
+      <div class="browser__pick-actions">
+        <button type="button" class="btn btn--primary" id="browse-pick-use">Use this folder</button>
+        <button type="button" class="btn" id="browse-pick-cancel">Cancel</button>
+      </div>
+    </div>
+    <p class="signal__note" id="browse-note">Folders with .D injections are sequences; click one to open it.</p>
+    <ul class="browser__list" id="browse-list"></ul>
+  </aside>
+
   <main class="steps">
     <section class="step" id="step-open" aria-labelledby="h-open">
       <div class="step__index" aria-hidden="true">01</div>
@@ -25,22 +49,20 @@
         <h2 class="step__title" id="h-open">Open a sequence folder</h2>
         <form id="open-form" class="row">
           <label class="field field--grow">
-            <span class="field__label">Sequence folder</span>
+            <span class="field__label">Sequence folder or saved session</span>
             <input id="seq-path" class="input input--mono" type="text" autocomplete="off" spellcheck="false"
-                   placeholder="Path that contains the *.D folders and the *.aia export">
+                   placeholder="Folder with the *.D folders and the *.aia export, or a saved chromafig.json">
           </label>
-          <button class="btn" type="button" id="browse-open">Browse</button>
+          <button class="btn" type="button" id="browse-open" hidden>Show folders</button>
+          <button class="btn" type="button" id="open-session" title="Open a saved chromafig.json, or the output folder that holds one, and restore its edits">Open session file</button>
           <button class="btn btn--primary" type="submit">Load</button>
         </form>
-        <div class="panel browser" id="browser" hidden>
-          <div class="browser__bar">
-            <button type="button" class="btn" id="browse-up">Up</button>
-            <code class="browser__path" id="browse-path"></code>
-            <button type="button" class="btn btn--ghost" id="browse-close">Close</button>
-          </div>
-          <p class="signal__note">Folders that contain .D injections are marked as sequences; click one to open it.</p>
-          <ul class="browser__list" id="browse-list"></ul>
+        <div id="session-offer" class="offer" role="status" hidden>
+          <p class="offer__text" id="session-offer-text"></p>
+          <button class="btn btn--primary" type="button" id="session-restore">Restore</button>
+          <button class="btn" type="button" id="session-ignore">Start fresh</button>
         </div>
+        <p class="hint offer__done" id="session-restored" role="status" hidden></p>
         <dl id="acquisition" class="chips" hidden></dl>
         <ul id="warnings" class="notes" hidden></ul>
       </div>
@@ -50,20 +72,27 @@
       <div class="step__index" aria-hidden="true">02</div>
       <div class="step__body">
         <h2 class="step__title" id="h-table">Check names, conditions and which injections go in</h2>
-        <p class="hint">Edits stay in this session; the source folder is not changed. Injections with an empty condition are left out of figures and summary.csv.</p>
+        <p class="hint">Edits stay in this session and are kept automatically until you Save, so closing the app loses nothing; the source folder is not changed. Injections with an empty condition are left out of figures and summary.csv.</p>
         <div class="map-bar">
           <label class="btn" for="map-file">Import sample map (CSV)</label>
           <input id="map-file" type="file" accept=".csv,text/csv" hidden>
+          <button type="button" class="btn" id="map-export" title="Write this table (seq, .D name, vial, sample name, condition, role, concentration, include) to sample_map.csv in the output folder of step 06. Edit it in Excel and import it again.">Export sample map (CSV)</button>
+          <button type="button" class="btn" id="table-undo" disabled>Undo last change</button>
+          <span class="hint map-bar__undo" id="undo-note" aria-live="polite"></span>
+          <span class="hint map-bar__unsaved" id="table-unsaved" aria-live="polite" hidden></span>
           <p class="hint map-bar__report" id="map-report" aria-live="polite" hidden></p>
         </div>
         <div class="panel map" id="map-panel" hidden>
           <div class="panel__head">
             <h3 class="panel__title">Sample map <span class="panel__sub" id="map-name"></span></h3>
           </div>
-          <p class="signal__note">Each row names one injection by its .D name, its sequence number or its vial. A chosen column replaces the value; an empty name, condition or concentration cell clears it, and an empty role or include cell keeps the current value. Columns left unchanged are not touched. If any row has a problem nothing is changed.</p>
+          <p class="signal__note">Each row names one injection by its .D name, its sequence number, its vial or its sample name in the sequence. A chosen column replaces the value; an empty name, condition or concentration cell clears it, and an empty role or include cell keeps the current value. A role other than sample, standard or blank (for example QC) also keeps the current role. Columns left unchanged are not touched. The preview below shows every row before anything changes. A row that matches no injection, or an unknown role, has to be confirmed with Apply anyway; any other problem stops the import and nothing is changed.</p>
           <div class="map__fields" id="map-fields"></div>
-          <div class="table-wrap table-wrap--panel">
-            <table class="grid grid--compact" id="map-head"><thead></thead><tbody></tbody></table>
+          <p class="alert alert--error map__problem" id="map-problem" role="alert" hidden></p>
+          <div class="alert alert--warn map__confirm" id="map-confirm" role="status" hidden></div>
+          <p class="hint map__summary" id="map-summary" aria-live="polite"></p>
+          <div class="table-wrap table-wrap--panel map__preview">
+            <table class="grid grid--compact" id="map-check"><thead></thead><tbody></tbody></table>
           </div>
           <div class="map__actions">
             <button type="button" class="btn" id="map-cancel">Cancel</button>
@@ -71,6 +100,72 @@
           </div>
         </div>
         <div id="unassigned" class="alert alert--warn" hidden></div>
+        <div class="bulk" id="bulk" role="group" aria-label="Edit the selected rows">
+          <span class="bulk__count" id="bulk-count" aria-live="polite">No rows selected</span>
+          <select id="bulk-pick" class="input" aria-label="Select every row with a condition"></select>
+          <span class="bulk__group">
+            <select id="bulk-role" class="input" aria-label="Role for the selected rows"></select>
+            <button type="button" class="btn" id="bulk-role-set" data-needs-selection>Set role</button>
+          </span>
+          <span class="bulk__group">
+            <input id="bulk-condition" class="input" type="text" autocomplete="off" placeholder="Condition" aria-label="Condition for the selected rows">
+            <button type="button" class="btn" id="bulk-condition-set" data-needs-selection>Set condition</button>
+          </span>
+          <span class="bulk__group">
+            <input id="bulk-conc" class="input input--num" type="text" inputmode="decimal" autocomplete="off" placeholder="Conc." aria-label="Concentration for the selected rows">
+            <button type="button" class="btn" id="bulk-conc-set" data-needs-selection>Set Conc.</button>
+          </span>
+          <span class="bulk__group">
+            <button type="button" class="btn" id="bulk-include" data-needs-selection>Include</button>
+            <button type="button" class="btn" id="bulk-exclude" data-needs-selection>Exclude</button>
+          </span>
+          <button type="button" class="btn" id="bulk-fill" title="Read a number out of each condition (for example 2.5 from Trp2.5) and preview it as Conc. before anything changes. Works on the selected rows, or every row when none is selected.">Fill Conc. from condition</button>
+          <button type="button" class="btn btn--ghost" id="bulk-clear" data-needs-selection>Clear selection</button>
+        </div>
+        <p class="hint bulk__hint">Select rows with Overlay, Ctrl+click or Shift+click on an injection name, or pick a condition, then set role, condition, Conc. or Include for all of them at once. In the table, Enter and Shift+Enter go to the row below or above, and a column copied from Excel pastes down the rows from the cell you paste into.</p>
+        <div class="panel fill" id="fill-panel" hidden>
+          <div class="panel__head">
+            <h3 class="panel__title">Fill Conc. from condition <span class="panel__sub" id="fill-scope"></span></h3>
+          </div>
+          <div class="row fill__bar">
+            <label class="field">
+              <span class="field__label">Number to use</span>
+              <select id="fill-which" class="input">
+                <option value="0">1st number in the condition</option>
+                <option value="1">2nd number</option>
+                <option value="-1">Last number</option>
+              </select>
+            </label>
+            <label class="field fill__role">
+              <span class="field__label">Also set role</span>
+              <select id="fill-role" class="input"><option value="">Leave role unchanged</option></select>
+            </label>
+          </div>
+          <p class="hint" id="fill-summary"></p>
+          <div class="table-wrap table-wrap--panel">
+            <table class="grid grid--compact" id="fill-preview">
+              <thead><tr><th>Injection</th><th>Condition</th><th class="num">Conc. now</th><th class="num">New Conc.</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="row fill__actions">
+            <button type="button" class="btn" id="fill-cancel">Cancel</button>
+            <button type="button" class="btn btn--primary" id="fill-apply">Apply</button>
+          </div>
+        </div>
+        <div class="overview" id="overview" hidden>
+          <div class="overview__head">
+            <h3 class="panel__title">Conditions <span class="panel__sub" id="overview-sub"></span></h3>
+            <button type="button" class="btn btn--ghost" id="overview-all" hidden>Show all rows</button>
+          </div>
+          <div class="table-wrap table-wrap--panel">
+            <table class="grid grid--compact" id="overview-table">
+              <thead><tr><th>Condition</th><th class="num">Included</th><th class="num">Excluded</th><th>Roles</th><th class="num" title="Standards with Include ticked and no Conc.; they are left out of the calibration">Standards without Conc.</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p class="hint overview__hint">Click a condition to show only its rows; click a column header of the table below to sort it.</p>
+        </div>
         <div class="table-wrap">
           <table class="grid" id="injections">
             <thead></thead>
@@ -84,7 +179,7 @@
       <div class="step__index" aria-hidden="true">03</div>
       <div class="step__body">
         <h2 class="step__title" id="h-signal">Signal</h2>
-        <p class="hint">Tick Overlay in the table to compare injections, or click an injection name to focus it. Drag a box to zoom, scroll to zoom time, double-click to reset. A single click adds the focused injection's spectrum at that time.</p>
+        <p class="hint">Tick Overlay in the table to compare injections, or click an injection name to focus it. Drag a box to zoom (a nearly flat drag zooms time only), scroll to zoom time, Shift+drag, middle-drag or the arrow keys to pan, Backspace or Previous zoom to step back, double-click to reset. Alt+click, or a click with the Spectrum tool, adds the focused injection's spectrum at that time. With the Peak window tool a drag across a peak fills From and To in step 04.</p>
         <div class="viewer signal">
           <div class="viewer__bar signal__bar">
             <div class="signal__controls">
@@ -94,8 +189,18 @@
               </div>
               <label class="field">
                 <span class="field__label">Offset (mAU)</span>
-                <input id="sig-offset" class="input input--num" type="number" step="any" min="0" disabled>
+                <input id="sig-offset" class="input input--num" type="number" step="any" min="0" disabled title="Set from the tallest trace in the shown time window; follows the zoom until you type a value">
               </label>
+              <button type="button" id="sig-offset-fit" class="btn btn--ghost" disabled title="Set the offset from the tallest trace in the shown time window again; it then follows the zoom">Fit to view</button>
+              <label class="toggle signal__toggle" title="Stack only: scale each lane to its own maximum in view, with a scale bar in mAU"><input type="checkbox" id="sig-normalize" disabled> Normalize lanes</label>
+              <div class="field">
+                <span class="field__label">Plot tool</span>
+                <div class="seg" role="radiogroup" aria-label="Plot tool">
+                  <button type="button" class="seg__item" data-tool="zoom" aria-pressed="true" title="Drag a box to zoom; Alt+click adds a spectrum">Zoom</button>
+                  <button type="button" class="seg__item" data-tool="window" aria-pressed="false" title="Drag across a peak to fill From and To of a new peak in step 04">Peak window</button>
+                  <button type="button" class="seg__item" data-tool="spectrum" aria-pressed="false" title="Click to add the focused injection's spectrum at that time">Spectrum</button>
+                </div>
+              </div>
               <label class="field">
                 <span class="field__label">Source</span>
                 <select id="sig-source" class="input">
@@ -103,41 +208,95 @@
                   <option value="dad">DAD extract</option>
                 </select>
               </label>
-              <label class="field">
+              <label class="field" id="sig-center-field" hidden>
                 <span class="field__label">Center (nm)</span>
-                <input id="sig-center" class="input input--num" type="number" step="any" min="0" disabled>
+                <input id="sig-center" class="input input--num signal__centers" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="280 or 220, 280" title="One wavelength, or up to four separated by commas: each draws its own trace per injection, in its own line style" disabled>
               </label>
-              <label class="field">
+              <label class="field" id="sig-bw-field" hidden>
                 <span class="field__label">Bandwidth (nm)</span>
                 <input id="sig-bw" class="input input--num" type="number" step="any" min="0" disabled>
               </label>
+              <label class="field">
+                <span class="field__label">Trace labels</span>
+                <select id="sig-label" class="input" title="Legend text of each trace. Traces that share a condition are told apart by sample name, or by replicate number within the condition.">
+                  <option value="condition">Condition</option>
+                  <option value="sample">Sample name</option>
+                  <option value="both">Condition · sample</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field__label">RT labels</span>
+                <select id="sig-rt-labels" class="input" title="Focused trace labels the trace whose peaks are listed in the Peaks table">
+                  <option value="focused">Focused trace</option>
+                  <option value="all">All traces</option>
+                  <option value="none">None</option>
+                </select>
+              </label>
             </div>
             <div class="signal__actions">
-              <button type="button" class="btn" id="sig-reset">Reset zoom</button>
-              <button type="button" class="btn btn--primary" id="sig-save">Save this view</button>
+              <button type="button" class="btn" id="sig-colors-reset" title="Clear the colours you picked; other traces keep theirs">Reset colours</button>
+              <button type="button" class="btn" id="sig-zoom-back" title="Back to the view before the last zoom (Backspace)" disabled>Previous zoom</button>
+              <button type="button" class="btn" id="sig-reset" title="Whole run on the time axis, y follows the data again">Reset zoom</button>
             </div>
           </div>
           <p class="signal__note signal__note--warn" id="sig-dad-hint" hidden></p>
+          <p class="signal__common" id="sig-common" hidden></p>
           <ol class="signal__headers" id="sig-headers" aria-label="Shown signals"></ol>
-          <div class="signal__plot" id="sig-plot" aria-label="Signal plot"></div>
+          <button type="button" class="btn btn--ghost signal__key-toggle" id="sig-key-toggle" aria-controls="sig-headers" hidden></button>
+          <p class="signal__note signal__note--warn" id="sig-color-note" hidden></p>
+          <p class="signal__readout" id="sig-readout" aria-live="off" hidden></p>
+          <div class="signal__plot" id="sig-plot" tabindex="0" aria-label="Signal plot. Left and Right pan, Backspace steps back one zoom."></div>
           <p class="viewer__empty signal__empty" id="sig-empty">Click an injection name in the table to show its signal. Ctrl+click or Shift+click adds more to the overlay.</p>
+          <!-- Below the plot, so a change of Stack, Offset or RT labels shows without scrolling. -->
+          <div class="signal__savebar" role="group" aria-label="Save this view">
+            <label class="field">
+              <span class="field__label">File name</span>
+              <input id="sig-view-name" class="input input--mono signal__name" type="text" autocomplete="off" spellcheck="false" maxlength="120" placeholder="automatic" title="Empty: a name from the time range, layout, number of traces and a key of everything else drawn, so different views never overwrite each other">
+            </label>
+            <label class="field">
+              <span class="field__label">Legend</span>
+              <select id="sig-legend" class="input" title="Overlay only; a stack labels its lanes">
+                <option value="outside">Outside right</option>
+                <option value="inside">Inside the plot</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field__label">Width</span>
+              <select id="sig-view-width" class="input" title="Final width of the saved view">
+                <option value="">Auto (fit content)</option>
+                <option value="85">85 mm (1 column)</option>
+                <option value="130">130 mm (1.5 column)</option>
+                <option value="180">180 mm (2 column)</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn--primary" id="sig-save" title="RT labels, baselines and drop lines are saved as shown; formats and font are those of steps 04 and 06">Save this view</button>
+            <p class="hint signal__target" id="sig-save-target"></p>
+          </div>
         </div>
         <div id="sig-saved" class="signal__saved" hidden>
-          <p class="hint" id="sig-saved-count"></p>
+          <div class="saved__head">
+            <p class="hint" id="sig-saved-count"></p>
+            <button type="button" class="btn" id="sig-saved-open" data-open-folder title="Show the views folder in Explorer, Finder or the file manager">Open folder</button>
+          </div>
+          <p class="hint" id="sig-saved-open-note" aria-live="polite" hidden></p>
           <ol class="files" id="sig-saved-files"></ol>
         </div>
 
-        <div class="signal__panels">
+        <div class="signal__panels signal__panels--wrap">
           <div class="panel">
             <div class="panel__head">
               <h3 class="panel__title">Peaks</h3>
-              <select id="sig-peaks-target" class="input" aria-label="Injection whose peaks are listed"></select>
+              <div class="panel__tools">
+                <select id="sig-peaks-target" class="input" aria-label="Injection whose peaks are listed"></select>
+                <button type="button" class="btn" id="sig-purity-all" disabled title="Fill the Purity column for every peak of the listed injection">Purity for all peaks</button>
+              </div>
             </div>
-            <p class="signal__note">Peak marks and areas come from ChemStation's integration of the recorded signal and are not shown for DAD extracts.</p>
-            <div class="table-wrap table-wrap--panel">
+            <p class="signal__note">Peak marks and areas come from ChemStation's integration of the recorded signal and are not shown for DAD extracts. Click a row to zoom to that peak; Use as peak copies a window around it (RT ± its width at half height) into step 04.</p>
+            <div class="table-wrap table-wrap--panel table-wrap--peaks">
               <table class="grid grid--compact" id="sig-peaks">
                 <thead>
-                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num">Symmetry</th><th class="num">Area %</th><th></th></tr>
+                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num col-minor">Symmetry</th><th class="num col-minor">Area %</th><th class="num" title="cos² match ×1000 of the up-slope and down-slope spectra against the apex spectrum; 1000 means the same shape. Up / down.">Purity</th><th>Definition</th><th></th></tr>
                 </thead>
                 <tbody></tbody>
               </table>
@@ -150,13 +309,24 @@
             <div class="panel__head">
               <h3 class="panel__title">Spectra</h3>
               <div class="panel__tools">
+                <label class="field field--inline">
+                  <span class="field__label">Subtract</span>
+                  <select id="spec-ref" class="input" title="Background taken off the spectra you add; purity spectra always show the baseline purity subtracted">
+                    <option value="none">Nothing (raw)</option>
+                    <option value="start">Spectrum at peak start</option>
+                    <option value="baseline">Peak baseline (as purity)</option>
+                    <option value="time">Spectrum at a time</option>
+                  </select>
+                </label>
+                <input id="spec-ref-time" class="input input--num" type="number" step="any" min="0" aria-label="Reference time (min)" placeholder="min" hidden>
                 <label class="toggle"><input type="checkbox" id="spec-normalize"> Normalize</label>
                 <button type="button" class="btn" id="spec-save" disabled>Save spectra</button>
               </div>
             </div>
             <ul class="spectra-list" id="spec-list"></ul>
             <div class="signal__plot signal__plot--spectra" id="spec-plot" aria-label="Spectra plot"></div>
-            <p class="viewer__empty panel__empty" id="spec-empty">Click the signal plot to add the focused injection's spectrum at that time.</p>
+            <p class="hint" id="spec-quiet-note" hidden></p>
+            <p class="viewer__empty panel__empty" id="spec-empty">Alt+click the signal plot, or click it with the Spectrum tool, to add the focused injection's spectrum at that time.</p>
           </div>
         </div>
       </div>
@@ -166,6 +336,7 @@
       <div class="step__index" aria-hidden="true">04</div>
       <div class="step__body">
         <h2 class="step__title" id="h-peaks">Define peaks by retention time window</h2>
+        <p class="hint">Type From and To, drag across a peak with the Peak window tool in step 03, or click Use as peak in its peak table. The window shows as a band on the signal plot until it is added.</p>
         <form id="peak-form" class="row">
           <label class="field field--grow">
             <span class="field__label">Name</span>
@@ -181,13 +352,16 @@
           </label>
           <button class="btn btn--primary" type="submit">Add peak</button>
         </form>
+        <p class="alert alert--error peak-form__error" id="peak-form-error" role="alert" hidden></p>
         <div class="table-wrap table-wrap--defs" id="definitions-wrap" hidden>
           <table class="grid grid--compact" id="definitions">
             <thead>
-              <tr><th>Peak</th><th>Window (min)</th><th class="num">Detected</th><th class="num">Not detected</th><th class="num">Included</th><th></th></tr>
+              <tr><th>Peak</th><th>From (min)</th><th>To (min)</th><th class="num">Detected</th><th class="num">Not detected</th><th class="num">Included</th><th></th></tr>
             </thead>
             <tbody></tbody>
           </table>
+          <p class="hint defs__hint">Click a name, From or To to change it; a renamed peak keeps its calibration settings.</p>
+          <ul class="alert alert--warn defs__warnings" id="definitions-warnings" aria-live="polite" hidden></ul>
         </div>
 
         <div class="viewer" id="viewer" hidden>
@@ -199,20 +373,142 @@
             <div class="seg" role="radiogroup" aria-label="Figure kind">
               <button type="button" class="seg__item" data-kind="chromatogram" aria-pressed="true">Chromatogram</button>
               <button type="button" class="seg__item" data-kind="quant" aria-pressed="false">Quantification</button>
+              <button type="button" class="seg__item" data-kind="calibration" aria-pressed="false" disabled
+                      title="Needs a calibration of this peak: at least three included standards with the peak detected, at two or more concentrations.">Calibration</button>
+              <button type="button" class="seg__item" data-kind="concentration" aria-pressed="false" disabled
+                      title="Needs a calibration of this peak: at least three included standards with the peak detected, at two or more concentrations.">Concentration</button>
             </div>
+            <label class="toggle" id="fig-annotate-field" hidden title="Writes the model, the fitted equation, R² and n inside the calibration figure, in the preview and in the saved files. Kept in the session.">
+              <input type="checkbox" id="fig-annotate"> Equation and R² in plot
+            </label>
+            <label class="field">
+              <span class="field__label">Error bars</span>
+              <select id="view-error" class="input" disabled title="Error bars of the quantification and concentration figures. Kept with the other figure options; Save writes this choice into the figures and the session.">
+                <option value="sd">SD</option>
+                <option value="sem">SEM</option>
+                <option value="ci95">95 % CI</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field__label">Not detected counts as</span>
+              <select id="view-nd" class="input" title="What an included injection without the peak counts as in the bars, points, error bars, statistics, summaries and Prism tables. LOD ÷ 2 needs a calibration and applies to concentrations; areas then leave it out. The figure note and the CSV files name the choice.">
+                <option value="omit">Left out</option>
+                <option value="zero">0</option>
+                <option value="lod_half">LOD ÷ 2 (concentration)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field__label">Below LOQ shown as</span>
+              <select id="view-below-loq" class="input" title="A sample concentration under the LOD or LOQ of the fit. Either way the Flag column and the CSV say &lt; LOD or &lt; LOQ and the concentration figure draws it as a hollow triangle. &lt; LOQ text puts that text in place of the value in the concentration table and &lt;peak&gt;_concentrations.csv; means, statistics and Prism tables keep the value.">
+                <option value="value">Value, flagged</option>
+                <option value="text">&lt; LOQ text</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field__label">Width</span>
+              <select id="fig-size" class="input" title="Final width of every saved figure. Text keeps its size in points, so the file goes into the journal layout without scaling.">
+                <option value="85">85 mm (1 column)</option>
+                <option value="130">130 mm (1.5 column)</option>
+                <option value="180">180 mm (2 column)</option>
+                <option value="custom">Custom</option>
+                <option value="auto">Auto (fit content)</option>
+              </select>
+            </label>
+            <label class="field" id="fig-custom-field" hidden>
+              <span class="field__label">Width (mm)</span>
+              <input id="fig-custom" class="input input--num" type="number" min="40" max="260" step="1">
+            </label>
+            <label class="field">
+              <span class="field__label">Font</span>
+              <select id="fig-font" class="input" title="Font family of every figure. A font that is not installed is still named in SVG and PDF, and drawn in DejaVu Sans here."></select>
+            </label>
+            <label class="field" id="fig-overlay-field">
+              <span class="field__label">Traces</span>
+              <select id="fig-overlay" class="input" title="How the chromatogram figure draws the injections">
+                <option value="condition">One colour per condition</option>
+                <option value="injection">Each injection (step 03 colours)</option>
+                <option value="mean">Mean per condition, range shaded</option>
+              </select>
+            </label>
+            <label class="field" id="fig-legend-field">
+              <span class="field__label">Legend</span>
+              <select id="fig-legend" class="input" title="Where the chromatogram figure puts its legend. Inside or None gives the axes the whole width, which helps at 85 mm. Kept in the session.">
+                <option value="outside">Outside right</option>
+                <option value="inside">Inside</option>
+                <option value="none">None</option>
+              </select>
+            </label>
           </div>
-          <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
+          <div class="viewer__bar viewer__bar--axes" role="group" aria-label="Axis labels">
+            <label class="field field--grow">
+              <span class="field__label">X axis label</span>
+              <input id="fig-xlabel" class="input" type="text" maxlength="80" autocomplete="off" title="Replaces the x axis label of this figure for this peak; empty uses the default. Text between two $ is read as math, for example A$_{280}$.">
+            </label>
+            <label class="field field--grow">
+              <span class="field__label">Y axis label</span>
+              <input id="fig-ylabel" class="input" type="text" maxlength="80" autocomplete="off" title="Replaces the y axis label of this figure for this peak; empty uses the default. Text between two $ is read as math, for example A$_{280}$.">
+            </label>
+          </div>
+          <p class="hint signal__note--warn viewer__font-note" id="fig-font-note" hidden></p>
+          <p class="hint signal__note--warn" id="fig-unit-note" hidden></p>
+          <div class="viewer__body">
+            <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
+            <p class="hint signal__note--warn" id="fig-fit-note" hidden></p>
+            <aside class="conds" id="conds" aria-labelledby="h-conds">
+              <h3 class="conds__title" id="h-conds">Conditions</h3>
+              <p class="hint conds__hint">Drag a row or use the arrows to reorder. Order, names, colours and Hide apply to every figure; the order also sets summary.csv.</p>
+              <label class="toggle"><input type="checkbox" id="cond-show-n"> Show n under labels</label>
+              <ol class="conds__list" id="cond-list"></ol>
+              <p class="hint conds__hint" id="fig-size-note"></p>
+              <div class="stats" id="stats" role="group" aria-labelledby="h-stats">
+                <h3 class="conds__title" id="h-stats">Statistics</h3>
+                <label class="toggle"><input type="checkbox" id="stat-enabled"> Test and mark significance</label>
+                <div class="stats__fields">
+                  <label class="field">
+                    <span class="field__label">Test</span>
+                    <select id="stat-test" class="input">
+                      <option value="welch">Welch t-test</option>
+                      <option value="anova">One-way ANOVA + post hoc</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span class="field__label">Compare</span>
+                    <select id="stat-comparison" class="input">
+                      <option value="reference">Each vs reference</option>
+                      <option value="all">All pairs</option>
+                    </select>
+                  </label>
+                  <label class="field" id="stat-reference-field">
+                    <span class="field__label">Reference</span>
+                    <select id="stat-reference" class="input"></select>
+                  </label>
+                  <label class="field">
+                    <span class="field__label">Marks</span>
+                    <select id="stat-marks" class="input">
+                      <option value="stars">Stars (* p &lt; 0.05)</option>
+                      <option value="p">p values</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="toggle"><input type="checkbox" id="stat-show-ns"> Show ns pairs</label>
+                <p class="hint conds__hint" id="stat-note"></p>
+                <p class="hint signal__note--warn" id="stat-untested" aria-live="polite" hidden></p>
+              </div>
+            </aside>
+          </div>
         </div>
 
         <div class="panel calib" id="calib" hidden>
           <div class="panel__head">
             <h3 class="panel__title">Calibration <span class="panel__sub" id="calib-peak"></span></h3>
           </div>
-          <p class="signal__note">Standards are injections with role standard, a concentration and Include ticked. Pick the model whose back-calculated errors are smallest across the range you report; samples outside the standard range are flagged. LOD and LOQ come from the residuals of an unweighted straight line (ICH Q2), not from blanks.</p>
+          <p class="hint calib__none" id="calib-none" hidden>No standards. Set role to standard and a concentration in step 02 to calibrate.</p>
+          <div id="calib-body">
+          <p class="signal__note">Standards are injections with role standard, a concentration and Include ticked. The table's Conc. is the level of every peak; a level typed or pasted below applies to this peak only, so a mixed standard can hold a different level per analyte. Pick the model whose back-calculated errors are smallest across the range you report; samples outside the standard range are flagged. LOD and LOQ come from the residuals of an unweighted straight line (ICH Q2), not from blanks.</p>
           <div class="row calib__bar">
             <label class="field">
               <span class="field__label">Unit</span>
-              <input id="calib-unit" class="input input--num" type="text" maxlength="20" placeholder="µM">
+              <input id="calib-unit" class="input input--num" type="text" maxlength="20" placeholder="e.g. µM" title="Concentration unit of this peak. Empty: the figures and CSVs say concentration units.">
             </label>
             <label class="field">
               <span class="field__label">Model</span>
@@ -230,8 +526,28 @@
                 <option value="1/x2">1/x²</option>
               </select>
             </label>
+            <label class="toggle" id="calib-skip-zero-field" hidden
+                   title="1/x, 1/x² and the power model cannot use a standard at concentration 0. Ticked, they leave the 0 level out; the unweighted straight lines always use it.">
+              <input type="checkbox" id="calib-skip-zero" checked> Leave 0 levels out of weighted and power fits
+            </label>
           </div>
           <p class="alert alert--warn" id="calib-error" hidden></p>
+          <p class="hint calib__levels-note" id="calib-levels-note" hidden></p>
+          <div class="row calib__levels">
+            <button type="button" class="btn" id="calib-paste" title="Paste one concentration per standard, in the order of the Standards table, for this peak only">Paste levels</button>
+          </div>
+          <div class="calib__paste" id="calib-paste-box" hidden>
+            <label class="field">
+              <span class="field__label">Levels of this peak, one per line in the order of the Standards table</span>
+              <textarea id="calib-paste-text" class="input input--mono" rows="6" spellcheck="false" placeholder="0&#10;2.5&#10;5"></textarea>
+            </label>
+            <p class="hint">A blank line uses the table's Conc.; a dash (-) means the standard has no level of this peak.</p>
+            <div class="row">
+              <button type="button" class="btn" id="calib-paste-cancel">Cancel</button>
+              <button type="button" class="btn btn--primary" id="calib-paste-apply">Apply levels</button>
+            </div>
+          </div>
+          <div class="calib__status" id="calib-status" aria-live="polite" hidden></div>
           <div class="calib__grid">
             <figure class="viewer__canvas" id="calib-figure" aria-live="polite"></figure>
             <div>
@@ -245,7 +561,7 @@
           <div class="signal__panels">
             <div class="table-wrap table-wrap--panel">
               <table class="grid grid--compact" id="calib-standards">
-                <thead><tr><th>Standard</th><th class="num">Conc.</th><th class="num">Area</th><th class="num">Back-calc.</th><th class="num">Error %</th><th>Note</th></tr></thead>
+                <thead><tr><th title="Untick to leave a standard out of this peak's fit only; it stays in the figures and the summary. Include in step 02 removes it everywhere.">Use in fit</th><th>Standard</th><th class="num">Conc.</th><th>Level from</th><th class="num">Area</th><th class="num">Back-calc.</th><th class="num">Error %</th><th>Note</th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>
@@ -255,6 +571,7 @@
                 <tbody></tbody>
               </table>
             </div>
+          </div>
           </div>
         </div>
       </div>
@@ -266,15 +583,56 @@
         <h2 class="step__title" id="h-results">Results</h2>
         <p class="hint">Review the same peak, summary and calibrated concentration tables that Save will write. Changes update here without writing files.</p>
         <div class="panel results" id="results-panel">
+          <div class="results__peaks" id="results-peaks-field" hidden>
+            <span class="field__label">Peak in Peaks and Summary</span>
+            <div class="seg" role="radiogroup" aria-label="Peak shown in the Peaks and Summary tables" id="results-peaks"></div>
+          </div>
           <div class="panel__head">
             <div class="results__tabs" id="results-tabs" role="tablist" aria-label="Result table"></div>
-            <button type="button" class="btn" id="results-copy">Copy table</button>
+            <div class="panel__tools">
+              <button type="button" class="btn" id="results-purity" title="Compare the up-slope and down-slope spectra with the apex for every detected defined peak; the Peaks table and peaks.csv get Purity columns">Purity for defined peaks</button>
+              <button type="button" class="btn" id="results-copy">Copy table</button>
+            </div>
           </div>
+          <p class="hint results__note" id="results-purity-note" aria-live="polite" hidden></p>
           <div class="results__tools">
             <label class="field field--grow">
               <span class="field__label">Filter rows</span>
               <input id="results-filter" class="input" type="search" autocomplete="off" placeholder="Search every cell">
             </label>
+            <div class="results__filters" id="results-filters" role="group" aria-label="Filter by column"></div>
+          </div>
+          <div class="results__tools">
+            <label class="field">
+              <span class="field__label">Prism peak</span>
+              <select id="prism-peak" class="input" disabled></select>
+            </label>
+            <label class="field">
+              <span class="field__label">Prism layout</span>
+              <select id="prism-layout" class="input" disabled>
+                <option value="replicates">Replicates in rows</option>
+                <option value="mean">Mean, SD, N</option>
+              </select>
+            </label>
+            <label class="field" id="prism-quantity-field" hidden>
+              <span class="field__label">Prism values</span>
+              <select id="prism-quantity" class="input">
+                <option value="area">Area</option>
+                <option value="concentration">Concentration</option>
+              </select>
+            </label>
+            <button type="button" class="btn" id="prism-copy" disabled
+                    title="Copy the values of the chosen peak for a Prism Column table: one column per condition in the order and with the display names of the figure condition list, hidden conditions left out. Save writes the same table as &lt;peak&gt;_prism.csv.">Copy for Prism</button>
+          </div>
+          <p class="hint results__note" id="prism-note" aria-live="polite" hidden></p>
+          <p class="results__flags" id="results-flags" aria-live="polite" hidden></p>
+          <p class="results__flags" id="results-include-note" aria-live="polite" hidden></p>
+          <div class="results__meta" id="results-meta" hidden>
+            <p class="results__count" id="results-count" aria-live="polite"></p>
+            <details class="results__columns" id="results-columns">
+              <summary class="btn" id="results-columns-label">Columns</summary>
+              <div class="results__columns-list" id="results-columns-list" role="group" aria-label="Columns shown"></div>
+            </details>
           </div>
           <div class="table-wrap table-wrap--panel results__table-wrap" id="results-table-wrap">
             <table class="grid grid--compact" id="results-table">
@@ -296,15 +654,45 @@
             <span class="field__label">Output folder</span>
             <input id="out-dir" class="input input--mono" type="text" autocomplete="off" spellcheck="false">
           </label>
+          <button class="btn" type="button" id="out-choose" title="Walk the Data folders panel to the output folder and pick it">Choose folder</button>
           <button class="btn btn--primary" type="submit">Save</button>
         </form>
+        <p class="hint save__changes" id="unsaved-note" aria-live="polite" hidden></p>
+        <p class="hint signal__note--warn" id="save-unit-note" hidden></p>
+        <div class="hint signal__note--warn" id="save-calib-note" aria-live="polite" hidden></div>
+        <fieldset class="formats" id="fig-formats">
+          <legend class="field__label">Figure formats</legend>
+          <label class="toggle"><input type="checkbox" data-format="svg"> SVG (editable text)</label>
+          <label class="toggle"><input type="checkbox" data-format="pdf"> PDF (embedded TrueType)</label>
+          <label class="toggle"><input type="checkbox" data-format="png"> PNG 300 dpi</label>
+          <label class="toggle"><input type="checkbox" data-format="tiff"> TIFF 600 dpi</label>
+        </fieldset>
+        <p class="hint">The formats apply to every saved figure, Save this view and Save spectra included; those two write into the views subfolder. Each sequence saves into its own folder under chromafig_out. The folder you save to is remembered for this sequence, and its chromafig.json is offered for restore the next time you open the sequence. Before any peak is defined, Save keeps the table in chromafig.json alone.</p>
         <div id="saved" hidden>
-          <p class="hint" id="saved-count"></p>
+          <div class="saved__head">
+            <p class="hint" id="saved-count"></p>
+            <button type="button" class="btn" id="saved-open" data-open-folder title="Show the output folder in Explorer, Finder or the file manager">Open folder</button>
+          </div>
+          <p class="hint" id="saved-open-note" aria-live="polite" hidden></p>
           <ol class="files" id="saved-files"></ol>
         </div>
       </div>
     </section>
   </main>
+  </div>
+
+  <dialog class="dialog" id="overwrite" aria-labelledby="overwrite-title">
+    <form method="dialog" class="dialog__body">
+      <h2 class="dialog__title" id="overwrite-title">Files already exist</h2>
+      <p class="dialog__text" id="overwrite-text"></p>
+      <ol class="files dialog__files" id="overwrite-files"></ol>
+      <div class="dialog__actions">
+        <button type="submit" class="btn" value="cancel" id="overwrite-cancel" autofocus>Cancel</button>
+        <button type="submit" class="btn" value="new" id="overwrite-new">Save to a new folder</button>
+        <button type="submit" class="btn btn--primary" value="overwrite" id="overwrite-yes">Overwrite</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/vendor/uplot/uPlot.iife.min.js"></script>
   <script src="/app.js"></script>

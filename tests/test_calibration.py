@@ -1,6 +1,15 @@
 import unittest
 
-from chromafig.calibration import CalibrationError, back_calculated, fit
+from chromafig.calibration import (
+    BELOW_LOD,
+    BELOW_LOQ,
+    NEGATIVE_FLAG,
+    CalibrationError,
+    assess,
+    back_calculated,
+    fit,
+    level_note,
+)
 from chromafig.figure import calibration_curve
 
 CONC = [1.0, 3.0, 10.0, 30.0, 100.0]
@@ -49,6 +58,85 @@ class Fits(unittest.TestCase):
         self.assertEqual(power.flag(0.5), "below range")
         self.assertEqual(power.flag(150.0), "above range")
         self.assertEqual(power.flag(50.0), "")
+
+    def test_assess_passes_a_good_line_and_names_each_failed_limit(self) -> None:
+        points = [(c, 4.0 * c + 2.0) for c in CONC]
+        good = fit(points, "linear")
+        self.assertEqual(assess(good, back_calculated(good, points)), [])
+        # Residual SD 12.2 on a slope of 10 puts LOD 4.0 and LOQ 12.2 above the top standard 3.
+        points = [(1.0, 10.0), (2.0, 5.0), (3.0, 30.0)]
+        poor = fit(points, "linear")
+        warnings = assess(poor, back_calculated(poor, points))
+        self.assertEqual(len(warnings), 3, warnings)
+        self.assertEqual(warnings[0], "R² 0.571 is below 0.99.")
+        self.assertTrue(
+            warnings[1].startswith("3 of 3 non-zero standards back-calculate")
+        )
+        self.assertEqual(warnings[2], "LOD and LOQ are above the top standard 3.")
+        self.assertEqual(poor.flag(-0.1), NEGATIVE_FLAG)
+
+    def test_lowest_standard_gets_the_wider_limit(self) -> None:
+        points = [(1.0, 1.18), (2.0, 2.0), (3.0, 3.0), (4.0, 4.0)]
+        result = fit(points, "origin")
+        back = back_calculated(result, points)
+        self.assertGreater(back[0]["error_pct"], 15.0)
+        self.assertLess(back[0]["error_pct"], 20.0)
+        self.assertFalse(any("back-calculate" in w for w in assess(result, back)), back)
+
+    def test_zero_level_is_held_to_the_lod_not_to_a_relative_error(self) -> None:
+        points = [(0.0, 40.0), (10.0, 1000.0), (10.0, 1060.0), (30.0, 2950.0)]
+        points += [(60.0, 6100.0), (100.0, 9950.0)]
+        good = fit(points, "linear")
+        self.assertEqual(assess(good, back_calculated(good, points)), [])
+        # The lowest non-zero level, 10, gets the wider ±20 %.
+        low = [(0.0, 40.0), (10.0, 1180.0), (30.0, 2950.0), (60.0, 6100.0)]
+        low += [(100.0, 9950.0)]
+        result = fit(low, "linear")
+        warnings = assess(result, back_calculated(result, low))
+        self.assertFalse(any("non-zero" in w for w in warnings), warnings)
+        # A blank that reads at or above the LOD is named apart from the non-zero levels.
+        assert good.lod is not None
+        back = back_calculated(good, points)
+        back[0] = {**back[0], "back": good.lod * 2}
+        warnings = assess(good, back)
+        self.assertIn(
+            "1 of 1 zero-level standards back-calculate at or above the LOD",
+            warnings[-1],
+        )
+        self.assertFalse(any("non-zero standards" in w for w in warnings), warnings)
+
+    def test_limit_flags_follow_lod_and_loq(self) -> None:
+        points = [(0.0, 40.0), (10.0, 1000.0), (10.0, 1060.0), (30.0, 2950.0)]
+        result = fit(points + [(60.0, 6100.0), (100.0, 9950.0)], "linear")
+        assert result.lod is not None and result.loq is not None
+        self.assertEqual(result.limit(result.lod / 2), BELOW_LOD)
+        self.assertEqual(result.limit((result.lod + result.loq) / 2), BELOW_LOQ)
+        self.assertEqual(result.limit(result.loq * 2), "")
+        self.assertEqual((result.limit(None), result.limit(-1.0)), ("", ""))
+        self.assertEqual(fit(points[1:], "linear", "1/x").limit(0.01), "")
+
+    def test_level_note_names_levels_the_fit_has_no_point_at(self) -> None:
+        rows = [
+            {"concentration": 10.0, "area": 1000.0},
+            {"concentration": 10.0, "area": 1040.0},
+            {"concentration": 30.0, "area": None},
+            {"concentration": 60.0, "area": None},
+            {"concentration": 100.0, "area": None},
+        ]
+        used = [(10.0, 1000.0), (10.0, 1040.0)]
+        self.assertEqual(
+            level_note(rows, used),
+            "Only 1 level has the peak detected (10); 30, 60 and 100 have no detected standard.",
+        )
+        rows[2]["area"] = 3000.0
+        self.assertEqual(
+            level_note(rows, used),
+            "Only 1 level has a standard in the fit (10); 60 and 100 have no detected "
+            "standard and 30 is left out of the fit.",
+        )
+        self.assertEqual(
+            level_note(rows, [(10.0, 1.0), (30.0, 3.0), (60.0, 6.0), (100.0, 9.0)]), ""
+        )
 
     def test_refusals(self) -> None:
         for points, model, weight, needle in (

@@ -108,10 +108,14 @@ class ExportTest(unittest.TestCase):
                 "n_total",
                 "n_detected",
                 "n_missing",
+                "n_not_detected",
+                "n_excluded",
                 "mean_area",
                 "sd_area",
                 "sem_area",
                 "cv_percent",
+                "suggestion",
+                "not_detected_as",
             ],
         )
 
@@ -191,10 +195,13 @@ class ExportTest(unittest.TestCase):
                 "n_total": 1,
                 "n_detected": 1,
                 "n_missing": 0,
+                "n_not_detected": 0,
+                "n_excluded": 0,
                 "mean_area": 5.0,
                 "sd_area": None,
                 "sem_area": None,
                 "cv_percent": None,
+                "suggestion": "",
             }
         ]
         path = os.path.join(self.dir, "deep", "er", "summary.csv")
@@ -206,6 +213,51 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(row["mean_area"], "5.0")
         self.assertEqual(row["sd_area"], "")
         self.assertEqual(row["cv_percent"], "")
+
+
+class TraceRowsTest(unittest.TestCase):
+    def test_shared_axis_gives_one_axis_column(self) -> None:
+        t = np.array([1.0, 1.5, 2.0])
+        columns, rows = export.build_trace_rows(
+            "time_min",
+            "mAU",
+            [("WT", t, np.array([0.1, np.nan, 0.3])), ("WT", t, t * 2)],
+        )
+        self.assertEqual(columns, ["time_min", "WT (mAU)", "WT 2 (mAU)"])
+        self.assertEqual(rows[1], [1.5, None, 3.0])
+        self.assertEqual(len(rows), 3)
+
+    def test_different_axes_get_an_axis_column_each(self) -> None:
+        columns, rows = export.build_trace_rows(
+            "wavelength_nm",
+            "mAU",
+            [
+                ("a", np.array([200.0, 202.0]), np.array([1.0, 2.0])),
+                ("b", np.array([200.0]), np.array([5.0])),
+            ],
+        )
+        self.assertEqual(
+            columns, ["wavelength_nm (a)", "a (mAU)", "wavelength_nm (b)", "b (mAU)"]
+        )
+        self.assertEqual(rows, [[200.0, 1.0, 200.0, 5.0], [202.0, 2.0, None, None]])
+
+    def test_sources_name_the_injection_of_each_column(self) -> None:
+        # R3-05: five injections may share the label Trp2.5; the .D name tells them apart.
+        t = np.array([1.0, 2.0])
+        columns, _ = export.build_trace_rows(
+            "time_min",
+            "mAU",
+            [("Trp2.5", t, t), ("Trp2.5", t, t)],
+            ["015-P2-B9-#9.D", "016-P2-B10-#10.D"],
+        )
+        self.assertEqual(
+            columns,
+            [
+                "time_min",
+                "Trp2.5 [015-P2-B9-#9.D] (mAU)",
+                "Trp2.5 [016-P2-B10-#10.D] (mAU)",
+            ],
+        )
 
 
 if __name__ == "__main__":

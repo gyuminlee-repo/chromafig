@@ -1,6 +1,13 @@
 import unittest
 
-from chromafig.samplemap import MapError, guess_mapping, plan, read_table
+from chromafig.samplemap import (
+    EXPORT_COLUMNS,
+    MapError,
+    export_csv,
+    guess_mapping,
+    plan,
+    read_table,
+)
 
 IDS = ["001-P1-A1-S1.D", "002-P1-A2-S2.D", "007-P1-B1-R1.D"]
 VIALS = {
@@ -15,6 +22,42 @@ SYNTHETIC_MAP = (
     "002,S2,standard,,,,3,Std 3\n"
     "007,R1,culture,mid-exponential,0.0,1,,Culture A r1\n"
 )
+
+
+class ExportCsv(unittest.TestCase):
+    def test_export_reads_back_with_every_column_guessed(self) -> None:
+        text = export_csv(
+            [
+                {
+                    "seq": 1,
+                    "injection_id": IDS[0],
+                    "vial": "P1-A1",
+                    "sample_name": "Trp 0, A",
+                    "condition": "Trp 0",
+                    "role": "standard",
+                    "concentration": 2.5,
+                    "include": False,
+                }
+            ]
+        )
+        self.assertTrue(text.startswith("\ufeff"))
+        columns, rows = read_table(text)
+        self.assertEqual(columns, list(EXPORT_COLUMNS))
+        self.assertEqual(rows[0]["sample_name"], "Trp 0, A")
+        self.assertEqual(
+            (rows[0]["concentration"], rows[0]["include"]), ("2.5", "false")
+        )
+        self.assertEqual(
+            guess_mapping(columns),
+            {
+                "key": "injection_id",
+                "sample_name": ["sample_name"],
+                "condition": ["condition"],
+                "role": "role",
+                "concentration": "concentration",
+                "include": "include",
+            },
+        )
 
 
 class ReadTable(unittest.TestCase):
@@ -69,18 +112,31 @@ class Plan(unittest.TestCase):
                 "concentration": 1.0,
             },
         )
+        # "culture" is not a role: the injection keeps its current role instead of becoming
+        # a sample that would silently enter the condition statistics.
         self.assertEqual(
             updates["007-P1-B1-R1.D"],
             {
                 "sample_name": "Culture A r1",
                 "condition": "mid-exponential 0.0",
-                "role": "sample",
                 "concentration": None,
             },
         )
         self.assertEqual(report["matched"], 3)
-        self.assertEqual(report["roles_read_as_sample"], ["culture"])
+        self.assertEqual(report["unknown_roles"], ["culture"])
         self.assertEqual(report["unmatched_rows"], [])
+        self.assertEqual(
+            report["fields"], ["sample_name", "condition", "role", "concentration"]
+        )
+        self.assertEqual(
+            report["row_targets"][2],
+            {
+                "row": 4,
+                "key": "007",
+                "injection_id": "007-P1-B1-R1.D",
+                "unknown_role": "culture",
+            },
+        )
 
     def test_key_by_name_vial_and_unmatched(self) -> None:
         columns, rows = read_table("id,name\n002-P1-A2-S2,two\nP1-B1,seven\n099,none\n")
@@ -90,6 +146,60 @@ class Plan(unittest.TestCase):
         self.assertEqual(set(updates), {"002-P1-A2-S2.D", "007-P1-B1-R1.D"})
         self.assertEqual(report["unmatched_rows"], ["099"])
         self.assertEqual(report["not_in_file"], ["001-P1-A1-S1.D"])
+        # The preview lists the unmatched row in file order with no injection.
+        self.assertEqual(
+            [(t["row"], t["key"], t["injection_id"]) for t in report["row_targets"]],
+            [
+                (2, "002-P1-A2-S2", "002-P1-A2-S2.D"),
+                (3, "P1-B1", "007-P1-B1-R1.D"),
+                (4, "099", None),
+            ],
+        )
+
+    def test_key_by_original_sample_name(self) -> None:
+        names = {
+            "001-P1-A1-S1.D": "S1",
+            "002-P1-A2-S2.D": "#12",
+            "007-P1-B1-R1.D": "Blank",
+        }
+        columns, rows = read_table("sample_name,label\ns1,one\n#12,twelve\nBLANK,b\n")
+        guess = guess_mapping(columns)
+        self.assertEqual(guess["key"], "sample_name")
+        self.assertEqual(guess["sample_name"], ["label"])
+        updates, report = plan(columns, rows, guess, IDS, VIALS, names)
+        self.assertEqual(
+            {i: u["sample_name"] for i, u in updates.items()},
+            {
+                "001-P1-A1-S1.D": "one",
+                "002-P1-A2-S2.D": "twelve",
+                "007-P1-B1-R1.D": "b",
+            },
+        )
+        self.assertEqual(report["unmatched_rows"], [])
+        # Without the sequence names nothing matches.
+        with self.assertRaisesRegex(MapError, "No row"):
+            plan(columns, rows, guess, IDS, VIALS)
+
+    def test_sample_name_is_the_last_match_target(self) -> None:
+        # A vial that is also another injection's sample name goes to the vial.
+        names = {i: "" for i in IDS} | {"007-P1-B1-R1.D": "P1-A1"}
+        columns, rows = read_table("name,label\nP1-A1,x\n")
+        updates, _ = plan(columns, rows, guess_mapping(columns), IDS, VIALS, names)
+        self.assertEqual(set(updates), {"001-P1-A1-S1.D"})
+        self.assertEqual(guess_mapping(columns)["key"], "name")
+
+    def test_ambiguous_sample_name_is_refused(self) -> None:
+        names = {"001-P1-A1-S1.D": "Blank", "002-P1-A2-S2.D": "blank"}
+        columns, rows = read_table("name,label\nBlank,b\n")
+        with self.assertRaisesRegex(MapError, "matches 2 injections"):
+            plan(
+                columns,
+                rows,
+                {"key": "name", "sample_name": ["label"]},
+                IDS,
+                VIALS,
+                names,
+            )
 
     def test_unicode_digits_and_negative_zero(self) -> None:
         columns, rows = read_table("seq,n,c\n\u00b2,x,1\n1,a,-0\n")

@@ -204,5 +204,56 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(rows["A"]["n_total"], 1)
 
 
+class FillTest(unittest.TestCase):
+    """Not detected counts as (rv-science findings 1 and 2)."""
+
+    def setUp(self):
+        self.defn = PeakDefinition("Peak A", 5.0, 6.0)
+        self.measured = [
+            make_injection(f"I{i}.D", [make_peak(1, 5.5, area)])
+            for i, area in enumerate((100.0, 101.0, 99.0, 100.5))
+        ]
+
+    def _row(self, extra):
+        injs = self.measured + [extra]
+        hits = select(injs, [self.defn])
+        (row,) = summarize(
+            hits, injs, {inj.injection_id for inj in injs}, fill=0.0
+        )
+        return row
+
+    def test_fill_leaves_an_injection_without_a_signal_file_out(self):
+        row = self._row(make_injection("I4.D", [], signal=np.array([])))
+        self.assertEqual((row["n_missing"], row["n_not_detected"]), (1, 0))
+        self.assertEqual(row["n_filled"], 0)
+        self.assertAlmostEqual(row["mean_area"], 100.125)
+
+    def test_suggestions_judge_the_measured_areas_only(self):
+        row = self._row(make_injection("I4.D", [make_peak(1, 9.0, 50.0)]))
+        self.assertEqual(row["n_filled"], 1)
+        self.assertAlmostEqual(row["mean_area"], 80.1)
+        self.assertEqual(row["suggestion"], "")
+        self.assertIsNone(row["outlier_id"])
+
+
+class ConcentrationFillTest(unittest.TestCase):
+    def test_a_sample_without_a_signal_file_is_not_filled(self):
+        from chromafig.peaks import summarize_concentrations, unquantified
+
+        no_signal = {"condition": "A", "area": None, "concentration": None,
+                     "flag": "no signal", "limit": None}
+        nd = {"condition": "A", "area": None, "concentration": None,
+              "flag": "not detected", "limit": None}
+        measured = {"condition": "A", "area": 10.0, "concentration": 2.0,
+                    "flag": "", "limit": None}
+        self.assertFalse(unquantified(no_signal))
+        self.assertTrue(unquantified(nd))
+        (row,) = summarize_concentrations(
+            [measured, no_signal, nd], "Peak A", None, fill=0.0
+        )
+        self.assertEqual((row["n_not_detected"], row["n_filled"]), (1, 1))
+        self.assertAlmostEqual(row["mean_concentration"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
