@@ -26,6 +26,11 @@ FALSE_TEXT = {"false", "no", "n", "0", "exclude", "excluded"}
 SINGLE_FIELDS = ("role", "concentration", "include")
 JOINED_FIELDS = ("sample_name", "condition")
 
+# 피크 하나의 농도 열은 "concentration:<피크 이름>" 이다. 혼합 표준처럼 피크마다 수준이 다를 때 쓴다.
+# 빈 칸은 그 피크의 값을 지워 concentration 열 값을 쓰게 하고 "-" 는 그 피크의 농도가 없다는 뜻이다.
+PEAK_PREFIX = "concentration:"
+NO_LEVEL = "-"
+
 _LEADING_NUMBER = re.compile(r"^([0-9]+)")
 _DIGITS = re.compile(r"[0-9]+")
 # 표준 농도 열 이름(std_uM, std_mM, std_conc). std_dev 같은 통계 열은 고르지 않는다.
@@ -61,16 +66,23 @@ EXPORT_COLUMNS = (
 )
 
 
-def export_csv(rows: list[dict]) -> str:
+def _level_text(value: float | None) -> str:
+    return NO_LEVEL if value is None else repr(float(value))
+
+
+def export_csv(rows: list[dict], peaks: list[str] | tuple[str, ...] = ()) -> str:
     """현재 표를 대응표 CSV 글로 낸다. 다시 가져오면 같은 표가 된다.
 
-    rows 는 EXPORT_COLUMNS 를 키로 갖는다. 앞에 UTF-8 BOM 을 붙여 Excel 이 한글과 µ 를 깨지 않고 연다.
+    rows 는 EXPORT_COLUMNS 를 키로 갖고 peak_concentrations(피크별 농도) 를 가질 수 있다.
+    peaks 마다 concentration:<피크> 열을 덧붙인다. 앞에 UTF-8 BOM 을 붙여 Excel 이 한글과 µ 를
+    깨지 않고 연다.
     """
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\r\n")
-    writer.writerow(EXPORT_COLUMNS)
+    writer.writerow([*EXPORT_COLUMNS, *(PEAK_PREFIX + p for p in peaks)])
     for row in rows:
         conc = row["concentration"]
+        own = row.get("peak_concentrations") or {}
         writer.writerow(
             [
                 row["seq"],
@@ -81,6 +93,7 @@ def export_csv(rows: list[dict]) -> str:
                 row["role"],
                 "" if conc is None else repr(float(conc)),
                 "true" if row["include"] else "false",
+                *(_level_text(own[p]) if p in own else "" for p in peaks),
             ]
         )
     return "\ufeff" + buf.getvalue()
@@ -198,6 +211,23 @@ def _include(text: str, where: str) -> bool | None:
     raise MapError(f"{where}: include {text!r} is not yes/no or true/false.")
 
 
+def peak_columns(
+    columns: list[str], peaks: list[str]
+) -> tuple[dict[str, str], list[str]]:
+    """concentration:<피크> 열 중 정의된 피크의 열({피크: 열})과 정의에 없는 피크의 열 목록."""
+    found: dict[str, str] = {}
+    unknown: list[str] = []
+    for col in columns:
+        if not col.lower().startswith(PEAK_PREFIX):
+            continue
+        peak = col[len(PEAK_PREFIX) :].strip()
+        if peak in peaks:
+            found[peak] = col
+        else:
+            unknown.append(col)
+    return found, unknown
+
+
 def plan(
     columns: list[str],
     rows: list[dict[str, str]],
@@ -205,9 +235,13 @@ def plan(
     ids: list[str],
     vials: dict[str, str],
     names: dict[str, str] | None = None,
+    peaks: list[str] | None = None,
 ) -> tuple[dict[str, dict], dict]:
     """적용할 편집 값(주입별)과 보고를 만든다. names 는 시퀀스 표의 원래 시료 이름이다. 문제가 하나라도 있으면 아무것도 바꾸지 않도록
     여기서 MapError 를 낸다.
+
+    peaks 는 정의된 피크 이름이다. concentration:<피크> 열은 고르지 않아도 그 피크의 농도로 쓴다.
+    update 의 peak_concentrations 는 빈 칸이 아닌 칸만 담고 보고의 peak_columns 가 바꾼 피크를 알린다.
 
     고른 열은 그 대상을 값으로 바꾼다. 이름·조건·농도는 빈 칸이면 비운다. 낡은 이름표를
     바로잡는 것이 목적이라 빈 칸에 옛 값을 남기면 안 된다. role 과 include 는 값이 꼭 있어야 하는
@@ -236,7 +270,8 @@ def plan(
     unknown = sorted({c for c in used if c not in columns})
     if unknown:
         raise MapError(f"Not a column of this file: {', '.join(unknown)}.")
-    if not used:
+    by_peak, other_peaks = peak_columns(columns, peaks or [])
+    if not used and not by_peak:
         raise MapError("Choose at least one column to copy into the table.")
 
     updates: dict[str, dict] = {}
@@ -279,6 +314,15 @@ def plan(
             flag = _include(row[single["include"]], where)
             if flag is not None:
                 update["include"] = flag
+        if by_peak:
+            levels: dict[str, float | None] = {}
+            for peak, col in by_peak.items():
+                text = row[col]
+                if text == NO_LEVEL:
+                    levels[peak] = None
+                elif text != "":
+                    levels[peak] = _number(text, f"{where}, {col}")
+            update["peak_concentrations"] = levels
         updates[target] = update
     if not updates:
         raise MapError(
@@ -290,5 +334,7 @@ def plan(
         "unmatched_rows": unmatched,
         "not_in_file": [i for i in ids if i not in updates],
         "roles_read_as_sample": sorted(as_sample),
+        "peak_columns": by_peak,
+        "unknown_peak_columns": other_peaks,
     }
     return updates, report

@@ -709,6 +709,7 @@ function buildTable(snap, names) {
           "aria-label": `Concentration of ${id}`,
           onchange: (event) => editConcentration(id, event.target),
         }),
+        el("span", { className: "own-levels", hidden: true }),
       ),
       el("td", { className: "cell-include" }, include),
       ...names.map((name) => el("td", { dataset: { peak: name } })),
@@ -731,6 +732,14 @@ function fillRow(tr, row, names) {
     const cell = tr.querySelector(`td[data-peak="${CSS.escape(name)}"]`);
     cell.replaceChildren(hitBadge(row.hits[name], row.has_signal));
   }
+  // A row whose level differs per peak says so next to its Conc., so the shared value is
+  // not read as the level of every peak.
+  const own = Object.entries(row.peak_concentrations || {});
+  const mark = tr.querySelector(".own-levels");
+  mark.hidden = !own.length;
+  mark.textContent = own.length ? `+${own.length} peak` : "";
+  mark.title = own.map(([peak, value]) => `${peak}: ${value === null ? "no level" : value}`).join(", ");
+  if (own.length) mark.title = `Set in Calibration for one peak only. ${mark.title}`;
 }
 
 function hitBadge(hit, hasSignal) {
@@ -1026,7 +1035,7 @@ function selectKind(kind) {
 
 /* Calibration of the peak chosen in the figure preview: standards, model comparison,
    fitted curve and sample concentrations. */
-const calib = { ticket: 0, timer: null };
+const calib = { ticket: 0, timer: null, standards: [] };
 const MODEL_TEXT = { linear: "Linear", origin: "Linear through origin", power: "Power (log-log)" };
 
 function scheduleCalibration() {
@@ -1060,8 +1069,18 @@ function pct(value) {
 }
 
 function renderCalibration(d) {
+  calib.standards = d.standards;
   $("#calib-peak").textContent = d.peak;
+  $("#calib-unit").placeholder = d.default_unit || "µM";
   if (document.activeElement !== $("#calib-unit")) $("#calib-unit").value = d.unit;
+  // A level read from the shared Conc. column is the same for every peak; say so when more
+  // than one peak reads it, which is how a second peak used to inherit the first one's levels.
+  const shared = d.standards.filter((s) => s.source === "row" && s.concentration !== null).length;
+  const note = $("#calib-levels-note");
+  note.hidden = !(shared && d.other_peaks.length);
+  note.textContent = note.hidden
+    ? ""
+    : `${shared} of ${d.standards.length} standard levels come from the table's Conc. column, which ${d.other_peaks.join(", ")} also ${d.other_peaks.length === 1 ? "reads" : "read"}. For a mixed standard, type or paste the levels of ${d.peak} here; they apply to ${d.peak} only.`;
   $("#calib-model").value = d.model;
   $("#calib-weight").value = d.weight;
   $("#calib-weight").disabled = d.model === "power";
@@ -1111,7 +1130,40 @@ function renderCalibration(d) {
         "tr",
         { className: s.used ? "" : "is-excluded" },
         el("td", {}, s.sample_name || s.injection_id),
-        el("td", { className: "num" }, s.concentration === null ? "--" : formatNumber(s.concentration, 3)),
+        el(
+          "td",
+          { className: "num" },
+          el("input", {
+            className: `input input--cell input--num${s.source === "peak" ? " input--own" : ""}`,
+            type: "text",
+            inputMode: "decimal",
+            autocomplete: "off",
+            value: s.concentration ?? "",
+            "aria-label": `Concentration of ${d.peak} in ${s.sample_name || s.injection_id}`,
+            onchange: (event) => editLevel(d.peak, s, event.target),
+          }),
+        ),
+        el(
+          "td",
+          {},
+          s.source === "peak"
+            ? el(
+                "span",
+                {},
+                "this peak ",
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "btn btn--ghost btn--tiny",
+                    title: `Use the table's Conc. (${s.row_concentration ?? "empty"}) for ${d.peak} again`,
+                    onclick: (event) => postLevels(d.peak, [{ injection_id: s.injection_id, reset: true }], event.currentTarget),
+                  },
+                  "Use Conc.",
+                ),
+              )
+            : "Conc. column",
+        ),
         el("td", { className: "num" }, s.area === null ? "--" : formatArea(s.area)),
         el("td", { className: "num" }, s.back === undefined || s.back === null ? "--" : formatNumber(s.back, 3)),
         el("td", { className: "num" }, pct(s.error_pct)),
@@ -1138,8 +1190,75 @@ $("#calib-model").addEventListener("change", (event) => loadCalibration({ model:
 $("#calib-weight").addEventListener("change", (event) => loadCalibration({ weight: event.target.value }));
 $("#calib-unit").addEventListener("change", async (event) => {
   await run(async () => {
-    render(await api("POST", "/api/unit", { unit: event.target.value }));
+    render(await api("POST", "/api/unit", { unit: event.target.value, peak: app.view.peak }));
   });
+});
+
+/* Levels of one peak, set in the Calibration panel: they override the table's Conc. for that
+   peak only. The server takes every level or none. */
+async function postLevels(peak, levels, button) {
+  return run(async () => {
+    render(await api("POST", "/api/levels", { peak, levels }));
+    return true;
+  }, button);
+}
+
+async function editLevel(peak, standard, input) {
+  const parsed = parseConcentration(input.value);
+  if (parsed.error) {
+    input.value = standard.concentration ?? "";
+    showError(`${peak} level of ${standard.sample_name || standard.injection_id}: ${parsed.error} The level is unchanged.`);
+    return;
+  }
+  await postLevels(peak, [{ injection_id: standard.injection_id, value: parsed.value }]);
+}
+
+/* Pasted levels, one line per standard in table order (an Excel column pastes this way).
+   A blank line uses the table's Conc. again and "-" means no level of this peak. */
+function parseLevels(text, standards) {
+  if (!standards.length) return { error: "This peak has no standards. Set Role to standard in the table first." };
+  if (!text.trim()) return { error: "Paste one concentration per standard first." };
+  const lines = text.replace(/\r/g, "").replace(/\n+$/, "").split("\n");
+  if (lines.length !== standards.length) {
+    return {
+      error: `Pasted ${lines.length} line${lines.length === 1 ? "" : "s"} for ${standards.length} standards. Paste one value per standard, in the order of the Standards table. No level was changed.`,
+    };
+  }
+  const levels = [];
+  for (const [i, line] of lines.entries()) {
+    const s = standards[i];
+    const value = line.trim();
+    const who = `Line ${i + 1} (${s.sample_name || s.injection_id})`;
+    if (/\t/.test(value)) return { error: `${who} has more than one cell. Copy a single column. No level was changed.` };
+    if (value === "") levels.push({ injection_id: s.injection_id, reset: true });
+    else if (value === "-") levels.push({ injection_id: s.injection_id, value: null });
+    else {
+      const parsed = parseConcentration(value);
+      if (parsed.error) return { error: `${who}: ${parsed.error} No level was changed.` };
+      levels.push({ injection_id: s.injection_id, value: parsed.value });
+    }
+  }
+  return { levels };
+}
+
+$("#calib-paste").addEventListener("click", () => {
+  const box = $("#calib-paste-box");
+  box.hidden = !box.hidden;
+  if (!box.hidden) $("#calib-paste-text").focus();
+});
+$("#calib-paste-cancel").addEventListener("click", () => {
+  $("#calib-paste-box").hidden = true;
+});
+$("#calib-paste-apply").addEventListener("click", async (event) => {
+  const parsed = parseLevels($("#calib-paste-text").value, calib.standards);
+  if (parsed.error) {
+    showError(parsed.error);
+    return;
+  }
+  if (await postLevels(app.view.peak, parsed.levels, event.currentTarget)) {
+    $("#calib-paste-text").value = "";
+    $("#calib-paste-box").hidden = true;
+  }
 });
 
 async function sendEdit(injectionId, field, value) {
@@ -2576,6 +2695,11 @@ function mapReportText(report) {
   }
   if (report.roles_read_as_sample.length) {
     lines.push(`Role values read as sample: ${report.roles_read_as_sample.join(", ")}.`);
+  }
+  const peakColumns = Object.keys(report.peak_columns || {});
+  if (peakColumns.length) lines.push(`Levels of ${peakColumns.join(", ")} came from their own columns.`);
+  if ((report.unknown_peak_columns || []).length) {
+    lines.push(`Skipped ${report.unknown_peak_columns.join(", ")}: no peak of that name is defined.`);
   }
   return lines.join(" ");
 }

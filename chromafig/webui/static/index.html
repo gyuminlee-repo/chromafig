@@ -360,11 +360,11 @@
           <div class="panel__head">
             <h3 class="panel__title">Calibration <span class="panel__sub" id="calib-peak"></span></h3>
           </div>
-          <p class="signal__note">Standards are injections with role standard, a concentration and Include ticked. Pick the model whose back-calculated errors are smallest across the range you report; samples outside the standard range are flagged. LOD and LOQ come from the residuals of an unweighted straight line (ICH Q2), not from blanks.</p>
+          <p class="signal__note">Standards are injections with role standard, a concentration and Include ticked. The table's Conc. is the level of every peak; a level typed or pasted below applies to this peak only, so a mixed standard can hold a different level per analyte. Pick the model whose back-calculated errors are smallest across the range you report; samples outside the standard range are flagged. LOD and LOQ come from the residuals of an unweighted straight line (ICH Q2), not from blanks.</p>
           <div class="row calib__bar">
             <label class="field">
               <span class="field__label">Unit</span>
-              <input id="calib-unit" class="input input--num" type="text" maxlength="20" placeholder="µM">
+              <input id="calib-unit" class="input input--num" type="text" maxlength="20" placeholder="µM" title="Concentration unit of this peak">
             </label>
             <label class="field">
               <span class="field__label">Model</span>
@@ -384,6 +384,21 @@
             </label>
           </div>
           <p class="alert alert--warn" id="calib-error" hidden></p>
+          <p class="hint calib__levels-note" id="calib-levels-note" hidden></p>
+          <div class="row calib__levels">
+            <button type="button" class="btn" id="calib-paste" title="Paste one concentration per standard, in the order of the Standards table, for this peak only">Paste levels</button>
+          </div>
+          <div class="calib__paste" id="calib-paste-box" hidden>
+            <label class="field">
+              <span class="field__label">Levels of this peak, one per line in the order of the Standards table</span>
+              <textarea id="calib-paste-text" class="input input--mono" rows="6" spellcheck="false" placeholder="0&#10;2.5&#10;5"></textarea>
+            </label>
+            <p class="hint">A blank line uses the table's Conc.; a dash (-) means the standard has no level of this peak.</p>
+            <div class="row">
+              <button type="button" class="btn" id="calib-paste-cancel">Cancel</button>
+              <button type="button" class="btn btn--primary" id="calib-paste-apply">Apply levels</button>
+            </div>
+          </div>
           <div class="calib__status" id="calib-status" aria-live="polite" hidden></div>
           <div class="calib__grid">
             <figure class="viewer__canvas" id="calib-figure" aria-live="polite"></figure>
@@ -398,7 +413,7 @@
           <div class="signal__panels">
             <div class="table-wrap table-wrap--panel">
               <table class="grid grid--compact" id="calib-standards">
-                <thead><tr><th>Standard</th><th class="num">Conc.</th><th class="num">Area</th><th class="num">Back-calc.</th><th class="num">Error %</th><th>Note</th></tr></thead>
+                <thead><tr><th>Standard</th><th class="num">Conc.</th><th>Level from</th><th class="num">Area</th><th class="num">Back-calc.</th><th class="num">Error %</th><th>Note</th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>

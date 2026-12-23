@@ -85,8 +85,11 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    chosen column replaces the value and an empty name, condition or concentration
    cell clears it. If any row has a problem, nothing is changed. Export sample map
    (CSV) writes the table as it is now to `sample_map.csv` in the output folder (seq,
-   .D name, vial, sample name, condition, role, concentration, include; UTF-8 with
-   BOM for Excel). Edit it and import it again to get the edited table back.
+   .D name, vial, sample name, condition, role, concentration, include, and one
+   `concentration:<peak>` column per peak; UTF-8 with BOM for Excel). Edit it and
+   import it again to get the edited table back. A `concentration:<peak>` cell sets
+   the level of that peak only, `-` means no level of that peak and an empty cell
+   leaves the peak on the Conc. value.
    To change many rows at once, select them (tick Overlay, Ctrl+click or Shift+click
    an injection name, or pick a condition in Select rows with condition) and set role,
    condition, Conc. or Include for all of them from the bar above the table. Fill Conc.
@@ -245,6 +248,14 @@ Give the standard injections the role `standard` and a concentration (type it in
 Conc. column or import it with the sample map), set the unit, and define the peak.
 The Calibration panel under the figure preview fits the standards that are included,
 have a concentration and were detected:
+
+- Conc. is the level of every peak. A mixed standard (for example Trp and IAA in one
+  vial at different levels) gets a level per peak: type it in the Conc. cell of the
+  Standards table in the Calibration panel, or press Paste levels and paste one
+  column from Excel in the order of that table. Those levels apply to the previewed
+  peak only; the Level from column says whether a level comes from the Conc. column
+  of the table or was set for this peak, and Use Conc. goes back to the shared value. The unit is
+  set per peak in the same panel.
 
 - Models: straight line, straight line through the origin, and power (`area = a · c^b`,
   fitted on log-log axes). R² is computed on the area scale for all three so they

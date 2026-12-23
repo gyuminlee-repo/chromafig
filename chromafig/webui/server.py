@@ -16,6 +16,9 @@ Endpoints:
                                 of a renamed peak, whose calibration choice moves along
     GET  /api/figure?kind=chromatogram|quant|calibration|concentration&peak=<name>
                                 image/svg+xml
+    POST /api/unit              {unit, peak?}  unit of one peak, or the default unit
+    POST /api/levels            {peak, levels: [{injection_id, value} or {injection_id,
+                                reset: true}]}  concentrations of one peak, all or none
     POST /api/figure-options    {order?, labels?, colors?, hidden?, show_n?, size?,
                                 custom_mm?}  condition list and width of the figures
     POST /api/save              {output_dir, overwrite?}
@@ -120,6 +123,11 @@ class Edit:
     role: str = "sample"
     include: bool = True
     concentration: float | None = None
+    # Concentration of one peak in this injection, set in the Calibration panel; it
+    # overrides `concentration` for that peak only, so a mixed standard holds a level
+    # per analyte. None means the injection has no level for that peak. The dict is
+    # replaced, never changed in place, so dataclasses.replace() copies stay apart.
+    peak_concentrations: dict = dataclasses.field(default_factory=dict)
     # Trace colour the user picked in the signal view, "#rrggbb"; None means the default palette.
     color: str | None = None
 
@@ -139,6 +147,8 @@ class AppState:
         # 피크 정의 이름마다 고른 검량선 (모델, 가중치)
         self.calibrations: dict[str, tuple[str, str]] = {}
         self.concentration_unit = ""
+        # Unit per peak name; a peak without one uses concentration_unit.
+        self.peak_units: dict[str, str] = {}
         # Error bar of the quantification figure: one of figure.ERROR_BARS.
         self.error_bar = "sd"
         self.figure_options = _default_figure_options()
@@ -282,6 +292,7 @@ class AppState:
                 len(self.definitions),
                 len(self.calibrations),
                 self.concentration_unit,
+                len(self.peak_units),
             )
             + _figure_option_edits(self.figure_options)
             + _statistics_edits(self.statistics)
@@ -335,6 +346,7 @@ class AppState:
                 len(data.get("peak_definitions") or []),
                 len(data.get("calibration") or {}),
                 data.get("concentration_unit") or "",
+                len(data.get("concentration_units") or {}),
             )
             + _figure_option_edits(data.get("figure") or {})
             + _statistics_edits(data.get("statistics") or {})
@@ -348,6 +360,7 @@ class AppState:
             list(self.definitions),
             dict(self.calibrations),
             self.concentration_unit,
+            dict(self.peak_units),
             copy.deepcopy(self.figure_options),
             dict(self.statistics),
         )
@@ -382,6 +395,26 @@ class AppState:
                 if model in calibration.MODELS and weight in calibration.WEIGHTS:
                     self.calibrations[name] = (str(model), str(weight))
             self.set_unit(data.get("concentration_unit") or "")
+            self.peak_units = {}
+            units = data.get("concentration_units") or {}
+            if not isinstance(units, dict):
+                raise ApiError("concentration_units is not an object")
+            for name, unit in units.items():
+                if name in names:
+                    self.set_unit(unit, name)
+            for injection_id, rec in (data.get("injections") or {}).items():
+                levels = rec.get("peak_concentrations") or {}
+                if injection_id not in self.edits or not levels:
+                    continue
+                if not isinstance(levels, dict):
+                    raise ApiError(
+                        f"injection {injection_id}: peak_concentrations is not an object"
+                    )
+                for name, value in levels.items():
+                    if name in names:
+                        self.set_peak_levels(
+                            name, [{"injection_id": injection_id, "value": value}]
+                        )
             saved_bar = (data.get("figure") or {}).get("error_bar")
             self.error_bar = saved_bar if saved_bar in figure.ERROR_BARS else "sd"
             saved_figure = data.get("figure") or {}
@@ -401,6 +434,7 @@ class AppState:
                 self.definitions,
                 self.calibrations,
                 self.concentration_unit,
+                self.peak_units,
                 self.figure_options,
                 self.statistics,
             ) = before
@@ -491,6 +525,7 @@ class AppState:
             self.definitions = []
             self.calibrations = {}
             self.concentration_unit = ""
+            self.peak_units = {}
             self.error_bar = "sd"
             self.figure_options = _default_figure_options()
             self.warnings = notes
@@ -522,18 +557,7 @@ class AppState:
                 raise ApiError("include must be true or false.")
             record.include = value
         elif field == "concentration":
-            if value is None or value == "":
-                record.concentration = None
-                return
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ApiError("concentration must be a number or empty.")
-            try:
-                number = float(value)
-            except OverflowError:
-                raise ApiError("concentration is too large.") from None
-            if not math.isfinite(number) or number < 0:
-                raise ApiError("concentration must be 0 or more.")
-            record.concentration = number + 0.0
+            record.concentration = _concentration(value)
         elif field == "color":
             record.color = None if value is None or value == "" else _hex_color(value)
         else:
@@ -563,13 +587,66 @@ class AppState:
             self.edits = before
             raise ApiError(f"No row was changed. {exc}") from None
 
-    def set_unit(self, unit: object) -> None:
+    def set_unit(self, unit: object, peak: object = None) -> None:
+        """Set the unit of one peak, or the default unit when peak is empty. An empty unit
+        of a peak makes it use the default again."""
         self.require_open()
         if not isinstance(unit, str) or len(unit.strip()) > 20:
             raise ApiError(
                 "The concentration unit must be text of at most 20 characters."
             )
-        self.concentration_unit = unit.strip()
+        if peak is None or peak == "":
+            self.concentration_unit = unit.strip()
+            return
+        name = self.definition(str(peak)).name
+        units = {k: v for k, v in self.peak_units.items() if k != name}
+        if unit.strip():
+            units[name] = unit.strip()
+        self.peak_units = units
+
+    def unit_of(self, peak_name: str) -> str:
+        return self.peak_units.get(peak_name, self.concentration_unit)
+
+    @staticmethod
+    def level_of(record: Edit, peak_name: str) -> float | None:
+        """Concentration of one peak in an injection: its own level, else the row's Conc."""
+        if peak_name in record.peak_concentrations:
+            return record.peak_concentrations[peak_name]
+        return record.concentration
+
+    def set_peak_levels(self, peak: object, levels: object) -> None:
+        """Set concentrations of one peak: every {injection_id, value} or none of them.
+
+        value is a number, or null for no level of this peak; {injection_id, reset: true}
+        drops the peak's own level so the row's Conc. applies again."""
+        self.require_open()
+        name = self.definition(str(peak)).name
+        if not isinstance(levels, list) or not levels:
+            raise ApiError("levels must be a non-empty list of {injection_id, value}.")
+        changes: dict[str, tuple[bool, float | None]] = {}
+        for i, item in enumerate(levels, start=1):
+            if not isinstance(item, dict):
+                raise ApiError(f"Level {i} must be an object with injection_id, value.")
+            injection_id = item.get("injection_id")
+            if not isinstance(injection_id, str) or injection_id not in self.edits:
+                raise ApiError(f"Level {i}: unknown injection_id {injection_id!r}.")
+            if injection_id in changes:
+                raise ApiError(f"Level {i}: {injection_id} is listed twice.")
+            if item.get("reset") is True:
+                changes[injection_id] = (True, None)
+                continue
+            try:
+                changes[injection_id] = (False, _concentration(item.get("value")))
+            except ApiError as exc:
+                raise ApiError(
+                    f"No level was changed. Level {i} ({injection_id}): {exc}"
+                ) from None
+        for injection_id, (reset, value) in changes.items():
+            record = self.edits[injection_id]
+            own = {k: v for k, v in record.peak_concentrations.items() if k != name}
+            if not reset:
+                own[name] = value
+            record.peak_concentrations = own
 
     def _standard_points(
         self, peak_name: str
@@ -584,6 +661,7 @@ class AppState:
         samples: list[dict] = []
         for inj in views:
             record = self.edits[inj.injection_id]
+            level = self.level_of(record, peak_name)
             hit = hit_of.get(inj.injection_id)
             area = hit.peak.area if hit and hit.detected and hit.peak else None
             row = {
@@ -598,17 +676,22 @@ class AppState:
                 continue
             if not record.include:
                 reason = "excluded"
-            elif record.concentration is None:
+            elif level is None:
                 reason = "no concentration"
             elif area is None:
                 reason = "not detected"
             else:
                 reason = ""
-                points.append((record.concentration, area))
+                points.append((level, area))
             standards.append(
                 row
                 | {
-                    "concentration": record.concentration,
+                    "concentration": level,
+                    "row_concentration": record.concentration,
+                    # "peak": set for this peak in Calibration; "row": the table's Conc.
+                    "source": (
+                        "peak" if peak_name in record.peak_concentrations else "row"
+                    ),
                     "used": not reason,
                     "reason": reason,
                 }
@@ -635,7 +718,10 @@ class AppState:
         standards, points, samples = self._standard_points(name)
         payload: dict = {
             "peak": name,
-            "unit": self.concentration_unit,
+            "unit": self.unit_of(name),
+            "default_unit": self.concentration_unit,
+            # Peaks that read the same Conc. column when a standard has no level of its own.
+            "other_peaks": [d.name for d in self.definitions if d.name != name],
             "model": model_name,
             "weight": weight_name,
             "models": list(calibration.MODELS),
@@ -971,13 +1057,31 @@ class AppState:
         # Sample names as the sequence table has them, not as edited since.
         names = {inj.injection_id: inj.sample_name for inj in self.injections}
         try:
-            updates, report = samplemap.plan(columns, rows, mapping, ids, vials, names)
+            updates, report = samplemap.plan(
+                columns,
+                rows,
+                mapping,
+                ids,
+                vials,
+                names,
+                [d.name for d in self.definitions],
+            )
         except samplemap.MapError as exc:
             raise ApiError(str(exc)) from exc
+        mapped = set(report["peak_columns"])
         for injection_id, update in updates.items():
             record = self.edits[injection_id]
             for field, value in update.items():
-                setattr(record, field, value)
+                if field == "peak_concentrations":
+                    # A peak column replaces that peak's levels; a blank cell drops one.
+                    own = {
+                        k: v
+                        for k, v in record.peak_concentrations.items()
+                        if k not in mapped
+                    }
+                    record.peak_concentrations = own | value
+                else:
+                    setattr(record, field, value)
         return report
 
     def map_export(self, output_dir: object, overwrite: bool) -> str:
@@ -999,12 +1103,16 @@ class AppState:
                     "condition": record.condition,
                     "role": record.role,
                     "concentration": record.concentration,
+                    "peak_concentrations": record.peak_concentrations,
                     "include": record.include,
                 }
             )
+        peak_names = [d.name for d in self.definitions]
         with _writing(out):
             out.mkdir(parents=True, exist_ok=True)
-            path.write_text(samplemap.export_csv(rows), encoding="utf-8", newline="")
+            path.write_text(
+                samplemap.export_csv(rows, peak_names), encoding="utf-8", newline=""
+            )
         return str(path)
 
     @staticmethod
@@ -1065,6 +1173,20 @@ class AppState:
         for old in renames:
             self.calibrations.pop(old, None)
         self.calibrations.update(moved)
+        # Levels and units follow a renamed peak and go with a removed one.
+        names = {d.name for d in parsed}
+
+        def carried(by_peak: dict) -> dict:
+            return {
+                renames.get(k, k): v
+                for k, v in by_peak.items()
+                if renames.get(k, k) in names
+            }
+
+        self.peak_units = carried(self.peak_units)
+        for record in self.edits.values():
+            if record.peak_concentrations:
+                record.peak_concentrations = carried(record.peak_concentrations)
 
     def injection(self, injection_id: object) -> Injection:
         self.require_open()
@@ -1368,6 +1490,7 @@ class AppState:
                     "role": record.role,
                     "include": record.include,
                     "concentration": record.concentration,
+                    "peak_concentrations": dict(record.peak_concentrations),
                     "color": record.color,
                     "has_signal": len(inj.signal) > 0,
                     "has_dad": inj.injection_id in self.has_dad,
@@ -1404,6 +1527,9 @@ class AppState:
             "warnings": self.warnings,
             "roles": list(ROLES),
             "concentration_unit": self.concentration_unit,
+            "concentration_units": {
+                d.name: self.unit_of(d.name) for d in self.definitions
+            },
             "error_bar": self.error_bar,
             "error_bars": list(figure.ERROR_BARS),
             "figure_options": {
@@ -1711,12 +1837,14 @@ class AppState:
                     "role": r.role,
                     "include": r.include,
                     "concentration": r.concentration,
+                    "peak_concentrations": dict(r.peak_concentrations),
                     "color": r.color,
                     "chosen_peak": chosen.get(inj_id, {}),
                 }
                 for inj_id, r in self.edits.items()
             },
             "concentration_unit": self.concentration_unit,
+            "concentration_units": dict(self.peak_units),
             "calibration": {
                 name: {"model": m, "weight": w}
                 for name, (m, w) in self.calibrations.items()
@@ -1809,8 +1937,9 @@ def _count_edits(
     n_definitions: int,
     n_calibrations: int,
     unit: str,
+    n_peak_units: int = 0,
 ) -> int:
-    count = n_definitions + n_calibrations + (1 if unit else 0)
+    count = n_definitions + n_calibrations + (1 if unit else 0) + n_peak_units
     for inj in injections:
         r = records.get(inj.injection_id)
         if r is None:
@@ -1825,7 +1954,24 @@ def _count_edits(
                 r.color is not None,
             )
         )
+        if isinstance(r.peak_concentrations, dict):
+            count += len(r.peak_concentrations)
     return count
+
+
+def _concentration(value: object) -> float | None:
+    """A concentration from JSON: a number of 0 or more, or None for null or ""."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ApiError("concentration must be a number or empty.")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ApiError("concentration is too large.") from None
+    if not math.isfinite(number) or number < 0:
+        raise ApiError("concentration must be 0 or more.")
+    return number + 0.0
 
 
 def _default_figure_options() -> dict:
@@ -2284,7 +2430,10 @@ class Handler(BaseHTTPRequestHandler):
                         state.set_statistics(body)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/unit":
-                        state.set_unit(body.get("unit"))
+                        state.set_unit(body.get("unit"), body.get("peak"))
+                        self._json(HTTPStatus.OK, state.snapshot())
+                    elif url.path == "/api/levels":
+                        state.set_peak_levels(body.get("peak"), body.get("levels"))
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/map-preview":
                         self._json(HTTPStatus.OK, state.map_preview(body.get("text")))
