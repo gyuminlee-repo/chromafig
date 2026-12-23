@@ -20,16 +20,19 @@ Endpoints:
     POST /api/levels            {peak, levels: [{injection_id, value} or {injection_id,
                                 reset: true}]}  concentrations of one peak, all or none
     POST /api/figure-options    {order?, labels?, colors?, hidden?, show_n?, size?,
-                                custom_mm?}  condition list and width of the figures
+                                custom_mm?, formats?, font?, overlay?, axis_labels?}
+                                condition list, width, file formats, font, chromatogram
+                                overlay and axis labels of the figures
     POST /api/save              {output_dir, overwrite?}
     GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm>&bw=<nm>
     GET  /api/peaks-of?id=<injection>
     GET  /api/spectrum?id=<injection>&t=<min>
     GET  /api/purity?id=<injection>&index=<peak index>
     POST /api/view-figure       {ids, source, center?, bw?, x_range, y_range?, mode,
-                                 offset, output_dir, overwrite?}
+                                 offset, output_dir, overwrite?, name?, rt_labels?,
+                                 focus?, legend?, width_mm?}  into <output_dir>/views
     POST /api/spectra-figure    {items: [{id, t, label}], normalize, output_dir,
-                                 overwrite?}
+                                 overwrite?, name?}  into <output_dir>/views
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import hashlib
 import io
 import json
 import math
@@ -107,6 +111,14 @@ LEFT_OUT_REASON = "left out of fit"
 FIGURE_WIDTHS_MM = {"85": 85.0, "130": 130.0, "180": 180.0}
 FIGURE_SIZES = (*FIGURE_WIDTHS_MM, "custom", "auto")
 MAX_DISPLAY_NAME_CHARS = 60
+MAX_AXIS_LABEL_CHARS = 80
+# Font families offered for figures; "" keeps the style font (DejaVu Sans).
+FONT_CHOICES = ("", "Arial", "Helvetica", "Liberation Sans", "Times New Roman")
+# Save this view and Save spectra write into this subfolder of the output folder.
+VIEWS_DIR = "views"
+RT_LABEL_CHOICES = ("focused", "all", "none")
+# Characters of the content key in a saved view's default file name.
+_VIEW_KEY_CHARS = 6
 SOURCES = ("aia", "dad")
 VIEW_MODES = ("overlay", "stack")
 LABEL_SOURCES = ("condition", "sample", "both")
@@ -1007,13 +1019,33 @@ class AppState:
                 raise ApiError(f"size must be one of {', '.join(FIGURE_SIZES)}.")
             new["size"] = body["size"]
         if "custom_mm" in body:
-            width = _number(body["custom_mm"], "custom_mm")
-            if not figure.MIN_WIDTH_MM <= width <= figure.MAX_WIDTH_MM:
+            new["custom_mm"] = _width_mm(body["custom_mm"], "The custom width")
+        if "formats" in body:
+            formats = body["formats"]
+            if (
+                not isinstance(formats, list)
+                or not formats
+                or any(f not in figure.FORMATS for f in formats)
+            ):
                 raise ApiError(
-                    f"The custom width must be {figure.MIN_WIDTH_MM:g} to "
-                    f"{figure.MAX_WIDTH_MM:g} mm, got {width:g}."
+                    f"formats must be a non-empty list of {', '.join(figure.FORMATS)}."
                 )
-            new["custom_mm"] = width
+            new["formats"] = [f for f in figure.FORMATS if f in formats]
+        if "font" in body:
+            if body["font"] not in FONT_CHOICES:
+                raise ApiError(
+                    f"font must be one of {', '.join(f for f in FONT_CHOICES if f)}, "
+                    "or empty for the default."
+                )
+            new["font"] = body["font"]
+        if "overlay" in body:
+            if body["overlay"] not in figure.OVERLAY_MODES:
+                raise ApiError(
+                    f"overlay must be one of {', '.join(figure.OVERLAY_MODES)}."
+                )
+            new["overlay"] = body["overlay"]
+        if "axis_labels" in body:
+            new["axis_labels"] = _axis_labels(body["axis_labels"])
         self.figure_options = new
 
     def set_statistics(self, body: object) -> None:
@@ -1179,6 +1211,15 @@ class AppState:
             "width_mm": self.figure_width_mm(),
         }
 
+    def axis_labels_of(self, peak_name: str, kind: str) -> dict:
+        """x_label and y_label the user typed for this figure; empty ones are left out."""
+        typed = self.figure_options["axis_labels"].get(peak_name, {}).get(kind, {})
+        return {f"{axis}_label": text for axis, text in typed.items() if text}
+
+    def styled(self) -> "_styled":
+        """Style context with the figure font the user chose."""
+        return _styled(self.figure_options["font"])
+
     def concentration_summary(self, payload: dict) -> list[dict]:
         """Concentration per condition of a fitted calibration payload, in figure order."""
         return self.in_figure_order(
@@ -1201,8 +1242,19 @@ class AppState:
             payload["unit"],
             {
                 **self.figure_style(),
+                **self.axis_labels_of(payload["peak"], "concentration"),
                 "error": error_bar,
                 "brackets": self.brackets_for(self.concentration_groups(payload)),
+            },
+        )
+
+    def calibration_figure(self, payload: dict, annotate: bool):
+        return figure.calibration_curve(
+            payload,
+            {
+                "annotate": annotate,
+                "width_mm": self.figure_width_mm(),
+                **self.axis_labels_of(payload["peak"], "calibration"),
             },
         )
 
@@ -1628,18 +1680,64 @@ class AppState:
             y_label = "Absorbance (mAU)"
         triples = [(s["label"], _array(s["t"]), _array(s["y"])) for s in series]
         colors = _color_list(body.get("colors"), len(triples))
+        rt_labels = body.get("rt_labels", "none")
+        if rt_labels not in RT_LABEL_CHOICES:
+            raise ApiError(f"rt_labels must be one of {', '.join(RT_LABEL_CHOICES)}.")
+        focus = body.get("focus")
+        legend = body.get("legend", "outside")
+        if legend not in figure.LEGEND_POSITIONS:
+            raise ApiError(
+                f"legend must be one of {', '.join(figure.LEGEND_POSITIONS)}."
+            )
+        width = body.get("width_mm")
+        width_mm = None if width is None else _width_mm(width, "The view width")
+        # ChemStation marks belong to the recorded signal; a DAD re-extraction has none.
+        marks = [self.injection(i).peaks for i in ids] if source == "aia" else None
+        labelled = [
+            rt_labels == "all" or (rt_labels == "focused" and i == focus) for i in ids
+        ]
         # The table holds the shown time range without the stack offset, which is
         # only a way of drawing.
         shown = []
         for label, t, y in triples:
             mask = (t >= x_lo) & (t <= x_hi)
             shown.append((label, t[mask], y[mask]))
+        key = _content_key(
+            [
+                ids,
+                source,
+                body.get("center"),
+                body.get("bw"),
+                body.get("label"),
+                mode,
+                offset,
+                y_range,
+                colors,
+                rt_labels,
+                focus,
+                legend,
+                width_mm,
+            ]
+        )
         return self._write_figure(
             body.get("output_dir"),
             bool(body.get("overwrite")),
-            f"view_{x_lo:.2f}-{x_hi:.2f}min",
+            _view_stem(
+                body.get("name"),
+                f"view_{x_lo:.2f}-{x_hi:.2f}min_{mode}_{len(ids)}tr_{key}",
+            ),
             lambda: figure.view_signals(
-                triples, (x_lo, x_hi), y_range, mode, offset, y_label, colors
+                triples,
+                (x_lo, x_hi),
+                y_range,
+                mode,
+                offset,
+                y_label,
+                colors,
+                peaks=marks,
+                labelled=labelled,
+                legend=legend,
+                width_mm=width_mm,
             ),
             export.build_trace_rows("time_min", "mAU", shown),
         )
@@ -1662,10 +1760,17 @@ class AppState:
             None if all(c is None for c in given) else _color_list(given, len(given))
         )
         normalize = bool(body.get("normalize"))
+        key = _content_key(
+            [
+                [(item.get("id"), item.get("t"), item.get("label")) for item in items],
+                colors,
+                normalize,
+            ]
+        )
         return self._write_figure(
             body.get("output_dir"),
             bool(body.get("overwrite")),
-            f"spectra_{len(triples)}",
+            _view_stem(body.get("name"), f"spectra_{len(triples)}_{key}"),
             lambda: figure.view_spectra(triples, normalize, colors),
             # Measured absorbance even when the figure is normalized.
             export.build_trace_rows("wavelength_nm", "mAU", triples),
@@ -1691,13 +1796,15 @@ class AppState:
         build,
         table: tuple[list[str], list[list]],
     ) -> list[str]:
-        """<stem>.svg and .png, plus <stem>.csv with the x/y data the figure draws."""
-        out = self._output_dir(output_dir)
-        planned = [out / f"{stem}.{ext}" for ext in ("svg", "png", "csv")]
+        """<stem> in each figure format, plus <stem>.csv with the x/y data the figure
+        draws, into the views subfolder of the output folder."""
+        out = self._output_dir(output_dir) / VIEWS_DIR
+        formats = self.figure_options["formats"]
+        planned = [out / f"{stem}.{ext}" for ext in (*formats, "csv")]
         _check_overwrite(planned, out, overwrite)
-        with _writing(out), _styled():
-            files = figure.save(build(), out, stem)
-            files.append(export.write_rows_csv(str(planned[2]), *table))
+        with _writing(out), self.styled():
+            files = figure.save(build(), out, stem, formats)
+            files.append(export.write_rows_csv(str(planned[-1]), *table))
         return files
 
     def views(self) -> list[Injection]:
@@ -1796,7 +1903,30 @@ class AppState:
                 **copy.deepcopy(self.figure_options),
                 "width_mm": self.figure_width_mm(),
                 "sizes": list(FIGURE_SIZES),
+                "all_formats": list(figure.FORMATS),
+                "fonts": [
+                    {"name": f, "installed": not f or figure.font_available(f)}
+                    for f in FONT_CHOICES
+                ],
+                "overlays": list(figure.OVERLAY_MODES),
+                "axis_defaults": {
+                    d.name: {
+                        kind: dict(
+                            zip(
+                                ("x", "y"),
+                                figure.default_axis_labels(
+                                    kind, d.name, self.unit_of(d.name)
+                                ),
+                            )
+                        )
+                        for kind in figure.AXIS_KINDS
+                    }
+                    for d in self.definitions
+                },
             },
+            # Default trace colour by position, one per injection; the signal view uses it
+            # so the screen and the per-injection figures agree.
+            "trace_palette": figure.trace_colors(len(self.injections)),
             "figure_conditions": self.figure_conditions(),
             "statistics": {
                 **self.statistics,
@@ -1885,8 +2015,36 @@ class AppState:
     ):
         drawn, reference = self.figure_set(show_standards)
         ordered = sorted(views, key=lambda v: self.figure_rank(v.condition))
+        drawn_set = set(drawn)
+        in_run = [
+            i.injection_id for i in self.injections if i.injection_id in drawn_set
+        ]
+        # Per injection the traces take the colours the signal view gives the same set:
+        # a picked colour, else the palette by position in run order.
+        palette = figure.trace_colors(len(in_run))
+        trace_colors = {
+            i: self.edits[i].color or palette[n] for n, i in enumerate(in_run)
+        }
+        names = self.figure_options["labels"]
+        trace_labels = {}
+        for i, label in self.labels(in_run).items():
+            condition = self.edits[i].condition
+            shown = names.get(condition)
+            if shown and label.startswith(condition):
+                label = shown + label[len(condition) :]
+            trace_labels[i] = label
         return figure.chromatogram_overlay(
-            ordered, definition, drawn, {**self.figure_style(), "reference": reference}
+            ordered,
+            definition,
+            drawn,
+            {
+                **self.figure_style(),
+                **self.axis_labels_of(definition.name, "chromatogram"),
+                "reference": reference,
+                "overlay": self.figure_options["overlay"],
+                "trace_colors": trace_colors,
+                "trace_labels": trace_labels,
+            },
         )
 
     def error_bar_of(self, value: object) -> str:
@@ -1924,6 +2082,7 @@ class AppState:
             views,
             {
                 **self.figure_style(),
+                **self.axis_labels_of(definition.name, "quant"),
                 "reference": grey,
                 "error": error_bar,
                 "brackets": self.brackets_for(self.area_groups(views, definition)),
@@ -1947,9 +2106,7 @@ class AppState:
                 raise ApiError(payload["error"])
             if kind == "concentration":
                 return self.concentration_figure(payload, bar)
-            return figure.calibration_curve(
-                payload, {"annotate": annotate, "width_mm": self.figure_width_mm()}
-            )
+            return self.calibration_figure(payload, annotate)
         if kind not in FIGURE_KINDS:
             raise ApiError(
                 f"kind must be one of {', '.join((*FIGURE_KINDS, *CALIBRATED_KINDS))}."
@@ -2022,11 +2179,12 @@ class AppState:
         if not self.definitions:
             raise ApiError("Add at least one peak definition before saving.")
 
+        formats = self.figure_options["formats"]
         planned = [
             out / f"{d.name}_{kind}.{ext}"
             for d in self.definitions
             for kind in FIGURE_KINDS
-            for ext in ("svg", "png")
+            for ext in formats
         ] + [out / "peaks.csv", out / "summary.csv", out / "chromafig.json"]
         # 표준이 모자라 검량선을 못 만드는 피크는 검량선 파일을 쓰지 않는다.
         calibrated = [
@@ -2038,7 +2196,7 @@ class AppState:
             planned += [
                 out / f"{c['peak']}_{kind}.{ext}"
                 for kind in CALIBRATED_KINDS
-                for ext in ("svg", "png")
+                for ext in formats
             ] + [
                 out / f"{c['peak']}_calibration.csv",
                 out / f"{c['peak']}_concentrations.csv",
@@ -2063,12 +2221,12 @@ class AppState:
         with _writing(out):
             out.mkdir(parents=True, exist_ok=True)
             written: list[str] = []
-            with _styled():
+            with self.styled():
                 for d in self.definitions:
                     fig = self.chromatogram_figure(views, d, show_standards)
-                    written += figure.save(fig, out, f"{d.name}_chromatogram")
+                    written += figure.save(fig, out, f"{d.name}_chromatogram", formats)
                     fig = self.quant_figure(views, d, show_standards, bar)
-                    written += figure.save(fig, out, f"{d.name}_quant")
+                    written += figure.save(fig, out, f"{d.name}_quant", formats)
             wavelength = next(
                 (i.wavelength_nm for i in views if i.wavelength_nm is not None), None
             )
@@ -2084,19 +2242,18 @@ class AppState:
             )
             written.append(export.write_summary_csv(str(out / "summary.csv"), summary))
             for c in calibrated:
-                with _styled():
+                with self.styled():
                     written += figure.save(
-                        figure.calibration_curve(
-                            c,
-                            {"annotate": annotate, "width_mm": self.figure_width_mm()},
-                        ),
+                        self.calibration_figure(c, annotate),
                         out,
                         f"{c['peak']}_calibration",
+                        formats,
                     )
                     written += figure.save(
                         self.concentration_figure(c, bar),
                         out,
                         f"{c['peak']}_concentration",
+                        formats,
                     )
                 written.append(
                     export.write_calibration_csv(
@@ -2343,6 +2500,11 @@ def _default_figure_options() -> dict:
         "show_n": True,
         "size": "180",
         "custom_mm": 85.0,
+        "formats": ["svg", "png"],
+        "font": "",
+        "overlay": "condition",
+        # peak name -> figure kind -> {"x": text, "y": text}; empty text is the default.
+        "axis_labels": {},
     }
 
 
@@ -2375,11 +2537,97 @@ def _figure_option_edits(options: dict) -> int:
     """Figure options that differ from the defaults; keys a saved session lacks count 0."""
     default = _default_figure_options()
     count = sum(len(options.get(k) or ()) for k in ("labels", "colors", "hidden"))
+    typed = options.get("axis_labels") or {}
+    count += sum(
+        1
+        for kinds in typed.values()
+        for axes in kinds.values()
+        for text in axes.values()
+        if text
+    )
     return count + sum(
         1
-        for k in ("order", "show_n", "size")
+        for k in ("order", "show_n", "size", "formats", "font", "overlay")
         if options.get(k, default[k]) != default[k]
     )
+
+
+def _width_mm(value: object, what: str) -> float:
+    width = _number(value, "width")
+    if not figure.MIN_WIDTH_MM <= width <= figure.MAX_WIDTH_MM:
+        raise ApiError(
+            f"{what} must be {figure.MIN_WIDTH_MM:g} to "
+            f"{figure.MAX_WIDTH_MM:g} mm, got {width:g}."
+        )
+    return width
+
+
+def _axis_labels(value: object) -> dict:
+    """{peak: {kind: {x, y}}} with every text checked; empty texts are dropped."""
+    if not isinstance(value, dict):
+        raise ApiError("axis_labels must be an object of peak name to figure kind.")
+    out: dict = {}
+    for peak_name, kinds in value.items():
+        if not isinstance(kinds, dict):
+            raise ApiError(f"axis_labels of {peak_name} must be an object.")
+        for kind, axes in kinds.items():
+            if kind not in figure.AXIS_KINDS:
+                raise ApiError(
+                    f"axis_labels kind must be one of {', '.join(figure.AXIS_KINDS)}."
+                )
+            if not isinstance(axes, dict) or set(axes) - {"x", "y"}:
+                raise ApiError(f"axis_labels of {peak_name} {kind} must hold x and y.")
+            for axis, text in axes.items():
+                if text is None or text == "":
+                    continue
+                if not isinstance(text, str):
+                    raise ApiError(f"The {axis} axis label of {kind} must be text.")
+                text = text.strip()
+                if len(text) > MAX_AXIS_LABEL_CHARS:
+                    raise ApiError(
+                        f"The {axis} axis label of {kind} is longer than "
+                        f"{MAX_AXIS_LABEL_CHARS} characters."
+                    )
+                _check_mathtext(text, f"The {axis} axis label of {kind}")
+                if text:
+                    out.setdefault(peak_name, {}).setdefault(kind, {})[axis] = text
+    return out
+
+
+def _check_mathtext(text: str, what: str) -> None:
+    """matplotlib reads text between two $ as math, for subscripts such as A$_{280}$;
+    a broken expression would fail every figure later, so it is refused here."""
+    if text.count("$") - text.count(r"\$") < 2:
+        return
+    from matplotlib.mathtext import MathTextParser
+
+    try:
+        MathTextParser("path").parse(text)
+    except ValueError as exc:
+        raise ApiError(
+            f"{what} has a $...$ part matplotlib cannot read ({exc}). Remove the $ "
+            r"signs, or write \$ for a dollar sign."
+        ) from exc
+
+
+def _content_key(parts: list) -> str:
+    """Short hash of what a saved view draws, so two different views never share a file name."""
+    text = json.dumps(parts, sort_keys=True, default=str)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:_VIEW_KEY_CHARS]
+
+
+def _view_stem(name: object, default: str) -> str:
+    """File name stem of a saved view: the name the user typed, made portable, else default."""
+    if name is None or name == "":
+        return default
+    if not isinstance(name, str):
+        raise ApiError("name must be text.")
+    stem = _BAD_NAME_CHARS.sub("_", name.strip()).strip(" .")
+    if not stem:
+        raise ApiError("The file name has no usable characters.")
+    if len(stem) > 120:
+        raise ApiError("The file name is longer than 120 characters.")
+    return stem
 
 
 def _condition_list(value: object, name: str) -> list[str]:
@@ -2681,12 +2929,15 @@ def _hit_json(hit: PeakHit) -> dict:
 
 
 class _styled:
+    def __init__(self, font: str = "") -> None:
+        self._font = font
+
     def __enter__(self):
         _RENDER_LOCK.acquire()
         self._rc = matplotlib.rc_context()
         self._rc.__enter__()
         try:
-            figure.apply_style()
+            figure.apply_style(font=self._font)
         except Exception:
             self.__exit__(None, None, None)
             raise
@@ -2708,7 +2959,7 @@ def render_svg(
     annotate: bool = False,
     error_bar: object = None,
 ) -> bytes:
-    with state.lock, _styled():
+    with state.lock, state.styled():
         fig = state.build_figure(kind, peak_name, show_standards, annotate, error_bar)
         buf = io.BytesIO()
         with matplotlib.rc_context(figure.save_rc(fig)):

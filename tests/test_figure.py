@@ -521,5 +521,238 @@ class CalibrationFigureTest(unittest.TestCase):
         self.assertNotIn("*", quant.get_ylabel())
 
 
+def _marked_peak(rt=5.0):
+    return Peak(
+        index=1,
+        rt=rt,
+        start=rt - 0.4,
+        end=rt + 0.4,
+        width=0.2,
+        area=10.0,
+        height=1.0,
+        symmetry=1.0,
+        baseline_start_time=rt - 0.4,
+        baseline_start_value=0.0,
+        baseline_stop_time=rt + 0.4,
+        baseline_stop_value=0.1,
+    )
+
+
+class SavedViewMarksTest(FigureCase):
+    """CF-47: a saved view carries the ChemStation marks, legend position and width."""
+
+    def _series(self, labels):
+        time = np.linspace(0.0, 10.0, 1001)
+        return [
+            (label, time, (i + 1.0) * np.exp(-((time - 5.0) ** 2) / 0.1))
+            for i, label in enumerate(labels)
+        ]
+
+    def test_baselines_drop_lines_and_rt_labels_of_the_labelled_trace(self):
+        series = self._series(["a", "b"])
+        peaks = [[_marked_peak()], [_marked_peak(5.0)]]
+        fig = figure.view_signals(
+            series, (4.0, 6.0), peaks=peaks, labelled=[True, False]
+        )
+        ax = fig.axes[0]
+        # Each trace is followed by its peak's baseline and two drop lines.
+        self.assertEqual(len(ax.lines), 2 + 2 * 3)
+        baseline = ax.lines[1]
+        np.testing.assert_allclose(baseline.get_xdata(), [4.6, 5.4])
+        np.testing.assert_allclose(baseline.get_ydata(), [0.0, 0.1])
+        rt_texts = [t for t in ax.texts if t.get_text() == "5.000"]
+        self.assertEqual(len(rt_texts), 1)
+        self.assertEqual(
+            to_hex(rt_texts[0].get_color()), to_hex(ax.lines[0].get_color())
+        )
+        # The y axis leaves room above the apex for the label.
+        self.assertGreater(ax.get_ylim()[1], 2.0 * 1.2)
+        plain = figure.view_signals(series, (4.0, 6.0))
+        self.assertEqual(len(plain.axes[0].lines), 2)
+        self.assertEqual(len(plain.axes[0].texts), 0)
+
+    def test_marks_follow_the_stack_lane(self):
+        fig = figure.view_signals(
+            self._series(["a", "b"]),
+            (0.0, 10.0),
+            mode="stack",
+            offset=5.0,
+            peaks=[None, [_marked_peak()]],
+            labelled=[False, True],
+        )
+        baseline = fig.axes[0].lines[2]
+        np.testing.assert_allclose(baseline.get_ydata(), [5.0, 5.1])
+
+    def test_legend_position_and_width(self):
+        series = self._series(["a", "b"])
+        inside = figure.view_signals(series, (0.0, 10.0), legend="inside")
+        renderer = _draw(inside)
+        ax = inside.axes[0]
+        legend = ax.get_legend()
+        assert legend is not None
+        box, frame = legend.get_window_extent(renderer), ax.get_window_extent(renderer)
+        self.assertTrue(box.x0 >= frame.x0 and box.x1 <= frame.x1 + 1)
+        none = figure.view_signals(series, (0.0, 10.0), legend="none")
+        self.assertIsNone(none.axes[0].get_legend())
+        fixed = figure.view_signals(series, (0.0, 10.0), width_mm=85)
+        self.assertAlmostEqual(fixed.get_figwidth(), 85 / 25.4)
+        with self.assertRaises(ValueError):
+            figure.view_signals(series, (0.0, 10.0), legend="left")
+
+
+class OverlayModeTest(FigureCase):
+    """CF-42: chromatogram overlay per condition, per injection or as a condition mean."""
+
+    def setUp(self):
+        super().setUp()
+        self.injections = [
+            _injection("1.D", "ctrl"),
+            _injection("2.D", "ctrl"),
+            _injection("3.D", "IAA"),
+        ]
+        self.injections[1].signal = self.injections[1].signal * 2.0
+        self.ids = {inj.injection_id for inj in self.injections}
+
+    def test_per_injection_uses_the_trace_colours_and_labels(self):
+        colors = {"1.D": "#112233", "2.D": "#445566", "3.D": "#778899"}
+        fig = figure.chromatogram_overlay(
+            self.injections,
+            self.definition,
+            self.ids,
+            {
+                "overlay": "injection",
+                "trace_colors": colors,
+                "trace_labels": {"1.D": "ctrl (A)", "2.D": "ctrl (B)"},
+            },
+        )
+        ax = fig.axes[0]
+        self.assertEqual(
+            [to_hex(line.get_color()) for line in ax.lines], list(colors.values())
+        )
+        legend = ax.get_legend()
+        assert legend is not None
+        self.assertEqual(
+            [t.get_text() for t in legend.get_texts()], ["ctrl (A)", "ctrl (B)", "IAA"]
+        )
+        by_condition = figure.chromatogram_overlay(
+            self.injections, self.definition, self.ids
+        ).axes[0]
+        drawn = [to_hex(line.get_color()) for line in by_condition.lines]
+        self.assertEqual(drawn[0], drawn[1])
+
+    def test_mean_per_condition_with_the_range_shaded(self):
+        fig = figure.chromatogram_overlay(
+            self.injections, self.definition, self.ids, {"overlay": "mean"}
+        )
+        ax = fig.axes[0]
+        self.assertEqual(len(ax.lines), 2)
+        expected = (self.injections[0].signal + self.injections[1].signal) / 2
+        time = np.asarray(self.injections[0].time)
+        mask = (time >= 4.45) & (time <= 5.25)
+        np.testing.assert_allclose(ax.lines[0].get_ydata(), expected[mask])
+        # One band for the two ctrl traces; a single injection has no range.
+        self.assertEqual(len(ax.collections), 1)
+        legend = ax.get_legend()
+        assert legend is not None
+        self.assertEqual(
+            [t.get_text() for t in legend.get_texts()], ["ctrl (n=2)", "IAA (n=1)"]
+        )
+        self.assertIn("Mean; shaded: min to max", [t.get_text() for t in ax.texts])
+        with self.assertRaises(ValueError):
+            figure.chromatogram_overlay(
+                self.injections, self.definition, self.ids, {"overlay": "median"}
+            )
+
+    def test_a_long_legend_splits_into_columns_instead_of_squashing_the_axes(self):
+        many = [_injection(f"{i:03d}-S{i}.D", f"cond {i % 9}") for i in range(42)]
+        ids = {inj.injection_id for inj in many}
+        series = [(f"trace {i}", inj.time, inj.signal) for i, inj in enumerate(many)]
+        for name, fig in (
+            (
+                "fixed",
+                figure.chromatogram_overlay(
+                    many,
+                    self.definition,
+                    ids,
+                    {"overlay": "injection", "width_mm": 180},
+                ),
+            ),
+            (
+                "auto",
+                figure.chromatogram_overlay(
+                    many, self.definition, ids, {"overlay": "injection"}
+                ),
+            ),
+            ("view", figure.view_signals(series, (4.0, 6.0))),
+        ):
+            with self.subTest(name):
+                renderer = _draw(fig)
+                ax = fig.axes[0]
+                legend = ax.get_legend()
+                assert legend is not None
+                self.assertLessEqual(
+                    legend.get_window_extent(renderer).height, fig.bbox.height
+                )
+                self.assertGreater(
+                    ax.get_window_extent(renderer).height, 0.5 * fig.bbox.height
+                )
+
+    def test_trace_colours_start_with_the_style_palette_and_stay_apart(self):
+        colors = figure.trace_colors(14)
+        self.assertEqual(colors[:10], list(figure.palette()))
+        self.assertEqual(len(set(colors)), 14)
+        self.assertEqual(figure.trace_colors(12), colors[:12])
+
+
+class AxisLabelAndFormatTest(FigureCase):
+    """CF-39 axis label overrides and CF-38 file formats and font."""
+
+    def test_axis_labels_replace_the_defaults(self):
+        inj = [_injection("1.D", "ctrl")]
+        chrom = figure.chromatogram_overlay(
+            inj, self.definition, {"1.D"}, {"y_label": "A$_{280}$ (mAU)"}
+        ).axes[0]
+        self.assertEqual(chrom.get_ylabel(), "A$_{280}$ (mAU)")
+        self.assertEqual(chrom.get_xlabel(), figure.TIME_LABEL)
+        quant = figure.quant_bar(
+            [_row("0", 1, 0, 1.0, None)],
+            "PeakA",
+            options={"y_label": "IAA (µM)", "x_label": "Trp (mM)"},
+        ).axes[0]
+        self.assertEqual(
+            (quant.get_xlabel(), quant.get_ylabel()), ("Trp (mM)", "IAA (µM)")
+        )
+        _draw(chrom.figure)
+
+    def test_save_writes_the_chosen_formats_at_their_dpi(self):
+        from PIL import Image
+
+        fig = figure.quant_bar([_row("0", 1, 0, 1.0, None)], "PeakA")
+        with tempfile.TemporaryDirectory() as out:
+            files = figure.save(fig, out, "q", ["tiff", "pdf", "svg", "png"])
+            self.assertEqual(
+                [os.path.basename(p) for p in files],
+                ["q.svg", "q.pdf", "q.png", "q.tiff"],
+            )
+            with open(files[1], "rb") as fh:
+                self.assertEqual(fh.read(5), b"%PDF-")
+            with Image.open(files[3]) as image:
+                self.assertAlmostEqual(image.info["dpi"][0], 600, places=0)
+            with Image.open(files[2]) as image:
+                self.assertAlmostEqual(image.info["dpi"][0], 300, places=0)
+            with self.assertRaises(ValueError):
+                figure.save(fig, out, "q", ["eps"])
+            with self.assertRaises(ValueError):
+                figure.save(fig, out, "q", [])
+
+    def test_font_comes_first_and_falls_back(self):
+        figure.apply_style(font="Arial")
+        self.assertEqual(
+            matplotlib.rcParams["font.sans-serif"][:2], ["Arial", "DejaVu Sans"]
+        )
+        self.assertTrue(figure.font_available("DejaVu Sans"))
+        self.assertFalse(figure.font_available("No Such Font chromafig"))
+
+
 if __name__ == "__main__":
     unittest.main()

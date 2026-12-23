@@ -53,9 +53,15 @@ class CompareTest(unittest.TestCase):
             [("high", "ctrl"), ("high", "low")],
         )
         dunnett = scistats.dunnett(
-            GROUPS["ctrl"], GROUPS["low"], control=GROUPS["high"]
+            GROUPS["ctrl"],
+            GROUPS["low"],
+            control=GROUPS["high"],
+            rng=stats.DUNNETT_SEED,
         )
         self.assertAlmostEqual(result["rows"][1]["p_value"], float(dunnett.pvalue[1]))
+        # The p value is a seeded integral, so the same data gives the same p every time.
+        again = stats.compare(GROUPS, "anova", "reference", "high")
+        self.assertEqual(again["rows"], result["rows"])
 
     def test_groups_with_one_value_are_skipped_and_reference_falls_back(self) -> None:
         result = stats.compare({**GROUPS, "single": [5.0]}, "welch", "reference", "x")

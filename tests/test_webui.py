@@ -690,13 +690,13 @@ class SignalApiTest(ServerCase):
             "output_dir": out,
         }
         files = self.call("POST", "/api/view-figure", body)["files"]
-        names = {
-            "view_1.50-2.50min.svg",
-            "view_1.50-2.50min.png",
-            "view_1.50-2.50min.csv",
-        }
+        stem = os.path.splitext(os.path.basename(files[0]))[0]
+        # Range, layout, trace count and a key of the rest, in the views subfolder.
+        self.assertRegex(stem, r"^view_1\.50-2\.50min_stack_2tr_[0-9a-f]{6}$")
+        names = {f"{stem}.svg", f"{stem}.png", f"{stem}.csv"}
         self.assertEqual({os.path.basename(p) for p in files}, names)
-        self.assertEqual(set(os.listdir(out)), names)
+        self.assertEqual(os.listdir(out), ["views"])
+        self.assertEqual(set(os.listdir(os.path.join(out, "views"))), names)
         for path in files:
             self.assertGreater(os.path.getsize(path), 0)
         # The CSV holds the shown time range, without the stack offset.
@@ -723,7 +723,10 @@ class SignalApiTest(ServerCase):
 
         overlay = {**body, "mode": "overlay", "y_range": None, "x_range": [0.0, 5.996]}
         files = self.call("POST", "/api/view-figure", overlay)["files"]
-        self.assertEqual(os.path.basename(files[0]), "view_0.00-6.00min.svg")
+        self.assertRegex(
+            os.path.basename(files[0]),
+            r"^view_0\.00-6\.00min_overlay_2tr_[0-9a-f]{6}\.svg$",
+        )
 
     def test_trace_color_edit_and_session(self) -> None:
         self.open_and_define()
@@ -858,8 +861,10 @@ class ReferenceDadApiTest(_Client):
         }
         files = self.call("POST", "/api/view-figure", view)["files"]
         self.assertEqual(
-            {os.path.basename(p) for p in files},
-            {"view_1.00-3.00min.svg", "view_1.00-3.00min.png", "view_1.00-3.00min.csv"},
+            [os.path.splitext(p)[1] for p in files], [".svg", ".png", ".csv"]
+        )
+        self.assertRegex(
+            os.path.basename(files[0]), r"^view_1\.00-3\.00min_overlay_1tr_[0-9a-f]{6}"
         )
         spectra = {
             "items": [
@@ -880,9 +885,10 @@ class ReferenceDadApiTest(_Client):
         }
         files = self.call("POST", "/api/spectra-figure", spectra)["files"]
         self.assertEqual(
-            {os.path.basename(p) for p in files},
-            {"spectra_2.svg", "spectra_2.png", "spectra_2.csv"},
+            [os.path.splitext(p)[1] for p in files], [".svg", ".png", ".csv"]
         )
+        self.assertRegex(os.path.basename(files[0]), r"^spectra_2_[0-9a-f]{6}\.svg$")
+        self.assertEqual(os.path.basename(os.path.dirname(files[0])), "views")
         with open(files[0], encoding="utf-8") as fh:
             self.assertIn("Condition A @ 2.000 min", fh.read())
         # Measured absorbance per wavelength, even though the figure is normalized.

@@ -9,6 +9,7 @@ is empty belong to the unassigned group and are left out of every figure.
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import textwrap
 from collections.abc import Iterable, Sequence
@@ -17,6 +18,7 @@ from typing import Literal
 
 import matplotlib
 import matplotlib.style
+from matplotlib import font_manager
 from matplotlib.font_manager import FontProperties
 import matplotlib.transforms as mtransforms
 import numpy as np
@@ -25,7 +27,7 @@ from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from scipy import stats
 
-from chromafig.models import Injection, PeakDefinition, PeakHit
+from chromafig.models import Injection, Peak, PeakDefinition, PeakHit
 from chromafig.peaks import OUT_OF_RANGE_FLAGS
 
 DEFAULT_STYLE = Path(__file__).resolve().parent / "styles" / "default.mplstyle"
@@ -45,6 +47,29 @@ _ERROR_TEXT = {"sd": "Mean ± SD", "sem": "Mean ± SEM", "ci95": "Mean ± 95 % C
 # as one more sample condition.
 _REFERENCE_COLOR = "0.6"
 AREA_LABEL = "Peak area (mAU·s)"
+TIME_LABEL = "Time (min)"
+ABSORBANCE_LABEL = "Absorbance (mAU)"
+# Figures whose axis labels the user can replace, in the order of the figure kind switch.
+AXIS_KINDS = ("chromatogram", "quant", "calibration", "concentration")
+# Saved file formats in the order they are written; raster formats use their dpi.
+FORMATS = ("svg", "pdf", "png", "tiff")
+_RASTER_DPI = {"png": 300, "tiff": 600}
+# How a chromatogram overlay draws its traces: one colour per condition, each injection
+# in its own (step 03) colour, or the mean of each condition with its range shaded.
+OVERLAY_MODES = ("condition", "injection", "mean")
+# Legend of a saved signal view: right of the axes, inside them, or none.
+LEGEND_POSITIONS = ("outside", "inside", "none")
+_MEAN_RANGE_ALPHA = 0.25
+# A saved view leaves this share of the y span above the data for RT labels, as on screen.
+_RT_LABEL_HEADROOM = 0.25
+# Two RT labels closer than this share of the axes in x and y would overlap; the later is left out.
+_RT_LABEL_GAP_X = 0.015
+_RT_LABEL_GAP_Y = 0.12
+_MARK_WIDTH = 0.6
+# One legend row takes about this many legend font sizes (text plus spacing); a legend
+# with more rows than fit in 90 % of the figure height is split into columns.
+_LEGEND_ROW_EM = 1.75
+_LEGEND_COLUMN_GAP_IN = 0.5
 
 # A fixed final width (journal column) keeps the style's font size in points, because the
 # saved file is printed at that width and never scaled. Widths are in millimetres.
@@ -69,11 +94,95 @@ _SCALE_BAR_INSET = 0.01
 _LANE_LABEL_BACKDROP_ALPHA = 0.85
 
 
-def apply_style(path: str | os.PathLike | None = None) -> None:
-    """Apply the built-in neutral style, then the style file at path if given."""
+def apply_style(path: str | os.PathLike | None = None, font: str = "") -> None:
+    """Apply the built-in neutral style, then the style file at path if given.
+
+    font puts that family first in the sans-serif list. A font that is not installed is
+    still named in SVG and PDF text, and drawing falls back to the style font."""
     matplotlib.style.use(str(DEFAULT_STYLE))
     if path is not None:
         matplotlib.style.use(str(path))
+    if font:
+        rest = [f for f in matplotlib.rcParams["font.sans-serif"] if f != font]
+        matplotlib.rcParams["font.family"] = "sans-serif"
+        matplotlib.rcParams["font.sans-serif"] = [font, *rest]
+        # The fallback is the point of the list; one warning per glyph run is noise.
+        if not font_available(font):
+            logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+
+
+@functools.cache
+def font_available(family: str) -> bool:
+    """True when matplotlib finds an installed font of that family."""
+    try:
+        font_manager.findfont(FontProperties(family=family), fallback_to_default=False)
+    except ValueError:
+        return False
+    return True
+
+
+def default_axis_labels(kind: str, peak: str, unit: str) -> tuple[str, str]:
+    """x and y label a figure kind draws when the user has typed none."""
+    unit = unit or "concentration units"
+    return {
+        "chromatogram": (TIME_LABEL, ABSORBANCE_LABEL),
+        "quant": ("", AREA_LABEL),
+        "calibration": (f"Standard concentration ({unit})", AREA_LABEL),
+        "concentration": ("", f"{peak} ({unit})"),
+    }[kind]
+
+
+def _hsl_hex(hue: float, saturation: float, lightness: float) -> str:
+    a = saturation * min(lightness, 1 - lightness)
+
+    def channel(n: int) -> str:
+        k = (n + hue / 30) % 12
+        v = lightness - a * max(-1.0, min(k - 3, 9 - k, 1.0))
+        return f"{int(np.floor(v * 255 + 0.5)):02x}"
+
+    return f"#{channel(0)}{channel(8)}{channel(4)}"
+
+
+def _lab(hexes: Sequence[str]) -> np.ndarray:
+    """CIELAB (D65) of '#rrggbb' colours, one row each."""
+    rgb = np.array(
+        [[int(h[i : i + 2], 16) / 255 for i in (1, 3, 5)] for h in hexes], dtype=float
+    )
+    lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    xyz = lin @ np.array(
+        [[0.4124, 0.2126, 0.0193], [0.3576, 0.7152, 0.1192], [0.1805, 0.0722, 0.9505]]
+    )
+    xyz /= np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack(
+        [116 * f[:, 1] - 16, 500 * (f[:, 0] - f[:, 1]), 200 * (f[:, 1] - f[:, 2])],
+        axis=1,
+    )
+
+
+_EXTRA_COLORS: list[str] = []
+
+
+def trace_colors(count: int) -> list[str]:
+    """Default colour of trace 0 .. count-1, as the signal view draws them. Past the ten
+    style colours each new colour is the candidate (dark and mid tones that read on a
+    light background) farthest in CIELAB from every colour already used, so the 11th,
+    12th ... traces do not look like earlier ones. The list is deterministic."""
+    base = list(palette())
+    if count > len(base) + len(_EXTRA_COLORS):
+        candidates = [
+            _hsl_hex(hue, 0.75, light)
+            for hue in range(0, 360, 6)
+            for light in (0.28, 0.4, 0.52)
+        ]
+        cand_lab = _lab(candidates)
+        used = _lab(base + _EXTRA_COLORS)
+        while len(base) + len(_EXTRA_COLORS) < count:
+            gaps = np.sqrt(((cand_lab[:, None, :] - used[None, :, :]) ** 2).sum(-1))
+            best = int(np.argmax(gaps.min(axis=1)))
+            _EXTRA_COLORS.append(candidates[best])
+            used = np.vstack([used, cand_lab[best]])
+    return (base + _EXTRA_COLORS)[:count]
 
 
 @functools.cache
@@ -115,6 +224,25 @@ def _wrap_chars(
     return max(_MIN_WRAP_CHARS, int(width_in * 72 / (points * _GLYPH_WIDTH_EM)))
 
 
+def _legend_columns(count: int, height_in: float) -> int:
+    """Columns a legend of count entries needs so it is never taller than the figure,
+    which would squash the axes to make room."""
+    points = FontProperties(
+        size=matplotlib.rcParams["legend.fontsize"]
+    ).get_size_in_points()
+    rows = max(1, int(height_in * 72 * 0.9 / (points * _LEGEND_ROW_EM)))
+    return max(1, -(-count // rows))
+
+
+def _legend_width_in(longest: int, columns: int) -> float:
+    """Auto figure width that leaves room for a legend of columns beside the axes."""
+    return (
+        _OVERLAY_BASE_WIDTH_IN
+        + _OVERLAY_WIDTH_PER_LABEL_CHAR_IN * longest * columns
+        + _LEGEND_COLUMN_GAP_IN * (columns - 1)
+    )
+
+
 def _wrap(text: str, chars: int) -> str:
     """Wrap at spaces; a word is cut only when it is far longer than a line, because
     'Trp2. / 5' reads worse than a word a little wider than its bar."""
@@ -127,7 +255,8 @@ def _wrap(text: str, chars: int) -> str:
 def save_rc(fig: Figure) -> dict:
     """rcParams for writing fig: a fixed-width figure is written uncropped, so the file is
     exactly the width it was built at."""
-    rc: dict = {"svg.fonttype": "none"}
+    # Text stays text: SVG names the font, PDF embeds it as TrueType (Type 42).
+    rc: dict = {"svg.fonttype": "none", "pdf.fonttype": 42}
     if fig.get_label() == _FIXED_LABEL:
         rc["savefig.bbox"] = "standard"
     return rc
@@ -157,8 +286,19 @@ def chromatogram_overlay(
     options['reference'] maps injection ids of standards and blanks to their role (a set
     means standards). They are drawn in grey, one shade per condition and dashed for
     blanks, and take no colour from the sample palette.
+    options['overlay'] is 'condition' (default: one colour per condition), 'injection'
+    (each trace in options['trace_colors'][id], labelled options['trace_labels'][id]) or
+    'mean' (the mean trace of each condition with its min-max range shaded).
+    options['x_label'] and options['y_label'] replace the axis labels.
     """
     options = options or {}
+    mode = options.get("overlay", "condition")
+    if mode not in OVERLAY_MODES:
+        raise ValueError(
+            f"options['overlay'] must be one of {', '.join(OVERLAY_MODES)}, got {mode!r}"
+        )
+    trace_colors = options.get("trace_colors") or {}
+    trace_labels = options.get("trace_labels") or {}
     margin = float(options.get("margin", _DEFAULT_MARGIN_MIN))
     given = options.get("reference", ())
     reference = (
@@ -185,14 +325,29 @@ def chromatogram_overlay(
     )
 
     shown = {c: labels.get(c) or c for c in conditions}
-    longest = max((len(s) for s in shown.values()), default=0)
-    fig = _new_figure(
-        width_mm, _OVERLAY_BASE_WIDTH_IN + _OVERLAY_WIDTH_PER_LABEL_CHAR_IN * longest
-    )
+    groups: dict[tuple[str, bool], list[Injection]] = {}
+    for inj in traces:
+        key = (inj.condition, inj.injection_id in reference)
+        groups.setdefault(key, []).append(inj)
+    # Legend text per legend entry: an injection id, or a (condition, reference) group.
+    entries: dict[object, str]
+    if mode == "injection":
+        entries = {
+            inj.injection_id: trace_labels.get(inj.injection_id) or shown[inj.condition]
+            for inj in traces
+        }
+    elif mode == "mean":
+        entries = {key: f"{shown[key[0]]} (n={len(g)})" for key, g in groups.items()}
+    else:
+        entries = {key: shown[key[0]] for key in groups}
+    longest = max((len(s) for s in entries.values()), default=0)
+    columns = _legend_columns(len(entries), _FIG_HEIGHT_IN)
+    fig = _new_figure(width_mm, _legend_width_in(longest, columns))
     if width_mm is not None:
-        # The legend may take about a third of a fixed width.
-        chars = _wrap_chars(fig.get_figwidth() * 0.35, "legend.fontsize")
-        shown = {c: _wrap(s, chars) for c, s in shown.items()}
+        columns = _legend_columns(len(entries), fig.get_figheight())
+        # The legend may take about a third of a fixed width, shared by its columns.
+        chars = _wrap_chars(fig.get_figwidth() * 0.35 / columns, "legend.fontsize")
+        entries = {k: _wrap(s, chars) for k, s in entries.items()}
     ax = fig.add_subplot()
     greys = _reference_greys(
         list(
@@ -201,26 +356,75 @@ def chromatogram_overlay(
             )
         )
     )
-    labelled: set[tuple[str, bool]] = set()
-    y_in_view: list[np.ndarray] = []
-    for inj in traces:
-        time = np.asarray(inj.time, dtype=float)
-        signal = np.asarray(inj.signal, dtype=float)
+
+    def style_of(inj: Injection) -> dict:
         is_reference = inj.injection_id in reference
-        key = (inj.condition, is_reference)
-        label = shown[inj.condition] if key not in labelled else "_nolegend_"
-        labelled.add(key)
-        ax.plot(
-            time,
-            signal,
-            color=greys[inj.condition] if is_reference else colors[inj.condition],
-            linestyle="--" if reference.get(inj.injection_id) == "blank" else "-",
-            label=label,
-            zorder=1 if is_reference else 2,
+        color = greys[inj.condition] if is_reference else colors[inj.condition]
+        if mode == "injection":
+            color = trace_colors.get(inj.injection_id) or color
+        return {
+            "color": color,
+            "linestyle": "--" if reference.get(inj.injection_id) == "blank" else "-",
+            "zorder": 1 if is_reference else 2,
+        }
+
+    y_in_view: list[np.ndarray] = []
+    if mode == "mean":
+        for key, group in groups.items():
+            grid = np.asarray(group[0].time, dtype=float)
+            grid = grid[(grid >= x_lo) & (grid <= x_hi)]
+            if grid.size == 0:
+                continue
+            stacked = np.vstack(
+                [
+                    np.interp(
+                        grid,
+                        np.asarray(inj.time, dtype=float),
+                        np.asarray(inj.signal, dtype=float),
+                    )
+                    for inj in group
+                ]
+            )
+            style = style_of(group[0])
+            ax.plot(grid, stacked.mean(axis=0), label=entries[key], **style)
+            if len(group) > 1:
+                lo, hi = stacked.min(axis=0), stacked.max(axis=0)
+                ax.fill_between(
+                    grid,
+                    lo,
+                    hi,
+                    color=style["color"],
+                    alpha=_MEAN_RANGE_ALPHA,
+                    lw=0,
+                    zorder=style["zorder"] - 0.5,
+                )
+            y_in_view.append(stacked.ravel())
+        # A paper figure has to say what the line and the band are.
+        ax.text(
+            1.0,
+            1.01,
+            "Mean; shaded: min to max",
+            transform=ax.transAxes,
+            ha="right",
+            va="bottom",
+            fontsize="small",
         )
-        mask = (time >= x_lo) & (time <= x_hi)
-        if mask.any():
-            y_in_view.append(signal[mask])
+    else:
+        labelled: set = set()
+        for inj in traces:
+            time = np.asarray(inj.time, dtype=float)
+            signal = np.asarray(inj.signal, dtype=float)
+            key: object = (
+                inj.injection_id
+                if mode == "injection"
+                else (inj.condition, inj.injection_id in reference)
+            )
+            label = entries[key] if key not in labelled else "_nolegend_"
+            labelled.add(key)
+            ax.plot(time, signal, label=label, **style_of(inj))
+            mask = (time >= x_lo) & (time <= x_hi)
+            if mask.any():
+                y_in_view.append(signal[mask])
 
     ax.axvspan(definition.lo, definition.hi, color="0.85", alpha=0.6, lw=0, zorder=0)
     ax.text(
@@ -237,18 +441,97 @@ def chromatogram_overlay(
         y_min, y_max = float(values.min()), float(values.max())
         pad = (y_max - y_min) * 0.12 or 1.0
         ax.set_ylim(y_min - pad * 0.3, y_max + pad)
-    ax.set_xlabel("Time (min)")
-    ax.set_ylabel("Absorbance (mAU)")
+    ax.set_xlabel(options.get("x_label") or TIME_LABEL)
+    ax.set_ylabel(options.get("y_label") or ABSORBANCE_LABEL)
     if conditions:
-        ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False)
+        ax.legend(
+            loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns
+        )
     return fig
 
 
-def _series_figure(labels: Sequence[str]) -> tuple[Figure, Axes]:
+def _series_figure(
+    labels: Sequence[str], width_mm: float | None = None
+) -> tuple[Figure, Axes, int]:
+    """Figure, axes and legend columns for a legend of labels beside the axes."""
     longest = max((len(label) for label in labels), default=0)
-    width = _OVERLAY_BASE_WIDTH_IN + _OVERLAY_WIDTH_PER_LABEL_CHAR_IN * longest
-    fig = Figure(figsize=(width, _FIG_HEIGHT_IN), layout="constrained")
-    return fig, fig.add_subplot()
+    columns = _legend_columns(len(labels), _FIG_HEIGHT_IN)
+    fig = _new_figure(width_mm, _legend_width_in(longest, columns))
+    if width_mm is not None:
+        columns = _legend_columns(len(labels), fig.get_figheight())
+    return fig, fig.add_subplot(), columns
+
+
+def _baseline_at(p: Peak, t: float) -> float | None:
+    """ChemStation baseline of p at time t, on the line between its start and stop."""
+    t0, v0 = p.baseline_start_time, p.baseline_start_value
+    t1, v1 = p.baseline_stop_time, p.baseline_stop_value
+    if t0 is None or v0 is None or t1 is None or v1 is None:
+        return None
+    if t1 == t0:
+        return v0
+    return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+
+
+def _draw_peak_marks(
+    ax: Axes,
+    time: np.ndarray,
+    values: np.ndarray,
+    peaks: Sequence[Peak],
+    lift: float,
+    scale: float,
+    color: str,
+) -> None:
+    """Baseline and the two drop lines of every peak, as ChemStation draws the integration."""
+    for p in peaks:
+        t0, t1 = p.baseline_start_time, p.baseline_stop_time
+        start = None if t0 is None else _baseline_at(p, t0)
+        stop = None if t1 is None else _baseline_at(p, t1)
+        if t0 is None or t1 is None or start is None or stop is None:
+            continue
+        segments = [[(t0, start * scale + lift), (t1, stop * scale + lift)]]
+        for edge in (p.start, p.end):
+            foot = _baseline_at(p, edge)
+            if foot is None or time.size == 0:
+                continue
+            top = float(values[int(np.argmin(np.abs(time - edge)))])
+            segments.append([(edge, top * scale + lift), (edge, foot * scale + lift)])
+        for segment in segments:
+            seg_x, seg_y = zip(*segment)
+            ax.plot(seg_x, seg_y, color=color, lw=_MARK_WIDTH, zorder=3)
+
+
+def _place_rt_labels(
+    ax: Axes, labels: Sequence[tuple[float, float, str]], x_range: tuple[float, float]
+) -> None:
+    """Write each (rt, apex y, colour) as the RT with 3 decimals above the apex, reading
+    upwards; a label that would overlap one already placed is left out, as on screen."""
+    x_lo, x_hi = x_range
+    y_lo, y_hi = ax.get_ylim()
+    placed: list[tuple[float, float]] = []
+    for rt, apex, color in labels:
+        if not x_lo <= rt <= x_hi:
+            continue
+        fx = (rt - x_lo) / (x_hi - x_lo)
+        fy = (apex - y_lo) / ((y_hi - y_lo) or 1.0)
+        if any(
+            abs(fx - px) < _RT_LABEL_GAP_X and abs(fy - py) < _RT_LABEL_GAP_Y
+            for px, py in placed
+        ):
+            continue
+        placed.append((fx, fy))
+        ax.annotate(
+            f"{rt:.3f}",
+            xy=(rt, apex),
+            xytext=(0, _LANE_TEXT_PAD_PT),
+            textcoords="offset points",
+            rotation=90,
+            ha="center",
+            va="bottom",
+            color=color,
+            fontsize="x-small",
+            annotation_clip=True,
+        )
 
 
 def view_signals(
@@ -260,8 +543,17 @@ def view_signals(
     y_label: str = "Absorbance (mAU)",
     colors: Sequence[str] | None = None,
     normalize: bool = False,
+    *,
+    peaks: Sequence[Sequence[Peak] | None] | None = None,
+    labelled: Sequence[bool] | None = None,
+    legend: str = "outside",
+    width_mm: float | None = None,
 ) -> Figure:
     """Zoomed view of signals; only data inside x_range is drawn.
+
+    peaks, one list (or None) per series, adds the ChemStation baseline and drop lines of
+    each peak in the series colour; where labelled[i] is true series i also gets its RT
+    labels. legend is one of LEGEND_POSITIONS (overlay only); width_mm fixes the width.
 
     mode 'stack' adds i*offset to series i in list order and writes each label at the
     left end of its lane baseline instead of a legend. With normalize (stack only) each
@@ -273,13 +565,21 @@ def view_signals(
     """
     if mode not in ("overlay", "stack"):
         raise ValueError(f"mode must be 'overlay' or 'stack', got {mode!r}")
+    if legend not in LEGEND_POSITIONS:
+        raise ValueError(
+            f"legend must be one of {', '.join(LEGEND_POSITIONS)}, got {legend!r}"
+        )
     stack = mode == "stack"
     lanes_scaled = stack and normalize
     x_lo, x_hi = x_range
-    # A stack carries its labels on the lanes, so no room is kept for a legend.
-    fig, ax = _series_figure([] if stack else [label for label, _, _ in series])
+    # A stack carries its labels on the lanes, and an inner or no legend takes no room.
+    outside = not stack and legend == "outside"
+    fig, ax, columns = _series_figure(
+        [label for label, _, _ in series] if outside else [], width_mm
+    )
     y_in_view: list[np.ndarray] = []
     lanes: list[tuple[str, float, float, float, str]] = []
+    rt_labels: list[tuple[float, float, str]] = []
     for i, (label, time, values) in enumerate(series):
         time = np.asarray(time, dtype=float)
         values = np.asarray(values, dtype=float)
@@ -296,7 +596,15 @@ def view_signals(
         )
         if mask.any():
             y_in_view.append(drawn[mask])
-        lanes.append((label, lift, scale, top, to_hex(line.get_color())))
+        color = to_hex(line.get_color())
+        lanes.append((label, lift, scale, top, color))
+        marks = peaks[i] if peaks else None
+        if marks:
+            _draw_peak_marks(ax, time, values, marks, lift, scale, color)
+            if labelled and labelled[i] and time.size:
+                for p in marks:
+                    apex = float(values[int(np.argmin(np.abs(time - p.rt)))])
+                    rt_labels.append((p.rt, apex * scale + lift, color))
 
     ax.set_xlim(x_lo, x_hi)
     if y_range is not None:
@@ -305,15 +613,21 @@ def view_signals(
         data = np.concatenate(y_in_view)
         y_min, y_max = float(data.min()), float(data.max())
         pad = (y_max - y_min) * 0.05 or 1.0
-        ax.set_ylim(y_min - pad, y_max + pad)
+        above = (y_max - y_min) * _RT_LABEL_HEADROOM if rt_labels else 0.0
+        ax.set_ylim(y_min - pad, y_max + max(pad, above))
+    _place_rt_labels(ax, rt_labels, (x_lo, x_hi))
     ax.set_xlabel("Time (min)")
     ax.set_ylabel("Normalized absorbance (each lane)" if lanes_scaled else y_label)
     if lanes_scaled:
         ax.set_yticks([])
     if stack:
         _label_lanes(ax, lanes, (x_lo, x_hi))
-    elif series:
-        ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False)
+    elif series and outside:
+        ax.legend(
+            loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns
+        )
+    elif series and legend == "inside":
+        ax.legend(loc="best", frameon=False)
     return fig
 
 
@@ -388,7 +702,7 @@ def view_spectra(
     colors: Sequence[str] | None = None,
 ) -> Figure:
     """Overlay of spectra; normalize scales each series to max |value| = 1."""
-    fig, ax = _series_figure([label for label, _, _ in series])
+    fig, ax, columns = _series_figure([label for label, _, _ in series])
     for i, (label, wavelengths, absorbance) in enumerate(series):
         absorbance = np.asarray(absorbance, dtype=float)
         if normalize:
@@ -404,7 +718,9 @@ def view_spectra(
     ax.set_xlabel("Wavelength (nm)")
     ax.set_ylabel("Normalized absorbance" if normalize else "Absorbance (mAU)")
     if series:
-        ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False)
+        ax.legend(
+            loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns
+        )
     return fig
 
 
@@ -425,6 +741,7 @@ def _condition_bars(
         raise ValueError(
             f"options['error'] must be one of {', '.join(ERROR_BARS)}, got {error!r}"
         )
+    y_label = options.get("y_label") or y_label
     labels = options.get("labels") or {}
     width_mm = options.get("width_mm")
     show_n = options.get("show_n", True)
@@ -535,6 +852,8 @@ def _condition_bars(
     ax.set_ylim(bottom=0)
     _draw_brackets(ax, position, tops, options.get("brackets") or ())
     ax.set_ylabel(y_label)
+    if options.get("x_label"):
+        ax.set_xlabel(options["x_label"])
     # A paper figure has to say what its error bars are.
     ax.text(
         1.0,
@@ -597,6 +916,7 @@ def quant_bar(
     options['colors'] give a condition its display name and colour; options['show_n']
     False leaves the n line out of the labels; options['width_mm'] fixes the final width.
     options['brackets'] lists significance brackets as a, b (conditions) and text.
+    options['x_label'] and options['y_label'] replace the axis labels.
     """
     options = options or {}
     rows = [r for r in summary_rows if r["peak_name"] == peak_name and r["condition"]]
@@ -622,7 +942,8 @@ def quant_bar(
             if hit.peak_name == peak_name and hit.detected and hit.peak is not None:
                 condition = condition_of.get(hit.injection_id, "")
                 points.setdefault(condition, []).append((hit.peak.area, False))
-    fig, _ = _condition_bars(entries, points, AREA_LABEL, "not detected", options)
+    _, y_label = default_axis_labels("quant", peak_name, "")
+    fig, _ = _condition_bars(entries, points, y_label, "not detected", options)
     return fig
 
 
@@ -662,7 +983,7 @@ def concentration_bar(
             points.setdefault(s["condition"], []).append(
                 (s["concentration"], s.get("flag") in OUT_OF_RANGE_FLAGS)
             )
-    y_label = f"{peak_name} ({unit or 'concentration units'})"
+    _, y_label = default_axis_labels("concentration", peak_name, unit)
     fig, ax = _condition_bars(entries, points, y_label, "no value", options)
     loq = fit.get("loq")
     if loq is not None and loq > 0:
@@ -720,10 +1041,13 @@ def calibration_curve(payload: dict, options: dict | None = None) -> Figure:
 
     The figure has no title, because journals put that in the legend. options['annotate']
     True writes the model, the equation, R² and n inside the plot. options['width_mm']
-    fixes the final width."""
+    fixes the final width; options['x_label'] and options['y_label'] replace the axis
+    labels."""
     options = options or {}
     fit = payload["fit"]
-    unit = payload["unit"] or "concentration units"
+    x_label, y_label = default_axis_labels(
+        "calibration", payload.get("peak", ""), payload["unit"]
+    )
     used = [s for s in payload["standards"] if s["used"]]
     fig = _new_figure(options.get("width_mm"), _QUANT_MIN_WIDTH_IN)
     ax = fig.add_subplot()
@@ -783,19 +1107,35 @@ def calibration_curve(payload: dict, options: dict | None = None) -> Figure:
             va="top",
             fontsize="small",
         )
-    ax.set_xlabel(f"Standard concentration ({unit})")
-    ax.set_ylabel(AREA_LABEL)
+    ax.set_xlabel(options.get("x_label") or x_label)
+    ax.set_ylabel(options.get("y_label") or y_label)
     return fig
 
 
-def save(fig: Figure, out_dir: str | os.PathLike, stem: str) -> list[str]:
-    """Write <stem>.svg then <stem>.png (300 dpi) into out_dir; return absolute paths.
-    A figure built at a fixed width is written at exactly that width."""
+def save(
+    fig: Figure,
+    out_dir: str | os.PathLike,
+    stem: str,
+    formats: Iterable[str] = ("svg", "png"),
+) -> list[str]:
+    """Write <stem>.<format> into out_dir for each of formats, in FORMATS order: SVG, PDF,
+    PNG at 300 dpi and TIFF at 600 dpi (LZW). Return absolute paths. A figure built at a
+    fixed width is written at exactly that width."""
+    wanted = set(formats)
+    unknown = wanted - set(FORMATS)
+    if unknown or not wanted:
+        raise ValueError(f"formats must be a non-empty subset of {', '.join(FORMATS)}")
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    svg_path = out / f"{stem}.svg"
-    png_path = out / f"{stem}.png"
+    written = []
     with matplotlib.rc_context(save_rc(fig)):
-        fig.savefig(svg_path, format="svg")
-        fig.savefig(png_path, format="png", dpi=300)
-    return [str(svg_path), str(png_path)]
+        for fmt in (f for f in FORMATS if f in wanted):
+            path = out / f"{stem}.{fmt}"
+            kwargs: dict = {}
+            if fmt in _RASTER_DPI:
+                kwargs["dpi"] = _RASTER_DPI[fmt]
+            if fmt == "tiff":
+                kwargs["pil_kwargs"] = {"compression": "tiff_lzw"}
+            fig.savefig(path, format=fmt, **kwargs)
+            written.append(str(path))
+    return written

@@ -154,6 +154,7 @@ function render(snap) {
     $("#out-dir").value = snap.output_dir;
     app.outDirShown = snap.output_dir;
   }
+  renderSaveTarget();
   // The server's error bar changes on open and restore; between those the choice on screen stays.
   const errorFrom = JSON.stringify([snap.seq_dir, snap.restored?.path ?? null, snap.restored?.saved_at ?? null]);
   if (app.view.errorFrom !== errorFrom) {
@@ -1219,6 +1220,7 @@ function renderViewer(definitions) {
   const select = $("#view-peak");
   select.replaceChildren(...names.map((name) => el("option", { value: name }, name)));
   if (app.view.peak) select.value = app.view.peak;
+  renderAxisFields();
   scheduleFigure();
 }
 
@@ -1279,6 +1281,26 @@ function renderFigureOptions(snap) {
   $("#fig-custom-field").hidden = options.size !== "custom";
   if (document.activeElement !== $("#fig-custom")) $("#fig-custom").value = String(options.custom_mm);
   $("#cond-show-n").checked = options.show_n;
+  for (const box of document.querySelectorAll("#fig-formats [data-format]")) {
+    box.checked = options.formats.includes(box.dataset.format);
+  }
+  const fontShape = JSON.stringify(options.fonts);
+  if (app.fontShape !== fontShape) {
+    app.fontShape = fontShape;
+    $("#fig-font").replaceChildren(
+      ...options.fonts.map((f) =>
+        el("option", { value: f.name }, f.name ? `${f.name}${f.installed ? "" : " (not installed)"}` : "Default (DejaVu Sans)"),
+      ),
+    );
+  }
+  $("#fig-font").value = options.font;
+  const font = options.fonts.find((f) => f.name === options.font);
+  $("#fig-font-note").hidden = !font || font.installed;
+  $("#fig-font-note").textContent = font && !font.installed
+    ? `${font.name} is not installed on this computer: SVG and PDF name ${font.name}, so they show it where it is installed; this preview, PNG and TIFF use DejaVu Sans.`
+    : "";
+  $("#fig-overlay").value = options.overlay;
+  renderAxisFields();
   $("#fig-size-note").textContent =
     options.width_mm === null
       ? "Auto: each figure is sized to its content, so its print width varies."
@@ -1364,6 +1386,49 @@ $("#fig-custom").addEventListener("change", (event) =>
   postFigureOptions({ size: "custom", custom_mm: Number(event.target.value) }),
 );
 $("#cond-show-n").addEventListener("change", (event) => postFigureOptions({ show_n: event.target.checked }));
+$("#fig-font").addEventListener("change", (event) => postFigureOptions({ font: event.target.value }));
+$("#fig-overlay").addEventListener("change", (event) => postFigureOptions({ overlay: event.target.value }));
+for (const box of document.querySelectorAll("#fig-formats [data-format]")) {
+  box.addEventListener("change", () => {
+    const formats = [...document.querySelectorAll("#fig-formats [data-format]")]
+      .filter((b) => b.checked)
+      .map((b) => b.dataset.format);
+    if (formats.length === 0) {
+      box.checked = true;
+      showError("Keep at least one figure format.");
+      return;
+    }
+    postFigureOptions({ formats });
+  });
+}
+
+/* X and Y axis label of the figure on show (peak and kind). Empty fields use the default,
+   which the placeholder shows. */
+function renderAxisFields() {
+  const options = app.snap?.figure_options;
+  const { peak, kind } = app.view;
+  if (!options || !peak) return;
+  const typed = options.axis_labels[peak]?.[kind] ?? {};
+  const defaults = options.axis_defaults[peak]?.[kind] ?? { x: "", y: "" };
+  for (const axis of ["x", "y"]) {
+    const input = $(`#fig-${axis}label`);
+    input.placeholder = defaults[axis] ? `Default: ${defaults[axis]}` : "Default: none";
+    if (document.activeElement !== input) input.value = typed[axis] ?? "";
+  }
+  $("#fig-overlay-field").hidden = kind !== "chromatogram";
+}
+
+function postAxisLabel(axis, text) {
+  const { peak, kind } = app.view;
+  const labels = structuredClone(app.snap.figure_options.axis_labels);
+  const axes = { ...(labels[peak]?.[kind] ?? {}), [axis]: text.trim() };
+  labels[peak] = { ...(labels[peak] ?? {}), [kind]: axes };
+  postFigureOptions({ axis_labels: labels });
+}
+
+for (const axis of ["x", "y"]) {
+  $(`#fig-${axis}label`).addEventListener("change", (event) => postAxisLabel(axis, event.target.value));
+}
 
 const STAT_METHODS = {
   "welch reference": "Welch t-test of each condition against the reference, uncorrected.",
@@ -1423,6 +1488,7 @@ function selectKind(kind) {
     other.setAttribute("aria-pressed", String(other.dataset.kind === kind));
   }
   $("#view-error").disabled = kind === "chromatogram" || kind === "calibration";
+  renderAxisFields();
   scheduleFigure();
 }
 
@@ -2148,12 +2214,6 @@ const CLOSE_COLOR_DELTA_E = 12;
 const Y_PAD_BELOW = 0.05;
 const Y_PAD_ABOVE = 0.25;
 const SPECTRA_CAP = 8;
-// The same ten colours as the saved-figure style (styles/default.mplstyle), so screen and figure agree.
-const TRACE_PALETTE = [
-  "#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd",
-  "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
-];
-const EXTRA_COLORS = [];
 
 const sig = {
   checked: new Set(),
@@ -2211,16 +2271,6 @@ function remPx(name) {
   return parseFloat(cssVar(name)) * parseFloat(getComputedStyle(document.documentElement).fontSize);
 }
 
-function hslHex(hue, saturation, lightness) {
-  const a = saturation * Math.min(lightness, 1 - lightness);
-  const channel = (n) => {
-    const k = (n + hue / 30) % 12;
-    const v = lightness - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
-    return Math.round(v * 255).toString(16).padStart(2, "0");
-  };
-  return `#${channel(0)}${channel(8)}${channel(4)}`;
-}
-
 function hexLab(hex) {
   const lin = [1, 3, 5].map((i) => {
     const c = parseInt(hex.slice(i, i + 2), 16) / 255;
@@ -2234,29 +2284,12 @@ function hexLab(hex) {
   return [116 * xyz[1] - 16, 500 * (xyz[0] - xyz[1]), 200 * (xyz[1] - xyz[2])];
 }
 
-/* Colour number n. Past the ten palette colours each new colour is the candidate (dark and mid
-   tones that read on the light background) farthest in CIELAB from every colour already used,
-   so the 11th, 12th ... traces do not look like earlier ones. The list is deterministic. */
+/* Colour number n, from the server (figure.trace_colors): the ten style colours, then colours
+   chosen far in CIELAB from every earlier one. The per-injection chromatogram figure uses the
+   same list, so screen and saved figure agree. */
 function paletteColor(n) {
-  if (n < TRACE_PALETTE.length) return TRACE_PALETTE[n];
-  while (EXTRA_COLORS.length <= n - TRACE_PALETTE.length) {
-    const used = [...TRACE_PALETTE, ...EXTRA_COLORS].map(hexLab);
-    let best = null;
-    let bestGap = -1;
-    for (let hue = 0; hue < 360; hue += 6) {
-      for (const light of [0.28, 0.4, 0.52]) {
-        const hex = hslHex(hue, 0.75, light);
-        const lab = hexLab(hex);
-        const gap = Math.min(...used.map((u) => Math.hypot(u[0] - lab[0], u[1] - lab[1], u[2] - lab[2])));
-        if (gap > bestGap) {
-          best = hex;
-          bestGap = gap;
-        }
-      }
-    }
-    EXTRA_COLORS.push(best);
-  }
-  return EXTRA_COLORS[n - TRACE_PALETTE.length];
+  const palette = app.snap.trace_palette;
+  return palette[n] ?? palette[n % palette.length];
 }
 
 /* Default colour of a trace: its position among the shown traces in injection order, so the same
@@ -3483,10 +3516,25 @@ function showSignalSaved(files) {
   $("#sig-saved").hidden = false;
 }
 
+/* Where Save this view and Save spectra write: the views subfolder of the step 06 folder. */
+function renderSaveTarget() {
+  const folder = $("#out-dir").value.trim();
+  const sep = folder.includes("\\") && !folder.includes("/") ? "\\" : "/";
+  $("#sig-save-target").textContent = folder
+    ? `Saves to ${folder.replace(/[\\/]+$/, "")}${sep}views (output folder of step 06)`
+    : "Enter an output folder in step 06 first.";
+}
+
 async function saveView(button) {
   const u = sig.plot;
   if (!u) return;
+  const width = $("#sig-view-width").value;
   const body = {
+    name: $("#sig-view-name").value.trim(),
+    rt_labels: sig.source === "aia" ? sig.rtLabels : "none",
+    focus: tableId(),
+    legend: $("#sig-legend").value,
+    width_mm: width ? Number(width) : null,
     ids: sig.series.map((s) => s.id),
     colors: sig.series.map((s) => colorOf(s.id)),
     source: sig.source,
@@ -3509,6 +3557,7 @@ async function saveSpectra(button) {
   const body = {
     items: sig.spectra.map(({ id, t, label }) => ({ id, t, label, color: colorOf(id) })),
     normalize: sig.normalize,
+    name: $("#sig-view-name").value.trim(),
     output_dir: $("#out-dir").value,
   };
   await run(async () => {
@@ -3598,6 +3647,7 @@ $("#sig-rt-labels").addEventListener("change", (event) => {
   sig.plot?.redraw(false);
 });
 $("#sig-save").addEventListener("click", (event) => saveView(event.currentTarget));
+$("#out-dir").addEventListener("input", renderSaveTarget);
 $("#spec-save").addEventListener("click", (event) => saveSpectra(event.currentTarget));
 $("#spec-normalize").addEventListener("change", (event) => {
   sig.normalize = event.target.checked;
@@ -4110,6 +4160,7 @@ $("#fill-apply").addEventListener("click", (event) => applyFill(event.currentTar
 
 $("#view-peak").addEventListener("change", (event) => {
   app.view.peak = event.target.value;
+  renderAxisFields();
   scheduleFigure();
 });
 

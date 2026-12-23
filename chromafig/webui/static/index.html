@@ -227,8 +227,32 @@
               <button type="button" class="btn" id="sig-colors-reset" title="Clear the colours you picked; other traces keep theirs">Reset colours</button>
               <button type="button" class="btn" id="sig-zoom-back" title="Back to the view before the last zoom (Backspace)" disabled>Previous zoom</button>
               <button type="button" class="btn" id="sig-reset" title="Whole run on the time axis, y follows the data again">Reset zoom</button>
-              <button type="button" class="btn btn--primary" id="sig-save">Save this view</button>
             </div>
+          </div>
+          <div class="signal__savebar" role="group" aria-label="Save this view">
+            <label class="field">
+              <span class="field__label">File name</span>
+              <input id="sig-view-name" class="input input--mono signal__name" type="text" autocomplete="off" spellcheck="false" maxlength="120" placeholder="automatic" title="Empty: a name from the time range, layout, number of traces and a key of everything else drawn, so different views never overwrite each other">
+            </label>
+            <label class="field">
+              <span class="field__label">Legend</span>
+              <select id="sig-legend" class="input" title="Overlay only; a stack labels its lanes">
+                <option value="outside">Outside right</option>
+                <option value="inside">Inside the plot</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field__label">Width</span>
+              <select id="sig-view-width" class="input" title="Final width of the saved view">
+                <option value="">Auto (fit content)</option>
+                <option value="85">85 mm (1 column)</option>
+                <option value="130">130 mm (1.5 column)</option>
+                <option value="180">180 mm (2 column)</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn--primary" id="sig-save" title="RT labels, baselines and drop lines are saved as shown; formats and font are those of steps 04 and 06">Save this view</button>
+            <p class="hint signal__target" id="sig-save-target"></p>
           </div>
           <p class="signal__note signal__note--warn" id="sig-dad-hint" hidden></p>
           <p class="signal__common" id="sig-common" hidden></p>
@@ -346,7 +370,30 @@
               <span class="field__label">Width (mm)</span>
               <input id="fig-custom" class="input input--num" type="number" min="40" max="260" step="1">
             </label>
+            <label class="field">
+              <span class="field__label">Font</span>
+              <select id="fig-font" class="input" title="Font family of every figure. A font that is not installed is still named in SVG and PDF, and drawn in DejaVu Sans here."></select>
+            </label>
+            <label class="field" id="fig-overlay-field">
+              <span class="field__label">Traces</span>
+              <select id="fig-overlay" class="input" title="How the chromatogram figure draws the injections">
+                <option value="condition">One colour per condition</option>
+                <option value="injection">Each injection (step 03 colours)</option>
+                <option value="mean">Mean per condition, range shaded</option>
+              </select>
+            </label>
           </div>
+          <div class="viewer__bar viewer__bar--axes" role="group" aria-label="Axis labels">
+            <label class="field field--grow">
+              <span class="field__label">X axis label</span>
+              <input id="fig-xlabel" class="input" type="text" maxlength="80" autocomplete="off" title="Replaces the x axis label of this figure for this peak; empty uses the default. Text between two $ is read as math, for example A$_{280}$.">
+            </label>
+            <label class="field field--grow">
+              <span class="field__label">Y axis label</span>
+              <input id="fig-ylabel" class="input" type="text" maxlength="80" autocomplete="off" title="Replaces the y axis label of this figure for this peak; empty uses the default. Text between two $ is read as math, for example A$_{280}$.">
+            </label>
+          </div>
+          <p class="hint signal__note--warn viewer__font-note" id="fig-font-note" hidden></p>
           <div class="viewer__body">
             <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
             <aside class="conds" id="conds" aria-labelledby="h-conds">
@@ -538,7 +585,14 @@
           </label>
           <button class="btn btn--primary" type="submit">Save</button>
         </form>
-        <p class="hint">Each sequence saves into its own folder under chromafig_out. The folder you save to is remembered for this sequence, and its chromafig.json is offered for restore the next time you open the sequence.</p>
+        <fieldset class="formats" id="fig-formats">
+          <legend class="field__label">Figure formats</legend>
+          <label class="toggle"><input type="checkbox" data-format="svg"> SVG (editable text)</label>
+          <label class="toggle"><input type="checkbox" data-format="pdf"> PDF (embedded TrueType)</label>
+          <label class="toggle"><input type="checkbox" data-format="png"> PNG 300 dpi</label>
+          <label class="toggle"><input type="checkbox" data-format="tiff"> TIFF 600 dpi</label>
+        </fieldset>
+        <p class="hint">The formats apply to every saved figure, Save this view and Save spectra included; those two write into the views subfolder. Each sequence saves into its own folder under chromafig_out. The folder you save to is remembered for this sequence, and its chromafig.json is offered for restore the next time you open the sequence.</p>
         <div id="saved" hidden>
           <p class="hint" id="saved-count"></p>
           <ol class="files" id="saved-files"></ol>

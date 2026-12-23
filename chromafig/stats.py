@@ -11,6 +11,9 @@ from scipy import stats as scistats
 TESTS = ("welch", "anova")
 COMPARISONS = ("reference", "all")
 MARKS = ("stars", "p")
+# Dunnett p values come from a quasi-Monte Carlo integral; a fixed seed gives the same p
+# for the same data on every run, so a saved figure and its stats.csv can be reproduced.
+DUNNETT_SEED = 0
 
 _METHODS = {
     ("welch", "reference"): "Welch t-test vs reference, uncorrected",
@@ -91,7 +94,9 @@ def compare(
         result["anova_p"] = _finite(anova.pvalue)
         if comparison == "reference":
             others = [c for c in names if c != ref]
-            res = scistats.dunnett(*(usable[c] for c in others), control=usable[ref])
+            res = scistats.dunnett(
+                *(usable[c] for c in others), control=usable[ref], rng=DUNNETT_SEED
+            )
             for i, c in enumerate(others):
                 found[(ref, c)] = (
                     _finite(res.statistic[i]),

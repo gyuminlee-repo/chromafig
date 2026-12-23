@@ -114,7 +114,8 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    two windows would both count in `peaks.csv` and `summary.csv`.
    Preview the figures and choose calibration settings in the same step. The
    Conditions list next to the preview sets the order, display name, colour and
-   visibility of each condition, and Width sets the final width of saved figures (see
+   visibility of each condition, and Width sets the final width of saved figures. Font,
+   Traces (chromatogram only) and the X and Y axis label fields are next to Width (see
    Figure conditions and width below).
 5. Review the live Results tables for peaks, condition summaries and calibrated concentrations. Filter rows, sort columns or copy a table into Excel or Prism without saving files.
    Untick Include on a Peaks row to leave an injection out, the same switch as in
@@ -163,9 +164,9 @@ The chromatogram panel works like the ChemStation signal view.
   sequence order. Hover a chip for the full header. When the chips do not fit on one
   line the key shows one line and Show all N traces opens the rest. Click the
   colour square of a chip to change the colour of that trace. Save this view uses
-  the same colours; the per-peak chromatogram and quantification figures saved in
-  step 06 are still coloured by condition. Reset colours clears only the colours you
-  picked; the other traces keep theirs.
+  the same colours, and so does the per-peak chromatogram figure when Traces in step
+  04 is set to Each injection; otherwise it is coloured by condition. Reset colours
+  clears only the colours you picked; the other traces keep theirs.
 - The peak table lists one drawn injection at a time; pick it from the menu above the
   table. It includes the ChemStation peak Type (BB, BV, VV, VB).
 - Drag a box to zoom. A nearly flat drag zooms time only and keeps the y axis on the
@@ -181,9 +182,16 @@ The chromatogram panel works like the ChemStation signal view.
   carries its label at the left end of its baseline. Offset sets the lane spacing in
   mAU; Normalize lanes instead scales each lane to its own maximum in the time window
   so small traces are not flat, with a scale bar in mAU at the right of each lane.
-- Save this view writes the current range as SVG and PNG; a stack is saved with its
-  lane labels. A view with Normalize lanes on cannot be saved yet: the saved figure
-  keeps the lanes in mAU.
+- Save this view writes the current range in the figure formats of step 06, with a
+  CSV of the shown data, into the `views` subfolder of the output folder; the line
+  next to the button shows that folder. Without a File name the name holds the time
+  range, the layout, the number of traces and a short key of everything else drawn
+  (y range, colours, offset, labels), so two different views never overwrite each
+  other. The saved view keeps the RT labels chosen above the plot (focused trace,
+  all traces or none) and the ChemStation baselines and drop lines of the recorded
+  signal. Legend puts the overlay legend outside right, inside the plot or nowhere,
+  and Width fixes the final width. A stack is saved with its lane labels. A view with
+  Normalize lanes on cannot be saved yet: the saved figure keeps the lanes in mAU.
 - Alt+click a time point (Option+click on a Mac), or click it with the Spectrum tool,
   to see the DAD spectrum there; a plain click does nothing, so focusing the plot
   adds no stray spectra. A dashed line in the colour of the spectrum marks its time on the
@@ -220,6 +228,22 @@ that reaches half height only at the edge of the peak window.
   Text keeps the style size in points (9 pt tick labels), so a figure placed at that
   width in the journal layout is not scaled. Long labels wrap to the width of their bar
   instead of widening the figure. Auto (fit content) sizes each figure to its content.
+- Font sets the font family of every figure: the default DejaVu Sans, Arial,
+  Helvetica, Liberation Sans or Times New Roman. A font that is not installed is
+  marked so; SVG and PDF still name it first, so they show it on a computer that has
+  it, and the preview, PNG and TIFF are drawn in DejaVu Sans.
+- Traces sets how the chromatogram figure draws the injections: one colour per
+  condition (the default), each injection in its step 03 colour with its own legend
+  entry, or the mean trace of each condition with its lowest to highest value shaded
+  and `n` in the legend.
+- X axis label and Y axis label replace the axis labels of the figure kind on show for
+  that peak, for example `IAA (µM)` or `A280 (mAU)`; an empty field uses the default
+  shown in it. Text between two `$` is read as math, so `A$_{280}$` gives a subscript.
+- Figure formats in step 06 choose the files of every saved figure: SVG with editable
+  text, PDF with the font embedded as TrueType, PNG at 300 dpi and TIFF at 600 dpi
+  (LZW compressed). SVG and PNG are on by default.
+- Font, Traces, axis labels and formats are saved in the session with the other
+  settings.
 
 ## Statistics
 
@@ -243,7 +267,7 @@ For each peak definition `<peak>`:
 
 | File | Content |
 |---|---|
-| `<peak>_chromatogram.svg`, `.png` | Overlaid chromatograms of the included injections around the window |
+| `<peak>_chromatogram.svg`, `.png` | Overlaid chromatograms of the included injections around the window, coloured as set by Traces |
 | `<peak>_quant.svg`, `.png` | Mean peak area per condition with individual injections and the error bars chosen next to the figure kind (SD, SEM or 95 % CI from the t distribution), named above the plot |
 | `<peak>_calibration.svg`, `.png` | Standards and the fitted curve (only when the peak has a calibration) |
 | `<peak>_concentration.svg`, `.png` | Mean calibrated concentration per condition with each sample, the chosen error bars and the unit on the axis; samples outside the standard range are open circles and a dashed line marks the LOQ (only when the peak has a calibration) |
@@ -261,8 +285,11 @@ Once per run:
 | `summary.csv` | One row per condition and peak definition: counts (including `n_excluded`, the injections you left out), mean, SD, SEM and CV of the area, and a `suggestion` when the CV is above 20 % or Grubbs finds a possible outlier |
 | `chromafig.json` | Session: edits, peak definitions, chosen peaks and settings |
 
-With `P` peak definitions a save writes `4P` figure files and 2 CSV files, plus four
-figure files and three CSV files for each peak that has a calibration. With
+Every figure is written in each chosen format (`.svg`, `.pdf`, `.png`, `.tiff`); the
+tables list the default SVG and PNG. With `P` peak definitions and `F` formats a save
+writes `2FP` figure files and 2 CSV files, plus `2F` figure files and three CSV files
+for each peak that has a calibration. Save this view and Save spectra write into
+`views/` in the same folder. With
 Statistics on, each peak adds `<peak>_stats.csv`, and a calibrated peak also
 `<peak>_concentration_stats.csv`. CSV files
 are UTF-8 with BOM so that Excel opens non-ASCII sample names correctly. SVG text is

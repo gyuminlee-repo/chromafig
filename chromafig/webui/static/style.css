@@ -408,6 +408,28 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 .signal__plot[data-tool="window"] .u-over { cursor: col-resize; }
 .signal__plot[data-tool="spectrum"] .u-over { cursor: copy; }
 .signal__toggle { align-self: center; }
+/* Save this view: name, legend and width with the target folder, so the user sees where it goes. */
+.signal__savebar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  border-bottom: var(--border-hair) solid var(--color-rule);
+}
+.signal__name { width: 18rem; }
+.signal__target { margin: 0; align-self: center; font-family: var(--font-mono); overflow-wrap: anywhere; }
+.viewer__bar--axes { justify-content: flex-start; }
+.viewer__font-note { margin: 0; padding: var(--space-2) var(--space-4); }
+.formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  border: 0;
+}
+.formats .field__label { padding: 0; margin-right: var(--space-2); }
 .signal__readout {
   margin: 0;
   padding: var(--space-2) var(--space-4) var(--space-1);
