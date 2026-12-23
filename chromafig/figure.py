@@ -739,7 +739,28 @@ def calibration_curve(payload: dict, options: dict | None = None) -> Figure:
     )
     # A line with a negative intercept goes below 0 near the low end; log axes would drop
     # that part without a word, so such curves stay on linear axes.
-    if fit["lo"] > 0 and min(payload["curve"]["y"]) > 0:
+    log_axes = fit["lo"] > 0 and min(payload["curve"]["y"]) > 0
+    # Standards the user left out of the fit stay visible as open circles, so the plot shows
+    # where an outlier sits; a 0 level has no place on log axes.
+    left_out = [
+        s
+        for s in payload["standards"]
+        if not s["used"]
+        and s["reason"] in ("left out of fit", "not used: zero level")
+        and s["area"] is not None
+        and not (log_axes and s["concentration"] <= 0)
+    ]
+    if left_out:
+        ax.scatter(
+            [s["concentration"] for s in left_out],
+            [s["area"] for s in left_out],
+            s=22,
+            facecolors="none",
+            edgecolors="k",
+            linewidths=0.8,
+            zorder=2,
+        )
+    if log_axes:
         ax.set_xscale("log")
         ax.set_yscale("log")
     weight = (

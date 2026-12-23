@@ -100,6 +100,8 @@ UNDO_DEPTH = 50
 FIGURE_KINDS = ("chromatogram", "quant")
 # Figures that need a fitted calibration of their peak.
 CALIBRATED_KINDS = ("calibration", "concentration")
+# Reason on a standard the user left out of one peak's fit in the Calibration panel.
+LEFT_OUT_REASON = "left out of fit"
 # Final width of saved figures: journal column presets in mm, a custom width or "auto",
 # which sizes each figure to its content as before.
 FIGURE_WIDTHS_MM = {"85": 85.0, "130": 130.0, "180": 180.0}
@@ -157,6 +159,11 @@ class AppState:
         self.error: str | None = None
         # 피크 정의 이름마다 고른 검량선 (모델, 가중치)
         self.calibrations: dict[str, tuple[str, str]] = {}
+        # Peaks whose weighted and power fits keep standards at concentration 0; every other
+        # peak leaves them out of those fits, which cannot take a 0 level.
+        self.zero_kept: set[str] = set()
+        # Standards left out of the fit of a peak, by peak name; Include still holds them.
+        self.left_out: dict[str, set[str]] = {}
         self.concentration_unit = ""
         # Unit per peak name; a peak without one uses concentration_unit.
         self.peak_units: dict[str, str] = {}
@@ -312,7 +319,7 @@ class AppState:
                 self.injections,
                 self.edits,
                 len(self.definitions),
-                len(self.calibrations),
+                len(self.fit_choice_names()),
                 self.concentration_unit,
                 len(self.peak_units),
             )
@@ -381,6 +388,8 @@ class AppState:
             {k: dataclasses.replace(v) for k, v in self.edits.items()},
             list(self.definitions),
             dict(self.calibrations),
+            set(self.zero_kept),
+            copy.deepcopy(self.left_out),
             self.concentration_unit,
             dict(self.peak_units),
             copy.deepcopy(self.figure_options),
@@ -407,15 +416,26 @@ class AppState:
                 ):
                     if field in rec:
                         self.edit(injection_id, field, rec[field])
-            self.set_definitions(data.get("peak_definitions") or [])
+            # A saved window outside the run is restored and warned about, not refused.
+            self.set_definitions(data.get("peak_definitions") or [], check_run=False)
             names = {d.name for d in self.definitions}
             self.calibrations = {}
+            self.zero_kept = set()
+            self.left_out = {}
             for name, choice in (data.get("calibration") or {}).items():
                 if name not in names or not isinstance(choice, dict):
                     continue
                 model, weight = choice.get("model"), choice.get("weight")
                 if model in calibration.MODELS and weight in calibration.WEIGHTS:
                     self.calibrations[name] = (str(model), str(weight))
+                if choice.get("skip_zero") is False:
+                    self.zero_kept.add(name)
+                left_out = choice.get("left_out") or []
+                if not isinstance(left_out, list):
+                    raise ApiError(f"calibration of {name}: left_out is not a list")
+                kept = {i for i in left_out if i in self.edits}
+                if kept:
+                    self.left_out[name] = kept
             self.set_unit(data.get("concentration_unit") or "")
             self.peak_units = {}
             units = data.get("concentration_units") or {}
@@ -455,6 +475,8 @@ class AppState:
                 self.edits,
                 self.definitions,
                 self.calibrations,
+                self.zero_kept,
+                self.left_out,
                 self.concentration_unit,
                 self.peak_units,
                 self.figure_options,
@@ -548,6 +570,8 @@ class AppState:
             }
             self.definitions = []
             self.calibrations = {}
+            self.zero_kept = set()
+            self.left_out = {}
             self.concentration_unit = ""
             self.peak_units = {}
             self.error_bar = "sd"
@@ -558,6 +582,21 @@ class AppState:
             self.session_offer = None
             self.restored = None
             self.undo_stack = []
+
+    def fit_choice_names(self) -> set[str]:
+        """Peaks with a calibration choice of their own: model, zero levels or left-out standards."""
+        return set(self.calibrations) | self.zero_kept | set(self.left_out)
+
+    def run_range(self) -> tuple[float, float] | None:
+        """First and last signal time over the injections, in minutes; None without a signal."""
+        spans = [
+            (float(inj.time[0]), float(inj.time[-1]))
+            for inj in self.injections
+            if len(inj.time)
+        ]
+        if not spans:
+            return None
+        return min(s for s, _ in spans), max(e for _, e in spans)
 
     def require_open(self) -> str:
         if self.seq_dir is None:
@@ -715,6 +754,7 @@ class AppState:
         hit_of = {
             h.injection_id: h for h in self.hits(views) if h.peak_name == peak_name
         }
+        left_out = self.left_out.get(peak_name, set())
         standards: list[dict] = []
         points: list[tuple[float, float]] = []
         samples: list[dict] = []
@@ -739,6 +779,8 @@ class AppState:
                 reason = "no concentration"
             elif area is None:
                 reason = "not detected"
+            elif inj.injection_id in left_out:
+                reason = LEFT_OUT_REASON
             else:
                 reason = ""
                 points.append((level, area))
@@ -753,14 +795,25 @@ class AppState:
                     ),
                     "used": not reason,
                     "reason": reason,
+                    # The Calibration panel's "use in fit" tick; Include is separate.
+                    "use_in_fit": inj.injection_id not in left_out,
                 }
             )
         return standards, points, samples
 
     def calibration_of(
-        self, peak_name: object, model: object = None, weight: object = None
+        self,
+        peak_name: object,
+        model: object = None,
+        weight: object = None,
+        skip_zero: object = None,
+        use_in_fit: object = None,
     ) -> dict:
-        """한 피크의 검량선. model 과 weight 를 주면 그 선택을 기억한다."""
+        """한 피크의 검량선. model, weight, skip_zero, use_in_fit 를 주면 그 선택을 기억한다.
+
+        skip_zero True(기본)는 가중 맞춤과 거듭제곱 맞춤에서 농도 0 인 표준을 뺀다.
+        use_in_fit 은 {injection_id, use} 로 표준 하나를 이 피크의 맞춤에서 빼거나 되돌린다.
+        """
         self.require_open()
         name = self.definition(str(peak_name)).name
         if model is not None or weight is not None:
@@ -773,8 +826,23 @@ class AppState:
                     f"weight must be one of {', '.join(calibration.WEIGHTS)}."
                 )
             self.calibrations[name] = (str(chosen[0]), str(chosen[1]))
+        if skip_zero is not None:
+            if not isinstance(skip_zero, bool):
+                raise ApiError("skip_zero must be true or false.")
+            self.zero_kept = (
+                self.zero_kept - {name} if skip_zero else self.zero_kept | {name}
+            )
+        if use_in_fit is not None:
+            self._set_use_in_fit(name, use_in_fit)
         model_name, weight_name = self.calibrations.get(name, ("linear", "none"))
+        skip = name not in self.zero_kept
         standards, points, samples = self._standard_points(name)
+
+        def fit_points(m: str) -> list[tuple[float, float]]:
+            if skip and calibration.needs_positive_levels(m, weight_name):
+                return calibration.without_zero_levels(points)
+            return points
+
         payload: dict = {
             "peak": name,
             "unit": self.unit_of(name),
@@ -785,7 +853,10 @@ class AppState:
             "weight": weight_name,
             "models": list(calibration.MODELS),
             "weights": list(calibration.WEIGHTS),
+            "skip_zero": skip,
+            "has_zero_level": any(c == 0 for c, _ in points),
             "standards": standards,
+            "levels": [],
             "samples": samples,
             "compare": [],
             "fit": None,
@@ -794,13 +865,13 @@ class AppState:
         }
         for m in calibration.MODELS:
             try:
-                other = calibration.fit(points, m, weight_name)
+                other = calibration.fit(fit_points(m), m, weight_name)
             except calibration.CalibrationError as exc:
                 payload["compare"].append({"model": m, "error": str(exc)})
                 continue
             errors = [
                 abs(r["error_pct"])
-                for r in calibration.back_calculated(other, points)
+                for r in calibration.back_calculated(other, fit_points(m))
                 if r["error_pct"] is not None
             ]
             payload["compare"].append(
@@ -812,17 +883,40 @@ class AppState:
                     "error": None,
                 }
             )
+        chosen_points = fit_points(model_name)
+        if chosen_points is not points:
+            for row in standards:
+                if row["used"] and row["concentration"] == 0:
+                    row["used"] = False
+                    row["reason"] = calibration.ZERO_LEVEL_REASON
         try:
-            fitted = calibration.fit(points, model_name, weight_name)
+            fitted = calibration.fit(chosen_points, model_name, weight_name)
         except calibration.CalibrationError as exc:
             payload["error"] = str(exc)
+            if (
+                not skip
+                and payload["has_zero_level"]
+                and calibration.needs_positive_levels(model_name, weight_name)
+            ):
+                payload["error"] += (
+                    " Tick Leave 0 levels out of weighted and power fits to fit"
+                    " without the 0 level."
+                )
+            payload["levels"] = _level_rows(standards)
             return payload
-        back_rows = calibration.back_calculated(fitted, points)
+        back_rows = calibration.back_calculated(fitted, chosen_points)
         back = iter(back_rows)
         for row in standards:
             if row["used"]:
                 b = next(back)
                 row["back"], row["error_pct"] = b["back"], b["error_pct"]
+            elif row["reason"] in (LEFT_OUT_REASON, calibration.ZERO_LEVEL_REASON):
+                # A standard left out still shows how far the fit puts it from its level.
+                (b,) = calibration.back_calculated(
+                    fitted, [(row["concentration"], row["area"])]
+                )
+                row["back"], row["error_pct"] = b["back"], b["error_pct"]
+        payload["levels"] = _level_rows(standards)
         for row in samples:
             conc = fitted.invert(row["area"]) if row["area"] is not None else None
             row["flag"] = (
@@ -854,6 +948,24 @@ class AppState:
             "y": _floats(fitted.predict(float(x)) for x in xs),
         }
         return payload
+
+    def _set_use_in_fit(self, name: str, change: object) -> None:
+        if not isinstance(change, dict) or not isinstance(change.get("use"), bool):
+            raise ApiError("use_in_fit must be {injection_id, use: true or false}.")
+        injection_id = change.get("injection_id")
+        if not isinstance(injection_id, str) or injection_id not in self.edits:
+            raise ApiError(f"use_in_fit: unknown injection_id {injection_id!r}.")
+        if self.edits[injection_id].role != "standard":
+            raise ApiError(
+                f"use_in_fit: {injection_id} is not a standard; set its Role to standard first."
+            )
+        ids = set(self.left_out.get(name, set()))
+        if change["use"]:
+            ids.discard(injection_id)
+        else:
+            ids.add(injection_id)
+        others = {k: v for k, v in self.left_out.items() if k != name}
+        self.left_out = others | ({name: ids} if ids else {})
 
     def set_figure_options(self, body: object) -> None:
         """Change the condition list or width of the figures. Keys left out keep their
@@ -1236,8 +1348,11 @@ class AppState:
         except samplemap.MapError as exc:
             raise ApiError(str(exc)) from exc
 
-    def set_definitions(self, raw: object) -> None:
+    def set_definitions(self, raw: object, check_run: bool = True) -> None:
+        """Replace the peak windows. check_run refuses a window that lies wholly outside the
+        recorded signal, where it can never find a peak."""
         self.require_open()
+        span = self.run_range() if check_run else None
         if not isinstance(raw, list):
             raise ApiError("definitions must be a list of {name, lo, hi}.")
         parsed: list[PeakDefinition] = []
@@ -1271,6 +1386,16 @@ class AppState:
                 raise ApiError(
                     f"Peak {name!r}: the window must have hi > lo, got lo={lo:g}, hi={hi:g}."
                 )
+            if span and lo >= span[1]:
+                raise ApiError(
+                    f"Peak {name!r}: the window {lo:g} to {hi:g} min is outside the run; "
+                    f"the run ends at {span[1]:.2f} min."
+                )
+            if span and hi <= span[0]:
+                raise ApiError(
+                    f"Peak {name!r}: the window {lo:g} to {hi:g} min is outside the run; "
+                    f"the signal starts at {span[0]:.2f} min."
+                )
             seen.add(name)
             parsed.append(PeakDefinition(name=name, lo=lo, hi=hi))
             was = item.get("was")
@@ -1296,6 +1421,10 @@ class AppState:
             }
 
         self.peak_units = carried(self.peak_units)
+        self.left_out = carried(self.left_out)
+        self.zero_kept = {
+            renames.get(k, k) for k in self.zero_kept if renames.get(k, k) in names
+        }
         for record in self.edits.values():
             if record.peak_concentrations:
                 record.peak_concentrations = carried(record.peak_concentrations)
@@ -1641,6 +1770,7 @@ class AppState:
                     "included": len(mine),
                     "detected": detected,
                     "not_detected": len(mine) - detected,
+                    "warnings": self._window_warnings(d, hits, included, len(mine)),
                 }
             )
         return {
@@ -1678,6 +1808,64 @@ class AppState:
             "unassigned": sum(1 for r in rows if not r["condition"]),
             "definitions": report,
         }
+
+    def _window_warnings(
+        self,
+        d: PeakDefinition,
+        hits: list[PeakHit],
+        included: set[str],
+        n_included: int,
+    ) -> list[str]:
+        """What makes a peak window suspect: it lies past the end of the run, it finds no
+        peak in any included injection, or it overlaps another window so one ChemStation peak
+        is counted for both in peaks.csv and summary.csv."""
+        notes = []
+        span = self.run_range()
+        if span and (d.lo >= span[1] or d.hi <= span[0]):
+            notes.append(f"Outside the run: the run ends at {span[1]:.2f} min.")
+        elif span and d.hi > span[1]:
+            notes.append(f"Ends after the run, which ends at {span[1]:.2f} min.")
+        if n_included and not any(
+            h.detected
+            for h in hits
+            if h.peak_name == d.name and h.injection_id in included
+        ):
+            notes.append(
+                f"No peak in this window in any of {n_included} included injections."
+            )
+        chosen = {
+            (h.injection_id, h.peak.index): h.peak.rt
+            for h in hits
+            if h.peak_name == d.name
+            and h.detected
+            and h.peak is not None
+            and h.injection_id in included
+        }
+        for other in self.definitions:
+            if other.name == d.name or other.lo > d.hi or other.hi < d.lo:
+                continue
+            shared = [
+                (h.injection_id, chosen[(h.injection_id, h.peak.index)])
+                for h in hits
+                if h.peak_name == other.name
+                and h.detected
+                and h.peak is not None
+                and (h.injection_id, h.peak.index) in chosen
+            ]
+            if not shared:
+                notes.append(
+                    f"Overlaps {other.name} ({other.lo:g} to {other.hi:g} min); "
+                    "no peak is counted for both yet."
+                )
+                continue
+            listed = ", ".join(f"{i} at {rt:.2f} min" for i, rt in shared[:3])
+            more = f" and {len(shared) - 3} more" if len(shared) > 3 else ""
+            notes.append(
+                f"Overlaps {other.name} ({other.lo:g} to {other.hi:g} min): "
+                f"{len(shared)} ChemStation peak{'s are' if len(shared) != 1 else ' is'} "
+                f"counted for both ({listed}{more})."
+            )
+        return notes
 
     def figure_set(self, show_standards: bool) -> tuple[list[str], dict[str, str]]:
         """Injections a chromatogram or quant figure draws, and the role of each standard
@@ -1976,8 +2164,13 @@ class AppState:
             "concentration_unit": self.concentration_unit,
             "concentration_units": dict(self.peak_units),
             "calibration": {
-                name: {"model": m, "weight": w}
-                for name, (m, w) in self.calibrations.items()
+                name: {
+                    "model": self.calibrations.get(name, ("linear", "none"))[0],
+                    "weight": self.calibrations.get(name, ("linear", "none"))[1],
+                    "skip_zero": name not in self.zero_kept,
+                    "left_out": sorted(self.left_out.get(name, ())),
+                }
+                for name in sorted(self.fit_choice_names())
             },
             "figure": {"error_bar": error_bar, **copy.deepcopy(self.figure_options)},
             "style": None,
@@ -2087,6 +2280,41 @@ def _count_edits(
         if isinstance(r.peak_concentrations, dict):
             count += len(r.peak_concentrations)
     return count
+
+
+def _level_rows(standards: list[dict]) -> list[dict]:
+    """One row per standard concentration, lowest first: replicates with an area (n), how
+    many the fit uses, mean area, %RSD of the area and mean back-calculated error of the
+    used ones. Standards without a level or with Include unticked are not counted."""
+    groups: dict[float, list[dict]] = {}
+    for s in standards:
+        if s["concentration"] is not None and s["reason"] != "excluded":
+            groups.setdefault(s["concentration"], []).append(s)
+    rows = []
+    for conc in sorted(groups):
+        group = groups[conc]
+        areas = [s["area"] for s in group if s["area"] is not None]
+        mean = sum(areas) / len(areas) if areas else None
+        rsd = None
+        if mean and len(areas) >= 2:
+            sd = math.sqrt(sum((a - mean) ** 2 for a in areas) / (len(areas) - 1))
+            rsd = 100.0 * sd / mean
+        errors = [
+            s["error_pct"]
+            for s in group
+            if s["used"] and s.get("error_pct") is not None
+        ]
+        rows.append(
+            {
+                "concentration": conc,
+                "n": len(areas),
+                "n_used": sum(1 for s in group if s["used"]),
+                "mean_area": mean,
+                "rsd_pct": rsd,
+                "mean_error_pct": sum(errors) / len(errors) if errors else None,
+            }
+        )
+    return rows
 
 
 def _concentration(value: object) -> float | None:
@@ -2656,7 +2884,11 @@ class Handler(BaseHTTPRequestHandler):
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/calibration":
                         payload = state.calibration_of(
-                            body.get("peak"), body.get("model"), body.get("weight")
+                            body.get("peak"),
+                            body.get("model"),
+                            body.get("weight"),
+                            body.get("skip_zero"),
+                            body.get("use_in_fit"),
                         )
                         self._json(HTTPStatus.OK, payload)
                     elif url.path == "/api/figure-options":

@@ -108,6 +108,10 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    end times, and give each peak a name. The window shows as a band on the plot until
    it is added, and every defined peak keeps a labelled band there. Name, From and To of a defined
    peak can be edited in its row; a renamed peak keeps its calibration settings.
+   A window that starts after the end of the run is refused. Under the peak table a
+   warning lists windows that run past the end of the run, find no peak in any
+   included injection, or overlap another window, with the ChemStation peaks that the
+   two windows would both count in `peaks.csv` and `summary.csv`.
    Preview the figures and choose calibration settings in the same step. The
    Conditions list next to the preview sets the order, display name, colour and
    visibility of each condition, and Width sets the final width of saved figures (see
@@ -244,7 +248,7 @@ For each peak definition `<peak>`:
 | `<peak>_calibration.svg`, `.png` | Standards and the fitted curve (only when the peak has a calibration) |
 | `<peak>_concentration.svg`, `.png` | Mean calibrated concentration per condition with each sample, the chosen error bars and the unit on the axis; samples outside the standard range are open circles and a dashed line marks the LOQ (only when the peak has a calibration) |
 | `<peak>_concentration_summary.csv` | One row per condition: samples, how many have a concentration, how many lie outside the standard range or below the LOQ, mean, SD, SEM and CV of the concentration, with the unit, model, weight, LOQ and fit status (only when the peak has a calibration) |
-| `<peak>_calibration.csv` | One row per standard: concentration, area, whether it was used, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ) |
+| `<peak>_calibration.csv` | One row per standard (`row_type` standard): concentration, area, whether it was used and why not, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ); then one row per level (`row_type` level) with the mean area, the number of standards in the fit in `used`, the mean back-calculated error, `level_n` and `level_rsd_percent` |
 | `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, a flag for areas outside the standard range, below 0 or not detected, and the fit status and warnings of the calibration |
 | `<peak>_stats.csv` | One row per tested pair of conditions on the area: method, n and mean of each group, test statistic, p value and mark, and the ANOVA F and p (only with Statistics on) |
 | `<peak>_concentration_stats.csv` | The same on the calibrated concentration (only with Statistics on and a calibration) |
@@ -290,6 +294,19 @@ have a concentration and were detected:
   unweighted line is set by the top standards and the low standards back-calculate
   badly; the panel lists the worst back-calculated error of each model so the
   difference is visible before you choose.
+- A standard at concentration 0 cannot enter a `1/x`, `1/x²` or power fit. With
+  Leave 0 levels out of weighted and power fits ticked (the default, shown when a 0
+  level exists) those fits leave it out and its Note reads `not used: zero level`;
+  the unweighted straight lines still use it.
+- Untick Use in fit in the Standards table to leave one standard out of the fit of
+  this peak, for example an outlier. Unlike Include in step 02 it stays in the figures and
+  the summary; the calibration figure draws it as an open circle, its Note reads
+  `left out of fit` and the session keeps the choice.
+- The Standards table groups the standards by level, lowest first, with a level row
+  that gives n, the mean area, the %RSD of the areas and the mean back-calculated
+  error of the standards in the fit.
+- Calibration in the figure kind switch previews the calibration figure at the size
+  Save writes it; it is enabled once the peak has a fit.
 - LOD and LOQ are given for unweighted straight lines only, as 3.3 and 10 times the
   residual standard deviation over the slope (ICH Q2 calibration method). They are not
   the blank-based limits.

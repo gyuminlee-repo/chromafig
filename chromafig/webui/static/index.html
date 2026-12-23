@@ -307,6 +307,7 @@
             <tbody></tbody>
           </table>
           <p class="hint defs__hint">Click a name, From or To to change it; a renamed peak keeps its calibration settings.</p>
+          <ul class="alert alert--warn defs__warnings" id="definitions-warnings" aria-live="polite" hidden></ul>
         </div>
 
         <div class="viewer" id="viewer" hidden>
@@ -318,6 +319,8 @@
             <div class="seg" role="radiogroup" aria-label="Figure kind">
               <button type="button" class="seg__item" data-kind="chromatogram" aria-pressed="true">Chromatogram</button>
               <button type="button" class="seg__item" data-kind="quant" aria-pressed="false">Quantification</button>
+              <button type="button" class="seg__item" data-kind="calibration" aria-pressed="false" disabled
+                      title="Needs a calibration of this peak: at least three included standards with a concentration and the peak detected.">Calibration</button>
               <button type="button" class="seg__item" data-kind="concentration" aria-pressed="false" disabled
                       title="Needs a calibration of this peak: at least three included standards with a concentration and the peak detected.">Concentration</button>
             </div>
@@ -417,6 +420,10 @@
                 <option value="1/x2">1/x²</option>
               </select>
             </label>
+            <label class="toggle" id="calib-skip-zero-field" hidden
+                   title="1/x, 1/x² and the power model cannot use a standard at concentration 0. Ticked, they leave the 0 level out; the unweighted straight lines always use it.">
+              <input type="checkbox" id="calib-skip-zero" checked> Leave 0 levels out of weighted and power fits
+            </label>
           </div>
           <p class="alert alert--warn" id="calib-error" hidden></p>
           <p class="hint calib__levels-note" id="calib-levels-note" hidden></p>
@@ -448,7 +455,7 @@
           <div class="signal__panels">
             <div class="table-wrap table-wrap--panel">
               <table class="grid grid--compact" id="calib-standards">
-                <thead><tr><th>Standard</th><th class="num">Conc.</th><th>Level from</th><th class="num">Area</th><th class="num">Back-calc.</th><th class="num">Error %</th><th>Note</th></tr></thead>
+                <thead><tr><th title="Untick to leave a standard out of this peak's fit only; it stays in the figures and the summary. Include in step 02 removes it everywhere.">Use in fit</th><th>Standard</th><th class="num">Conc.</th><th>Level from</th><th class="num">Area</th><th class="num">Back-calc.</th><th class="num">Error %</th><th>Note</th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>

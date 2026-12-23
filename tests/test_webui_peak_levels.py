@@ -200,7 +200,10 @@ class PeakLevelsApiTest(PeakLevelsCase):
         self.call("POST", "/api/save", {"output_dir": out})
         with open(os.path.join(out, "IAA_calibration.csv"), encoding="utf-8-sig") as fh:
             saved = list(csv.DictReader(fh))
-        self.assertEqual([float(r["concentration"]) for r in saved], list(IAA_LEVELS))
+        self.assertEqual(
+            [float(r["concentration"]) for r in saved if r["row_type"] == "standard"],
+            list(IAA_LEVELS),
+        )
         self.assertEqual({r["unit"] for r in saved}, {"mg/L"})
 
         self.restart()

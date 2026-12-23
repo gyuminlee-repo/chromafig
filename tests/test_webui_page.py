@@ -275,6 +275,7 @@ class PageTest(ServerCase):
                 "stack": "true",
                 "chromatogram": "true",
                 "quant": "false",
+                "calibration": "false",
                 "concentration": "false",
             },
         )
@@ -287,6 +288,7 @@ class PageTest(ServerCase):
                 "stack": "true",
                 "chromatogram": "false",
                 "quant": "true",
+                "calibration": "false",
                 "concentration": "false",
             },
         )
@@ -602,6 +604,71 @@ class PageTest(ServerCase):
                 "svg": "concentration for Peak A",
             },
         )
+
+    def test_calibration_kind_level_rows_and_use_in_fit(self) -> None:
+        self.load()
+        before = self.js(
+            """
+            await loadCalibration();
+            return document.querySelector('[data-kind="calibration"]').disabled;
+            """
+        )
+        self.assertTrue(before)
+        for injection_id, conc in ((IDS[0], 10.0), (IDS[1], 12.0), (IDS[3], 9.0)):
+            for field, value in (("role", "standard"), ("concentration", conc)):
+                self.call(
+                    "POST",
+                    "/api/edit",
+                    {"injection_id": injection_id, "field": field, "value": value},
+                )
+        state = self.js(
+            """
+            render(await api("GET", "/api/injections"));
+            await loadCalibration();
+            const button = document.querySelector('[data-kind="calibration"]');
+            const enabled = !button.disabled;
+            button.click();
+            clearTimeout(app.figureTimer);
+            await loadFigure();
+            const shown = { kind: app.view.kind, error: document.querySelector("#view-error").disabled,
+                            svg: document.querySelector("#figure svg")?.getAttribute("aria-label") ?? null };
+            const levels = [...document.querySelectorAll("#calib-standards tr.calib__level")].map((tr) => tr.cells[0].textContent);
+            const ticks = document.querySelectorAll('#calib-standards input[type="checkbox"]').length;
+            await loadCalibration({ use_in_fit: { injection_id: "%s", use: false } });
+            const row = [...document.querySelectorAll("#calib-standards tbody tr")].find((tr) => tr.textContent.includes("left out of fit"));
+            return { enabled, ...shown, levels, ticks, leftOut: row?.classList.contains("is-excluded") ?? false,
+                     ticked: row?.querySelector('input[type="checkbox"]').checked ?? null,
+                     // Two standards left cannot be fitted, so the preview goes back to Quantification.
+                     after: app.view.kind };
+            """
+            % IDS[0]
+        )
+        self.assertEqual(
+            state,
+            {
+                "enabled": True,
+                "kind": "calibration",
+                "error": True,
+                "svg": "calibration for Peak A",
+                "levels": ["Level 9: n 1", "Level 10: n 1", "Level 12: n 1"],
+                "ticks": 3,
+                "leftOut": True,
+                "ticked": False,
+                "after": "quant",
+            },
+        )
+
+    def test_overlapping_windows_are_listed_under_the_peak_table(self) -> None:
+        self.load()
+        items = self.js(
+            """
+            await postDefinitions([...currentDefinitions(), { name: "Peak B", lo: 2.0, hi: 2.2 }]);
+            return [...document.querySelectorAll("#definitions-warnings li")].map((li) => li.textContent);
+            """
+        )
+        self.assertEqual(len(items), 2, items)
+        self.assertTrue(items[0].startswith("Peak A: Overlaps Peak B"), items)
+        self.assertIn("counted for both", items[0])
 
 
 if __name__ == "__main__":

@@ -140,7 +140,10 @@ def write_calibration_csv(path: str, payload: dict) -> str:
 
 
 def build_calibration_rows(payload: dict) -> tuple[list[str], list[list]]:
-    """표준점마다 1 행. 맞춤 모델과 계수, R², LOD, LOQ 는 모든 행에 같은 값으로 넣는다."""
+    """표준점마다 1 행(row_type standard), 그 뒤에 농도 수준마다 1 행(row_type level).
+    수준 행은 area 에 평균 면적, error_percent 에 맞춤에 쓴 표준의 평균 역산 오차, level_n 과
+    level_rsd_percent 에 반복 수와 면적 %RSD 를 넣는다. used 는 맞춤에 쓴 반복 수다.
+    맞춤 모델과 계수, R², LOD, LOQ 는 모든 행에 같은 값으로 넣는다."""
     fit = payload["fit"]
     params = fit["params"]
     columns = [
@@ -164,6 +167,40 @@ def build_calibration_rows(payload: dict) -> tuple[list[str], list[list]]:
         "n",
         "lod",
         "loq",
+        "row_type",
+        "level_n",
+        "level_rsd_percent",
+    ]
+    fit_cells = [
+        fit["model"],
+        fit["weight"],
+        params.get("slope"),
+        params.get("intercept"),
+        params.get("a"),
+        params.get("b"),
+        fit["r2"],
+        fit["n"],
+        fit["lod"],
+        fit["loq"],
+    ]
+    levels = [
+        [
+            payload["peak"],
+            "",
+            "",
+            level["concentration"],
+            payload["unit"],
+            level["mean_area"],
+            level["n_used"],
+            "",
+            None,
+            level["mean_error_pct"],
+            *fit_cells,
+            "level",
+            level["n"],
+            level["rsd_pct"],
+        ]
+        for level in payload.get("levels", ())
     ]
     rows = [
         [
@@ -177,20 +214,14 @@ def build_calibration_rows(payload: dict) -> tuple[list[str], list[list]]:
             s["reason"],
             s.get("back"),
             s.get("error_pct"),
-            fit["model"],
-            fit["weight"],
-            params.get("slope"),
-            params.get("intercept"),
-            params.get("a"),
-            params.get("b"),
-            fit["r2"],
-            fit["n"],
-            fit["lod"],
-            fit["loq"],
+            *fit_cells,
+            "standard",
+            None,
+            None,
         ]
         for s in payload["standards"]
     ]
-    return columns, rows
+    return columns, rows + levels
 
 
 def write_concentrations_csv(path: str, payload: dict) -> str:

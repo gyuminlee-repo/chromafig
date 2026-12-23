@@ -453,7 +453,7 @@ class SignalApiTest(ServerCase):
         with open(
             os.path.join(out, "Peak A_calibration.csv"), encoding="utf-8-sig"
         ) as fh:
-            rows = list(csv.DictReader(fh))
+            rows = [r for r in csv.DictReader(fh) if r["row_type"] == "standard"]
         self.assertEqual([r["back_calculated"] for r in rows], ["10.0", "12.0", "9.0"])
 
     def test_browse_marks_sequence_folders(self) -> None:

@@ -1145,9 +1145,19 @@ function hitBadge(hit, hasSignal) {
 
 /* Name, From and To are edited in place. The shape key keeps a field the user is typing in:
    a render from another edit only refreshes the counts. */
+/* Windows past the end of the run, windows that find nothing and windows that share a
+   ChemStation peak with another one, which then counts twice in peaks.csv and summary.csv. */
+function renderDefinitionWarnings(definitions) {
+  const list = $("#definitions-warnings");
+  const items = definitions.flatMap((d) => (d.warnings || []).map((w) => el("li", {}, `${d.name}: ${w}`)));
+  list.hidden = items.length === 0;
+  list.replaceChildren(...items);
+}
+
 function renderDefinitions(definitions, force = false) {
   const table = $("#definitions");
   $("#definitions-wrap").hidden = definitions.length === 0;
+  renderDefinitionWarnings(definitions);
   const shape = JSON.stringify(definitions.map(({ name, lo, hi }) => [name, lo, hi]));
   if (!force && shape === app.definitionShape) {
     for (const d of definitions) {
@@ -1398,12 +1408,13 @@ $("#stat-reference").addEventListener("change", (event) => postStatistics({ refe
 $("#stat-marks").addEventListener("change", (event) => postStatistics({ marks: event.target.value }));
 $("#stat-show-ns").addEventListener("change", (event) => postStatistics({ show_ns: event.target.checked }));
 
-/* The Concentration figure needs a fit of the previewed peak; without one it falls back to
-   the area figure. */
+/* The Calibration and Concentration figures need a fit of the previewed peak; without one
+   they fall back to the area figure. */
+const CALIBRATED_KINDS = ["calibration", "concentration"];
+
 function setConcentrationAvailable(available) {
-  const button = $("#viewer [data-kind=concentration]");
-  button.disabled = !available;
-  if (!available && app.view.kind === "concentration") selectKind("quant");
+  for (const kind of CALIBRATED_KINDS) $(`#viewer [data-kind=${kind}]`).disabled = !available;
+  if (!available && CALIBRATED_KINDS.includes(app.view.kind)) selectKind("quant");
 }
 
 function selectKind(kind) {
@@ -1411,7 +1422,7 @@ function selectKind(kind) {
   for (const other of document.querySelectorAll("#viewer [data-kind]")) {
     other.setAttribute("aria-pressed", String(other.dataset.kind === kind));
   }
-  $("#view-error").disabled = kind === "chromatogram";
+  $("#view-error").disabled = kind === "chromatogram" || kind === "calibration";
   scheduleFigure();
 }
 
@@ -1438,6 +1449,11 @@ async function loadCalibration(change) {
     renderCalibration(data);
     setConcentrationAvailable(Boolean(data.fit));
     scheduleResults();
+    // A changed fit also changes a Calibration or Concentration figure in the preview.
+    if (change && CALIBRATED_KINDS.includes(app.view.kind)) {
+      clearTimeout(app.figureTimer);
+      app.figureTimer = setTimeout(loadFigure, 0);
+    }
     const svg = data.fit ? await fetchSvg("calibration", peak) : "";
     if (ticket !== calib.ticket) return;
     $("#calib-figure").replaceChildren(svg);
@@ -1450,8 +1466,89 @@ function pct(value) {
   return value === null || value === undefined ? "--" : `${value > 0 ? "+" : ""}${value.toFixed(1)}`;
 }
 
+/* Standards grouped by level, lowest first, with one level row each (n, mean area, %RSD,
+   mean back-calculated error). Standards without a level come last in table order; Paste
+   levels follows this order. */
+function orderedStandards(standards) {
+  const key = (s) => (s.concentration === null ? Number.POSITIVE_INFINITY : s.concentration);
+  return [...standards].sort((a, b) => (key(a) === key(b) ? 0 : key(a) - key(b)));
+}
+
+function levelRow(level, unit) {
+  const fitted = level.n_used < level.n ? ` (${level.n_used} in fit)` : "";
+  const rsd = level.rsd_pct === null ? "" : `, area RSD ${level.rsd_pct.toFixed(1)} %`;
+  return el(
+    "tr",
+    { className: "calib__level" },
+    el("td", { colSpan: 4 }, `Level ${level.concentration}${unit}: n ${level.n}${fitted}${rsd}`),
+    el("td", { className: "num", title: "Mean area of the level" }, level.mean_area === null ? "--" : formatArea(level.mean_area)),
+    el("td", { className: "num" }, ""),
+    el("td", { className: "num", title: "Mean back-calculated error of the standards in the fit" }, pct(level.mean_error_pct)),
+    el("td", {}, "level mean"),
+  );
+}
+
+function standardRow(d, s) {
+  const who = s.sample_name || s.injection_id;
+  return el(
+    "tr",
+    { className: s.used ? "" : "is-excluded" },
+    el(
+      "td",
+      { className: "cell-include" },
+      el("input", {
+        type: "checkbox",
+        checked: s.use_in_fit,
+        disabled: s.reason === "excluded",
+        title: s.reason === "excluded" ? "Include is unticked in step 02" : `Use ${who} in the fit of ${d.peak}`,
+        "aria-label": `Use ${who} in the fit of ${d.peak}`,
+        onchange: (event) => loadCalibration({ use_in_fit: { injection_id: s.injection_id, use: event.target.checked } }),
+      }),
+    ),
+    el("td", {}, who),
+    el(
+      "td",
+      { className: "num" },
+      el("input", {
+        className: `input input--cell input--num${s.source === "peak" ? " input--own" : ""}`,
+        type: "text",
+        inputMode: "decimal",
+        autocomplete: "off",
+        value: s.concentration ?? "",
+        "aria-label": `Concentration of ${d.peak} in ${who}`,
+        onchange: (event) => editLevel(d.peak, s, event.target),
+      }),
+    ),
+    el(
+      "td",
+      {},
+      s.source === "peak"
+        ? el(
+            "span",
+            {},
+            "this peak ",
+            el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn--ghost btn--tiny",
+                title: `Use the table's Conc. (${s.row_concentration ?? "empty"}) for ${d.peak} again`,
+                onclick: (event) => postLevels(d.peak, [{ injection_id: s.injection_id, reset: true }], event.currentTarget),
+              },
+              "Use Conc.",
+            ),
+          )
+        : "Conc. column",
+    ),
+    el("td", { className: "num" }, s.area === null ? "--" : formatArea(s.area)),
+    el("td", { className: "num" }, s.back === undefined || s.back === null ? "--" : formatNumber(s.back, 3)),
+    el("td", { className: "num" }, pct(s.error_pct)),
+    el("td", {}, s.reason),
+  );
+}
+
 function renderCalibration(d) {
-  calib.standards = d.standards;
+  calib.standards = orderedStandards(d.standards);
   $("#calib-peak").textContent = d.peak;
   $("#calib-unit").placeholder = d.default_unit || "µM";
   if (document.activeElement !== $("#calib-unit")) $("#calib-unit").value = d.unit;
@@ -1466,6 +1563,8 @@ function renderCalibration(d) {
   $("#calib-model").value = d.model;
   $("#calib-weight").value = d.weight;
   $("#calib-weight").disabled = d.model === "power";
+  $("#calib-skip-zero-field").hidden = !d.has_zero_level;
+  $("#calib-skip-zero").checked = d.skip_zero;
   // No standard at all is the usual run, not a fault: one line, and the rest of the panel stays closed.
   const none = d.standards.length === 0;
   $("#calib-none").hidden = !none;
@@ -1513,53 +1612,17 @@ function renderCalibration(d) {
         ? f.warnings.map((w) => el("span", { className: "badge badge--warn" }, `Check fit: ${w}`))
         : [el("span", { className: "badge badge--ok" }, "Fit OK: R² ≥ 0.99, back-calculated standards within ±15 % (±20 % at the lowest)")]),
   );
-  $("#calib-standards tbody").replaceChildren(
-    ...d.standards.map((s) =>
-      el(
-        "tr",
-        { className: s.used ? "" : "is-excluded" },
-        el("td", {}, s.sample_name || s.injection_id),
-        el(
-          "td",
-          { className: "num" },
-          el("input", {
-            className: `input input--cell input--num${s.source === "peak" ? " input--own" : ""}`,
-            type: "text",
-            inputMode: "decimal",
-            autocomplete: "off",
-            value: s.concentration ?? "",
-            "aria-label": `Concentration of ${d.peak} in ${s.sample_name || s.injection_id}`,
-            onchange: (event) => editLevel(d.peak, s, event.target),
-          }),
-        ),
-        el(
-          "td",
-          {},
-          s.source === "peak"
-            ? el(
-                "span",
-                {},
-                "this peak ",
-                el(
-                  "button",
-                  {
-                    type: "button",
-                    className: "btn btn--ghost btn--tiny",
-                    title: `Use the table's Conc. (${s.row_concentration ?? "empty"}) for ${d.peak} again`,
-                    onclick: (event) => postLevels(d.peak, [{ injection_id: s.injection_id, reset: true }], event.currentTarget),
-                  },
-                  "Use Conc.",
-                ),
-              )
-            : "Conc. column",
-        ),
-        el("td", { className: "num" }, s.area === null ? "--" : formatArea(s.area)),
-        el("td", { className: "num" }, s.back === undefined || s.back === null ? "--" : formatNumber(s.back, 3)),
-        el("td", { className: "num" }, pct(s.error_pct)),
-        el("td", {}, s.reason),
-      ),
-    ),
-  );
+  const levelOf = new Map(d.levels.map((level) => [level.concentration, level]));
+  const rows = [];
+  for (const s of calib.standards) {
+    const level = levelOf.get(s.concentration);
+    if (level) {
+      rows.push(levelRow(level, unit));
+      levelOf.delete(s.concentration);
+    }
+    rows.push(standardRow(d, s));
+  }
+  $("#calib-standards tbody").replaceChildren(...rows);
   $("#calib-samples tbody").replaceChildren(
     ...d.samples.map((s) =>
       el(
@@ -1577,6 +1640,7 @@ function renderCalibration(d) {
 
 $("#calib-model").addEventListener("change", (event) => loadCalibration({ model: event.target.value }));
 $("#calib-weight").addEventListener("change", (event) => loadCalibration({ weight: event.target.value }));
+$("#calib-skip-zero").addEventListener("change", (event) => loadCalibration({ skip_zero: event.target.checked }));
 $("#calib-unit").addEventListener("change", async (event) => {
   await run(async () => {
     render(await api("POST", "/api/unit", { unit: event.target.value, peak: app.view.peak }));

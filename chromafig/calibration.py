@@ -28,6 +28,8 @@ MIN_R2 = 0.99
 MAX_BACK_ERROR_PCT = 15.0
 MAX_LOWEST_BACK_ERROR_PCT = 20.0
 NEGATIVE_FLAG = "< 0 (below range)"
+# Reason on a standard at concentration 0 that a weighted or power fit leaves out.
+ZERO_LEVEL_REASON = "not used: zero level"
 
 
 class CalibrationError(ValueError):
@@ -81,6 +83,16 @@ class Fit:
         if conc > self.hi:
             return "above range"
         return ""
+
+
+def needs_positive_levels(model: str, weight: str) -> bool:
+    """True when the fit cannot take a standard at concentration 0: 1/x and 1/x² divide by
+    it and the power model takes its log. The unweighted straight lines take it."""
+    return model == "power" or weight != "none"
+
+
+def without_zero_levels(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    return [p for p in points if p[0] != 0]
 
 
 def fit(points: list[tuple[float, float]], model: str, weight: str = "none") -> Fit:
