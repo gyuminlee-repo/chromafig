@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import csv
+import os
+from collections.abc import Iterable, Sequence
+
+from chromafig.models import Injection, PeakDefinition, PeakHit
+
+PEAKS_COLUMNS = [
+    "injection_id",
+    "vial",
+    "sample_name",
+    "condition",
+    "role",
+    "include",
+    "replicate",
+    "wavelength",
+    "peak_name",
+    "detected",
+    "rt_min",
+    "area",
+    "height",
+    "width_min",
+    "symmetry",
+    "window_lo_min",
+    "window_hi_min",
+    "n_candidates",
+    "missing_reason",
+]
+
+SUMMARY_COLUMNS = [
+    "condition",
+    "peak_name",
+    "n_total",
+    "n_detected",
+    "n_missing",
+    "mean_area",
+    "sd_area",
+    "sem_area",
+    "cv_percent",
+]
+
+
+def _cell(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _write(path: str, columns: list[str], rows: Iterable[list]) -> str:
+    out = os.path.abspath(path)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(
+            fh, delimiter=",", lineterminator="\n", quoting=csv.QUOTE_MINIMAL
+        )
+        writer.writerow(columns)
+        for row in rows:
+            writer.writerow([_cell(v) for v in row])
+    return out
+
+
+def write_peaks_csv(
+    path: str,
+    injections: Sequence[Injection],
+    hits: Iterable[PeakHit],
+    include: Iterable[str],
+    wavelength_nm: float | None,
+    definitions: Sequence[PeakDefinition] | None = None,
+) -> str:
+    columns, rows = build_peaks_rows(
+        injections, hits, include, wavelength_nm, definitions
+    )
+    return _write(path, columns, rows)
+
+
+def build_peaks_rows(
+    injections: Sequence[Injection],
+    hits: Iterable[PeakHit],
+    include: Iterable[str],
+    wavelength_nm: float | None,
+    definitions: Sequence[PeakDefinition] | None = None,
+) -> tuple[list[str], list[list]]:
+    """(injection_id, peak_name) 쌍마다 1 행을 쓴다. 행은 주입 순서, 그 안에서 hits 순서다.
+
+    definitions 를 주면 window_lo_min, window_hi_min 을 채운다. 주지 않으면 빈칸이다.
+    """
+    included = set(include)
+    windows = {d.name: (d.lo, d.hi) for d in definitions or ()}
+    hits_by_injection: dict[str, list[PeakHit]] = {}
+    for hit in hits:
+        hits_by_injection.setdefault(hit.injection_id, []).append(hit)
+
+    seen_per_condition: dict[str, int] = {}
+    rows: list[list] = []
+    for inj in injections:
+        replicate = seen_per_condition.get(inj.condition, 0) + 1
+        seen_per_condition[inj.condition] = replicate
+        role = getattr(inj, "role", "sample")
+        for hit in hits_by_injection.get(inj.injection_id, []):
+            peak = hit.peak if hit.detected else None
+            lo, hi = windows.get(hit.peak_name, (None, None))
+            rows.append(
+                [
+                    inj.injection_id,
+                    inj.vial,
+                    inj.sample_name,
+                    inj.condition,
+                    role,
+                    inj.injection_id in included,
+                    replicate,
+                    wavelength_nm,
+                    hit.peak_name,
+                    hit.detected,
+                    peak.rt if peak else None,
+                    peak.area if peak else None,
+                    peak.height if peak else None,
+                    peak.width if peak else None,
+                    peak.symmetry if peak else None,
+                    lo,
+                    hi,
+                    hit.n_candidates,
+                    hit.missing_reason,
+                ]
+            )
+    return PEAKS_COLUMNS.copy(), rows
+
+
+def write_calibration_csv(path: str, payload: dict) -> str:
+    columns, rows = build_calibration_rows(payload)
+    return _write(path, columns, rows)
+
+
+def build_calibration_rows(payload: dict) -> tuple[list[str], list[list]]:
+    """표준점마다 1 행. 맞춤 모델과 계수, R², LOD, LOQ 는 모든 행에 같은 값으로 넣는다."""
+    fit = payload["fit"]
+    params = fit["params"]
+    columns = [
+        "peak_name",
+        "injection_id",
+        "sample_name",
+        "concentration",
+        "unit",
+        "area",
+        "used",
+        "reason",
+        "back_calculated",
+        "error_percent",
+        "model",
+        "weight",
+        "slope",
+        "intercept",
+        "a",
+        "b",
+        "r2",
+        "n",
+        "lod",
+        "loq",
+    ]
+    rows = [
+        [
+            payload["peak"],
+            s["injection_id"],
+            s["sample_name"],
+            s["concentration"],
+            payload["unit"],
+            s["area"],
+            s["used"],
+            s["reason"],
+            s.get("back"),
+            s.get("error_pct"),
+            fit["model"],
+            fit["weight"],
+            params.get("slope"),
+            params.get("intercept"),
+            params.get("a"),
+            params.get("b"),
+            fit["r2"],
+            fit["n"],
+            fit["lod"],
+            fit["loq"],
+        ]
+        for s in payload["standards"]
+    ]
+    return columns, rows
+
+
+def write_concentrations_csv(path: str, payload: dict) -> str:
+    columns, rows = build_concentrations_rows(payload)
+    return _write(path, columns, rows)
+
+
+def build_concentrations_rows(payload: dict) -> tuple[list[str], list[list]]:
+    """포함된 시료 주입마다 1 행. flag 는 표준 범위 밖(below range, above range)이나 미검출이다."""
+    columns = [
+        "peak_name",
+        "injection_id",
+        "sample_name",
+        "condition",
+        "area",
+        "concentration",
+        "unit",
+        "flag",
+        "model",
+        "weight",
+    ]
+    fit = payload["fit"]
+    rows = [
+        [
+            payload["peak"],
+            s["injection_id"],
+            s["sample_name"],
+            s["condition"],
+            s["area"],
+            s.get("concentration"),
+            payload["unit"],
+            s.get("flag"),
+            fit["model"],
+            fit["weight"],
+        ]
+        for s in payload["samples"]
+    ]
+    return columns, rows
+
+
+def write_summary_csv(path: str, summary_rows: Iterable[dict]) -> str:
+    columns, rows = build_summary_rows(summary_rows)
+    return _write(path, columns, rows)
+
+
+def build_summary_rows(summary_rows: Iterable[dict]) -> tuple[list[str], list[list]]:
+    rows = [[row[col] for col in SUMMARY_COLUMNS] for row in summary_rows]
+    return SUMMARY_COLUMNS.copy(), rows

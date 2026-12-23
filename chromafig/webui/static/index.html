@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>chromafig</title>
+  <link rel="stylesheet" href="/vendor/uplot/uPlot.min.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead__brand">
+      <span class="masthead__mark" aria-hidden="true"></span>
+      <h1 class="masthead__title">chromafig</h1>
+    </div>
+    <p class="masthead__lede">ChemStation sequence folder to publication figures. Source files are only read.</p>
+  </header>
+
+  <div id="error" class="alert alert--error" role="alert" hidden></div>
+
+  <main class="steps">
+    <section class="step" id="step-open" aria-labelledby="h-open">
+      <div class="step__index" aria-hidden="true">01</div>
+      <div class="step__body">
+        <h2 class="step__title" id="h-open">Open a sequence folder</h2>
+        <form id="open-form" class="row">
+          <label class="field field--grow">
+            <span class="field__label">Sequence folder</span>
+            <input id="seq-path" class="input input--mono" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="Path that contains the *.D folders and the *.aia export">
+          </label>
+          <button class="btn" type="button" id="browse-open">Browse</button>
+          <button class="btn btn--primary" type="submit">Load</button>
+        </form>
+        <div class="panel browser" id="browser" hidden>
+          <div class="browser__bar">
+            <button type="button" class="btn" id="browse-up">Up</button>
+            <code class="browser__path" id="browse-path"></code>
+            <button type="button" class="btn btn--ghost" id="browse-close">Close</button>
+          </div>
+          <p class="signal__note">Folders that contain .D injections are marked as sequences; click one to open it.</p>
+          <ul class="browser__list" id="browse-list"></ul>
+        </div>
+        <dl id="acquisition" class="chips" hidden></dl>
+        <ul id="warnings" class="notes" hidden></ul>
+      </div>
+    </section>
+
+    <section class="step" id="step-table" aria-labelledby="h-table" data-locked>
+      <div class="step__index" aria-hidden="true">02</div>
+      <div class="step__body">
+        <h2 class="step__title" id="h-table">Check names, conditions and which injections go in</h2>
+        <p class="hint">Edits stay in this session; the source folder is not changed. Injections with an empty condition are left out of figures and summary.csv.</p>
+        <div class="map-bar">
+          <label class="btn" for="map-file">Import sample map (CSV)</label>
+          <input id="map-file" type="file" accept=".csv,text/csv" hidden>
+          <p class="hint map-bar__report" id="map-report" aria-live="polite" hidden></p>
+        </div>
+        <div class="panel map" id="map-panel" hidden>
+          <div class="panel__head">
+            <h3 class="panel__title">Sample map <span class="panel__sub" id="map-name"></span></h3>
+          </div>
+          <p class="signal__note">Each row names one injection by its .D name, its sequence number or its vial. A chosen column replaces the value; an empty name, condition or concentration cell clears it, and an empty role or include cell keeps the current value. Columns left unchanged are not touched. If any row has a problem nothing is changed.</p>
+          <div class="map__fields" id="map-fields"></div>
+          <div class="table-wrap table-wrap--panel">
+            <table class="grid grid--compact" id="map-head"><thead></thead><tbody></tbody></table>
+          </div>
+          <div class="map__actions">
+            <button type="button" class="btn" id="map-cancel">Cancel</button>
+            <button type="button" class="btn btn--primary" id="map-apply">Apply to the table</button>
+          </div>
+        </div>
+        <div id="unassigned" class="alert alert--warn" hidden></div>
+        <div class="table-wrap">
+          <table class="grid" id="injections">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="step" id="step-signal" aria-labelledby="h-signal" data-locked>
+      <div class="step__index" aria-hidden="true">03</div>
+      <div class="step__body">
+        <h2 class="step__title" id="h-signal">Signal</h2>
+        <p class="hint">Tick Overlay in the table to compare injections, or click an injection name to focus it. Drag a box to zoom, scroll to zoom time, double-click to reset. A single click adds the focused injection's spectrum at that time.</p>
+        <div class="viewer signal">
+          <div class="viewer__bar signal__bar">
+            <div class="signal__controls">
+              <div class="seg" role="radiogroup" aria-label="Trace layout">
+                <button type="button" class="seg__item" data-layout="overlay" aria-pressed="true">Overlay</button>
+                <button type="button" class="seg__item" data-layout="stack" aria-pressed="false">Stack</button>
+              </div>
+              <label class="field">
+                <span class="field__label">Offset (mAU)</span>
+                <input id="sig-offset" class="input input--num" type="number" step="any" min="0" disabled>
+              </label>
+              <label class="field">
+                <span class="field__label">Source</span>
+                <select id="sig-source" class="input">
+                  <option value="aia">AIA (recorded)</option>
+                  <option value="dad">DAD extract</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field__label">Center (nm)</span>
+                <input id="sig-center" class="input input--num" type="number" step="any" min="0" disabled>
+              </label>
+              <label class="field">
+                <span class="field__label">Bandwidth (nm)</span>
+                <input id="sig-bw" class="input input--num" type="number" step="any" min="0" disabled>
+              </label>
+            </div>
+            <div class="signal__actions">
+              <button type="button" class="btn" id="sig-reset">Reset zoom</button>
+              <button type="button" class="btn btn--primary" id="sig-save">Save this view</button>
+            </div>
+          </div>
+          <p class="signal__note signal__note--warn" id="sig-dad-hint" hidden></p>
+          <ol class="signal__headers" id="sig-headers" aria-label="Shown signals"></ol>
+          <div class="signal__plot" id="sig-plot" aria-label="Signal plot"></div>
+          <p class="viewer__empty signal__empty" id="sig-empty">Click an injection name in the table to show its signal. Ctrl+click or Shift+click adds more to the overlay.</p>
+        </div>
+        <div id="sig-saved" class="signal__saved" hidden>
+          <p class="hint" id="sig-saved-count"></p>
+          <ol class="files" id="sig-saved-files"></ol>
+        </div>
+
+        <div class="signal__panels">
+          <div class="panel">
+            <div class="panel__head">
+              <h3 class="panel__title">Peaks</h3>
+              <select id="sig-peaks-target" class="input" aria-label="Injection whose peaks are listed"></select>
+            </div>
+            <p class="signal__note">Peak marks and areas come from ChemStation's integration of the recorded signal and are not shown for DAD extracts.</p>
+            <div class="table-wrap table-wrap--panel">
+              <table class="grid grid--compact" id="sig-peaks">
+                <thead>
+                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num">Symmetry</th><th class="num">Area %</th><th></th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+              <p class="viewer__empty panel__empty" id="sig-peaks-empty">Click an injection name to list its peaks.</p>
+            </div>
+            <p class="purity" id="sig-purity" aria-live="polite" hidden></p>
+          </div>
+
+          <div class="panel">
+            <div class="panel__head">
+              <h3 class="panel__title">Spectra</h3>
+              <div class="panel__tools">
+                <label class="toggle"><input type="checkbox" id="spec-normalize"> Normalize</label>
+                <button type="button" class="btn" id="spec-save" disabled>Save spectra</button>
+              </div>
+            </div>
+            <ul class="spectra-list" id="spec-list"></ul>
+            <div class="signal__plot signal__plot--spectra" id="spec-plot" aria-label="Spectra plot"></div>
+            <p class="viewer__empty panel__empty" id="spec-empty">Click the signal plot to add the focused injection's spectrum at that time.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="step" id="step-peaks" aria-labelledby="h-peaks" data-locked>
+      <div class="step__index" aria-hidden="true">04</div>
+      <div class="step__body">
+        <h2 class="step__title" id="h-peaks">Define peaks by retention time window</h2>
+        <form id="peak-form" class="row">
+          <label class="field field--grow">
+            <span class="field__label">Name</span>
+            <input id="peak-name" class="input" type="text" autocomplete="off" placeholder="Peak A" required>
+          </label>
+          <label class="field">
+            <span class="field__label">From (min)</span>
+            <input id="peak-lo" class="input input--num" type="number" step="any" min="0" required>
+          </label>
+          <label class="field">
+            <span class="field__label">To (min)</span>
+            <input id="peak-hi" class="input input--num" type="number" step="any" min="0" required>
+          </label>
+          <button class="btn btn--primary" type="submit">Add peak</button>
+        </form>
+        <div class="table-wrap table-wrap--defs" id="definitions-wrap" hidden>
+          <table class="grid grid--compact" id="definitions">
+            <thead>
+              <tr><th>Peak</th><th>Window (min)</th><th class="num">Detected</th><th class="num">Not detected</th><th class="num">Included</th><th></th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <div class="viewer" id="viewer" hidden>
+          <div class="viewer__bar">
+            <label class="field">
+              <span class="field__label">Peak</span>
+              <select id="view-peak" class="input"></select>
+            </label>
+            <div class="seg" role="radiogroup" aria-label="Figure kind">
+              <button type="button" class="seg__item" data-kind="chromatogram" aria-pressed="true">Chromatogram</button>
+              <button type="button" class="seg__item" data-kind="quant" aria-pressed="false">Quantification</button>
+            </div>
+          </div>
+          <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
+        </div>
+
+        <div class="panel calib" id="calib" hidden>
+          <div class="panel__head">
+            <h3 class="panel__title">Calibration <span class="panel__sub" id="calib-peak"></span></h3>
+          </div>
+          <p class="signal__note">Standards are injections with role standard, a concentration and Include ticked. Pick the model whose back-calculated errors are smallest across the range you report; samples outside the standard range are flagged. LOD and LOQ come from the residuals of an unweighted straight line (ICH Q2), not from blanks.</p>
+          <div class="row calib__bar">
+            <label class="field">
+              <span class="field__label">Unit</span>
+              <input id="calib-unit" class="input input--num" type="text" maxlength="20" placeholder="µM">
+            </label>
+            <label class="field">
+              <span class="field__label">Model</span>
+              <select id="calib-model" class="input">
+                <option value="linear">Linear</option>
+                <option value="origin">Linear through origin</option>
+                <option value="power">Power (log-log)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field__label">Weight</span>
+              <select id="calib-weight" class="input">
+                <option value="none">None</option>
+                <option value="1/x">1/x</option>
+                <option value="1/x2">1/x²</option>
+              </select>
+            </label>
+          </div>
+          <p class="alert alert--warn" id="calib-error" hidden></p>
+          <div class="calib__grid">
+            <figure class="viewer__canvas" id="calib-figure" aria-live="polite"></figure>
+            <div>
+              <table class="grid grid--compact" id="calib-compare">
+                <thead><tr><th>Model</th><th class="num">R²</th><th class="num">Worst back-calc. error</th></tr></thead>
+                <tbody></tbody>
+              </table>
+              <p class="hint" id="calib-params"></p>
+            </div>
+          </div>
+          <div class="signal__panels">
+            <div class="table-wrap table-wrap--panel">
+              <table class="grid grid--compact" id="calib-standards">
+                <thead><tr><th>Standard</th><th class="num">Conc.</th><th class="num">Area</th><th class="num">Back-calc.</th><th class="num">Error %</th><th>Note</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="table-wrap table-wrap--panel">
+              <table class="grid grid--compact" id="calib-samples">
+                <thead><tr><th>Sample</th><th>Condition</th><th class="num">Area</th><th class="num">Conc.</th><th>Flag</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="step" id="step-results" aria-labelledby="h-results" data-locked>
+      <div class="step__index" aria-hidden="true">05</div>
+      <div class="step__body">
+        <h2 class="step__title" id="h-results">Results</h2>
+        <p class="hint">Review the same peak, summary and calibrated concentration tables that Save will write. Changes update here without writing files.</p>
+        <div class="panel results" id="results-panel">
+          <div class="panel__head">
+            <div class="results__tabs" id="results-tabs" role="tablist" aria-label="Result table"></div>
+            <button type="button" class="btn" id="results-copy">Copy table</button>
+          </div>
+          <div class="results__tools">
+            <label class="field field--grow">
+              <span class="field__label">Filter rows</span>
+              <input id="results-filter" class="input" type="search" autocomplete="off" placeholder="Search every cell">
+            </label>
+          </div>
+          <div class="table-wrap table-wrap--panel results__table-wrap" id="results-table-wrap">
+            <table class="grid grid--compact" id="results-table">
+              <thead></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p class="viewer__empty panel__empty" id="results-empty">Add a peak definition in step 04 to see results.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="step" id="step-save" aria-labelledby="h-save" data-locked>
+      <div class="step__index" aria-hidden="true">06</div>
+      <div class="step__body">
+        <h2 class="step__title" id="h-save">Save figures, CSVs and the session</h2>
+        <form id="save-form" class="row">
+          <label class="field field--grow">
+            <span class="field__label">Output folder</span>
+            <input id="out-dir" class="input input--mono" type="text" autocomplete="off" spellcheck="false">
+          </label>
+          <button class="btn btn--primary" type="submit">Save</button>
+        </form>
+        <div id="saved" hidden>
+          <p class="hint" id="saved-count"></p>
+          <ol class="files" id="saved-files"></ol>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/vendor/uplot/uPlot.iife.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
