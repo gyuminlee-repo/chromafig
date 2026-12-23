@@ -498,6 +498,66 @@ class SignalApiTest(ServerCase):
             roots, [{"name": "C:", "path": "C:\\"}, {"name": "D:", "path": "D:\\"}]
         )
 
+    def test_browse_mounted_drives(self) -> None:
+        """A WSL-style /mnt: drive labels, no WSL internals, Up stops at the drive, system
+        folders are hidden and a drive with nothing mounted says it is not connected."""
+        base = os.path.join(tempfile.mkdtemp(prefix="chromafig_mnt_"), "mnt")
+        self.addCleanup(shutil.rmtree, os.path.dirname(base))
+        drive = os.path.join(base, "d")
+        for d in (
+            "d/$RECYCLE.BIN",
+            "d/System Volume Information",
+            "d/Config.Msi",
+            "d/data/runs",
+            "wsl/x",
+            "wslg/x",
+            "e",
+        ):
+            os.makedirs(os.path.join(base, d))
+        real_ismount = os.path.ismount
+        with (
+            mock.patch.object(server_module, "_volume_bases", return_value=[base]),
+            mock.patch.object(
+                server_module.os.path,
+                "ismount",
+                side_effect=lambda p: p == drive or real_ismount(p),
+            ),
+        ):
+            top = self.call("GET", f"/api/browse?{_query(path=drive)}")
+            inside = self.call(
+                "GET", f"/api/browse?{_query(path=os.path.join(drive, 'data'))}"
+            )
+            err = self.call(
+                "GET", f"/api/browse?{_query(path=os.path.join(base, 'e'))}", expect=400
+            )
+        names = {r["path"]: r["name"] for r in top["roots"]}
+        self.assertEqual(names[drive], f"D: ({drive})")
+        self.assertEqual(
+            names[os.path.join(base, "e")], f"E: ({base}/e), not connected"
+        )
+        self.assertNotIn(os.path.join(base, "wsl"), names)
+        self.assertNotIn(os.path.join(base, "wslg"), names)
+        self.assertIsNone(top["parent"])
+        self.assertEqual([e["name"] for e in top["entries"]], ["data"])
+        self.assertEqual(inside["parent"], drive)
+        self.assertIn("E: (", err["error"])
+        self.assertIn("is not connected", err["error"])
+
+    def test_hidden_and_system_folders_are_not_listed(self) -> None:
+        def entry(name: str, attributes: int = 0):
+            fake = mock.Mock()
+            fake.name = name
+            fake.stat.return_value = mock.Mock(st_file_attributes=attributes)
+            return fake
+
+        listed = server_module._listed_folder
+        self.assertTrue(listed(entry("Data")))
+        for name in ("$RECYCLE.BIN", "$WinREAgent", "config.msi", ".git"):
+            self.assertFalse(listed(entry(name)), name)
+        self.assertFalse(listed(entry("Hidden", 0x2)))
+        self.assertFalse(listed(entry("Boot", 0x4)))
+        self.assertTrue(listed(entry("Archive", 0x20)))
+
     def test_concentration_edit(self) -> None:
         snap = self.call(
             "POST",
@@ -630,16 +690,36 @@ class SignalApiTest(ServerCase):
             "output_dir": out,
         }
         files = self.call("POST", "/api/view-figure", body)["files"]
-        names = {"view_1.50-2.50min.svg", "view_1.50-2.50min.png"}
+        names = {
+            "view_1.50-2.50min.svg",
+            "view_1.50-2.50min.png",
+            "view_1.50-2.50min.csv",
+        }
         self.assertEqual({os.path.basename(p) for p in files}, names)
         self.assertEqual(set(os.listdir(out)), names)
         for path in files:
             self.assertGreater(os.path.getsize(path), 0)
+        # The CSV holds the shown time range, without the stack offset.
+        series = self.server.state.signal_series([IDS[0], IDS[2]], "aia", None, None)
+        with open(files[2], encoding="utf-8-sig", newline="") as fh:
+            table = list(csv.reader(fh))
+        self.assertEqual(
+            table[0], ["time_min"] + [f"{s['label']} (mAU)" for s in series]
+        )
+        shown = [
+            (t, y0, y2)
+            for t, y0, y2 in zip(series[0]["t"], series[0]["y"], series[1]["y"])
+            if 1.5 <= t <= 2.5
+        ]
+        self.assertEqual(len(table) - 1, len(shown))
+        for row, values in zip(table[1:], shown):
+            for cell, value in zip(row, values):
+                self.assertAlmostEqual(float(cell), value)
 
         err = self.call("POST", "/api/view-figure", body, expect=409)
-        self.assertEqual(len(err["existing"]), 2)
+        self.assertEqual(len(err["existing"]), 3)
         again = self.call("POST", "/api/view-figure", {**body, "overwrite": True})
-        self.assertEqual(len(again["files"]), 2)
+        self.assertEqual(len(again["files"]), 3)
 
         overlay = {**body, "mode": "overlay", "y_range": None, "x_range": [0.0, 5.996]}
         files = self.call("POST", "/api/view-figure", overlay)["files"]
@@ -779,7 +859,7 @@ class ReferenceDadApiTest(_Client):
         files = self.call("POST", "/api/view-figure", view)["files"]
         self.assertEqual(
             {os.path.basename(p) for p in files},
-            {"view_1.00-3.00min.svg", "view_1.00-3.00min.png"},
+            {"view_1.00-3.00min.svg", "view_1.00-3.00min.png", "view_1.00-3.00min.csv"},
         )
         spectra = {
             "items": [
@@ -800,10 +880,26 @@ class ReferenceDadApiTest(_Client):
         }
         files = self.call("POST", "/api/spectra-figure", spectra)["files"]
         self.assertEqual(
-            {os.path.basename(p) for p in files}, {"spectra_2.svg", "spectra_2.png"}
+            {os.path.basename(p) for p in files},
+            {"spectra_2.svg", "spectra_2.png", "spectra_2.csv"},
         )
         with open(files[0], encoding="utf-8") as fh:
             self.assertIn("Condition A @ 2.000 min", fh.read())
+        # Measured absorbance per wavelength, even though the figure is normalized.
+        with open(files[2], encoding="utf-8-sig", newline="") as fh:
+            table = list(csv.reader(fh))
+        self.assertEqual(
+            table[0],
+            [
+                "wavelength_nm",
+                "Condition A @ 1.250 min (mAU)",
+                "Condition A @ 2.000 min (mAU)",
+            ],
+        )
+        first = self.server.state.spectrum(_reference_id(self.server), 1.25)
+        self.assertEqual(len(table) - 1, len(first["wl"]))
+        self.assertAlmostEqual(float(table[1][0]), first["wl"][0])
+        self.assertAlmostEqual(float(table[1][1]), first["a"][0])
 
 
 class CliTest(unittest.TestCase):

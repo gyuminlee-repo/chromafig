@@ -212,5 +212,32 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(row["cv_percent"], "")
 
 
+class TraceRowsTest(unittest.TestCase):
+    def test_shared_axis_gives_one_axis_column(self) -> None:
+        t = np.array([1.0, 1.5, 2.0])
+        columns, rows = export.build_trace_rows(
+            "time_min",
+            "mAU",
+            [("WT", t, np.array([0.1, np.nan, 0.3])), ("WT", t, t * 2)],
+        )
+        self.assertEqual(columns, ["time_min", "WT (mAU)", "WT 2 (mAU)"])
+        self.assertEqual(rows[1], [1.5, None, 3.0])
+        self.assertEqual(len(rows), 3)
+
+    def test_different_axes_get_an_axis_column_each(self) -> None:
+        columns, rows = export.build_trace_rows(
+            "wavelength_nm",
+            "mAU",
+            [
+                ("a", np.array([200.0, 202.0]), np.array([1.0, 2.0])),
+                ("b", np.array([200.0]), np.array([5.0])),
+            ],
+        )
+        self.assertEqual(
+            columns, ["wavelength_nm (a)", "a (mAU)", "wavelength_nm (b)", "b (mAU)"]
+        )
+        self.assertEqual(rows, [[200.0, 1.0, 200.0, 5.0], [202.0, 2.0, None, None]])
+
+
 if __name__ == "__main__":
     unittest.main()

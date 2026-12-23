@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
+from collections import Counter
 from collections.abc import Iterable, Sequence
+
+import numpy as np
 
 from chromafig.models import Injection, PeakDefinition, PeakHit
 
@@ -306,6 +310,46 @@ STATS_COLUMNS = [
     "anova_f",
     "anova_p",
 ]
+
+
+def build_trace_rows(
+    axis: str, unit: str, traces: list[tuple[str, np.ndarray, np.ndarray]]
+) -> tuple[list[str], list[list]]:
+    """The x/y table behind a saved view or spectrum set: one row per x value, the axis
+    column first, then one column per trace headed '<label> (<unit>)'.
+
+    Traces sampled on different axes get an axis column each, rows padded with blanks.
+    Non-finite values are written as blanks. Repeated labels get ' 2', ' 3' appended."""
+    headers: list[str] = []
+    seen: Counter[str] = Counter()
+    for label, _, _ in traces:
+        seen[label] += 1
+        headers.append(label if seen[label] == 1 else f"{label} {seen[label]}")
+    shared = all(
+        x.shape == traces[0][1].shape and np.array_equal(x, traces[0][1])
+        for _, x, _ in traces
+    )
+
+    def cell(v: float):
+        return float(v) if math.isfinite(v) else None
+
+    if shared:
+        columns = [axis] + [f"{h} ({unit})" for h in headers]
+        x = traces[0][1]
+        rows = [
+            [cell(x[i])] + [cell(y[i]) for _, _, y in traces] for i in range(x.size)
+        ]
+        return columns, rows
+    columns = []
+    for h in headers:
+        columns += [f"{axis} ({h})", f"{h} ({unit})"]
+    rows = []
+    for i in range(max(x.size for _, x, _ in traces)):
+        row: list = []
+        for _, x, y in traces:
+            row += [cell(x[i]), cell(y[i])] if i < x.size else [None, None]
+        rows.append(row)
+    return columns, rows
 
 
 def write_rows_csv(path: str, columns: list[str], rows: Iterable[list]) -> str:

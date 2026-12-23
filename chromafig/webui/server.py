@@ -175,13 +175,15 @@ class AppState:
             where = os.path.dirname(self.seq_dir)
         else:
             where = os.path.expanduser("~")
+        roots = _places()
+        drive = next((r for r in roots if _same_path(r["path"], where)), None)
+        if drive and drive.get("connected") is False:
+            raise ApiError(
+                f"{drive['label']} is not connected: nothing is mounted at {where}."
+            )
         try:
             children = sorted(
-                (
-                    e
-                    for e in os.scandir(where)
-                    if e.is_dir() and not e.name.startswith(".")
-                ),
+                (e for e in os.scandir(where) if e.is_dir() and _listed_folder(e)),
                 key=lambda e: e.name.lower(),
             )
         except FileNotFoundError as exc:
@@ -192,6 +194,11 @@ class AppState:
             raise ApiError(f"Cannot read {where}: permission denied.") from exc
         except OSError as exc:
             # 빈 CD 드라이브, 끊긴 네트워크 드라이브
+            if drive:
+                raise ApiError(
+                    f"{drive['label']} is not connected or holds no disc "
+                    f"({exc.strerror or exc})."
+                ) from exc
             raise ApiError(f"Cannot read {where}: {exc.strerror or exc}") from exc
         entries = []
         for entry in children:
@@ -205,14 +212,16 @@ class AppState:
                     "session": os.path.isfile(os.path.join(entry.path, SESSION_FILE)),
                 }
             )
+        # Up stops at a drive or volume: the drive menu moves between them.
         parent = os.path.dirname(where)
+        at_top = parent == where or (drive is not None and drive.get("drive", True))
         return {
             "path": where,
-            "parent": parent if parent != where else None,
+            "parent": None if at_top else parent,
             "sequence": _holds_injections(where),
             "session": os.path.isfile(os.path.join(where, SESSION_FILE)),
             "entries": entries,
-            "roots": _roots(),
+            "roots": [{"name": r["name"], "path": r["path"]} for r in roots],
         }
 
     def open(
@@ -1387,6 +1396,12 @@ class AppState:
             y_label = "Absorbance (mAU)"
         triples = [(s["label"], _array(s["t"]), _array(s["y"])) for s in series]
         colors = _color_list(body.get("colors"), len(triples))
+        # The table holds the shown time range without the stack offset, which is
+        # only a way of drawing.
+        shown = []
+        for label, t, y in triples:
+            mask = (t >= x_lo) & (t <= x_hi)
+            shown.append((label, t[mask], y[mask]))
         return self._write_figure(
             body.get("output_dir"),
             bool(body.get("overwrite")),
@@ -1394,6 +1409,7 @@ class AppState:
             lambda: figure.view_signals(
                 triples, (x_lo, x_hi), y_range, mode, offset, y_label, colors
             ),
+            export.build_trace_rows("time_min", "mAU", shown),
         )
 
     def spectra_figure(self, body: dict) -> list[str]:
@@ -1419,6 +1435,8 @@ class AppState:
             bool(body.get("overwrite")),
             f"spectra_{len(triples)}",
             lambda: figure.view_spectra(triples, normalize, colors),
+            # Measured absorbance even when the figure is normalized.
+            export.build_trace_rows("wavelength_nm", "mAU", triples),
         )
 
     def _output_dir(self, output_dir: object) -> Path:
@@ -1434,13 +1452,21 @@ class AppState:
         return out
 
     def _write_figure(
-        self, output_dir: object, overwrite: bool, stem: str, build
+        self,
+        output_dir: object,
+        overwrite: bool,
+        stem: str,
+        build,
+        table: tuple[list[str], list[list]],
     ) -> list[str]:
+        """<stem>.svg and .png, plus <stem>.csv with the x/y data the figure draws."""
         out = self._output_dir(output_dir)
-        planned = [out / f"{stem}.{ext}" for ext in ("svg", "png")]
+        planned = [out / f"{stem}.{ext}" for ext in ("svg", "png", "csv")]
         _check_overwrite(planned, out, overwrite)
         with _writing(out), _styled():
-            return figure.save(build(), out, stem)
+            files = figure.save(build(), out, stem)
+            files.append(export.write_rows_csv(str(planned[2]), *table))
+        return files
 
     def views(self) -> list[Injection]:
         out = []
@@ -2143,10 +2169,82 @@ def _user_path(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path.strip().strip('"')))
 
 
+# Folders Windows keeps at a drive root that a user cannot open or never needs.
+_SYSTEM_FOLDERS = frozenset(
+    n.lower()
+    for n in (
+        "System Volume Information",
+        "Config.Msi",
+        "Recovery",
+        "Documents and Settings",
+        "MSOCache",
+    )
+)
+# FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM; st_file_attributes exists on Windows only.
+_HIDDEN_ATTRIBUTES = 0x2 | 0x4
+# WSL's own mounts under /mnt, which hold no user data.
+_WSL_INTERNAL = frozenset({"wsl", "wslg"})
+
+
+def _listed_folder(entry: os.DirEntry) -> bool:
+    """False for dot folders, $RECYCLE.BIN and other $ folders, Windows system folders
+    and, on Windows, folders with the hidden or system attribute."""
+    name = entry.name
+    if name.startswith((".", "$")) or name.lower() in _SYSTEM_FOLDERS:
+        return False
+    try:
+        attributes = getattr(entry.stat(), "st_file_attributes", 0)
+    except OSError:
+        return True
+    return not attributes & _HIDDEN_ATTRIBUTES
+
+
+def _volume_bases() -> list[str]:
+    """macOS 외장 볼륨, WSL 의 Windows 드라이브(/mnt/c), Linux 이동식 디스크가 놓이는 폴더."""
+    home = os.path.expanduser("~")
+    return [
+        "/Volumes",
+        "/mnt",
+        "/media",
+        os.path.join("/media", os.path.basename(home)),
+    ]
+
+
+def _volume(base: str, entry: os.DirEntry) -> dict | None:
+    """One mounted volume: /mnt/c is labelled 'C: (/mnt/c)'. An empty folder with nothing
+    mounted on it is a drive WSL or Linux does not see now, so it is marked not connected."""
+    in_mnt = os.path.basename(base) == "mnt"
+    if in_mnt and entry.name.lower() in _WSL_INTERNAL:
+        return None
+    path = entry.path
+    is_letter = in_mnt and len(entry.name) == 1 and entry.name.isalpha()
+    label = f"{entry.name.upper()}: ({path})" if is_letter else path
+    connected = os.path.ismount(path)
+    if not connected:
+        try:
+            with os.scandir(path) as it:
+                connected = next(it, None) is not None
+        except OSError:
+            connected = False
+    return {
+        "name": label if connected else f"{label}, not connected",
+        "path": path,
+        "label": label,
+        "drive": True,
+        "connected": connected,
+    }
+
+
 def _roots() -> list[dict]:
+    """The drive menu: name and path of each place in _places()."""
+    return [{"name": p["name"], "path": p["path"]} for p in _places()]
+
+
+def _places() -> list[dict]:
     """탐색기에서 고를 시작점. Windows 는 드라이브, 그 밖에는 홈, / 와 마운트된 볼륨.
 
-    폴더를 위로만 따라가면 C:\\ 에서 D:\\ 로 건너갈 수 없어서 따로 준다.
+    폴더를 위로만 따라가면 C:\\ 에서 D:\\ 로 건너갈 수 없어서 따로 준다. 항목마다
+    label(문구에 쓸 이름), drive(여기서 Up 을 멈춘다), connected(False 면 연결 안 됨)를 더한다.
     """
     if os.name == "nt":
         listdrives = getattr(os, "listdrives", None)
@@ -2159,26 +2257,29 @@ def _roots() -> list[dict]:
                 if os.path.exists(f"{c}:\\")
             ]
         )
-        return [{"name": d.rstrip("\\"), "path": d} for d in drives]
+        return [
+            {"name": d.rstrip("\\"), "path": d, "label": d.rstrip("\\"), "drive": True}
+            for d in drives
+        ]
     home = os.path.expanduser("~")
-    roots = [{"name": "Home", "path": home}, {"name": "/", "path": "/"}]
-    # macOS 외장 볼륨, WSL 의 Windows 드라이브(/mnt/c), Linux 이동식 디스크.
-    # 없거나 못 읽는 기준 폴더는 목록에 넣지 않는다.
-    bases = [
-        "/Volumes",
-        "/mnt",
-        "/media",
-        os.path.join("/media", os.path.basename(home)),
+    roots = [
+        {"name": "Home", "path": home, "label": "Home", "drive": False},
+        {"name": "/", "path": "/", "label": "/", "drive": True},
     ]
-    for base in bases:
+    # 없거나 못 읽는 기준 폴더는 목록에 넣지 않는다.
+    for base in _volume_bases():
         if not (os.path.isdir(base) and os.access(base, os.R_OK | os.X_OK)):
             continue
         with os.scandir(base) as it:
             found = sorted(
-                e.path for e in it if e.is_dir() and not e.name.startswith(".")
+                (e for e in it if e.is_dir() and not e.name.startswith(".")),
+                key=lambda e: e.path,
             )
         known = {r["path"] for r in roots}
-        roots += [{"name": p, "path": p} for p in found if p not in known]
+        for entry in found:
+            volume = _volume(base, entry)
+            if volume and volume["path"] not in known:
+                roots.append(volume)
     return roots
 
 
