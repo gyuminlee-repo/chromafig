@@ -80,10 +80,15 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    in the figures. Import sample map (CSV) replaces names, conditions, roles, standard
    concentrations and include flags in one step when the ChemStation sequence names
    are out of date. Each CSV row names one injection by its .D name, its sequence
-   number (the digits at the start of the .D name) or its vial; you pick which column
-   goes into which field, and several columns can be joined into one condition. A
-   chosen column replaces the value and an empty name, condition or concentration
-   cell clears it. If any row has a problem, nothing is changed. Export sample map
+   number (the digits at the start of the .D name), its vial or its sample name in the
+   sequence; you pick which column goes into which field, and several columns can be
+   joined into one name or condition in the order you pick them. A chosen column
+   replaces the value and an empty name, condition or concentration cell clears it. A
+   role other than sample, standard or blank (for example QC) keeps the current role.
+   Before anything changes, the preview lists every CSV row with the injection it
+   names and each cell before and after. Rows that name no injection and unknown roles
+   are listed there and need Apply anyway; any other problem in a row stops the import
+   and nothing is changed. Export sample map
    (CSV) writes the table as it is now to `sample_map.csv` in the output folder (seq,
    .D name, vial, sample name, condition, role, concentration, include, and one
    `concentration:<peak>` column per peak; UTF-8 with BOM for Excel). Edit it and

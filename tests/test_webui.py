@@ -582,7 +582,7 @@ class SignalApiTest(ServerCase):
 
     def test_sample_map_preview_and_apply(self) -> None:
         text = "injection_id,label,kind,conc\n" + "".join(
-            f"{i},name {n},{'standard' if n == 0 else 'culture'},{n or ''}\n"
+            f"{i},name {n},{'standard' if n == 0 else 'sample'},{n or ''}\n"
             for n, i in enumerate(IDS)
         )
         preview = self.call("POST", "/api/map-preview", {"text": text})

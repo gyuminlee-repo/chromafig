@@ -3686,8 +3686,10 @@ $("#browse-close").addEventListener("click", () => setBrowserShown(false));
 browseTo("");
 
 /* Sample map: a CSV with one row per injection replaces names, conditions, roles,
-   concentrations and include flags in one step. The server checks every row first and
-   changes nothing if any row has a problem. */
+   concentrations and include flags in one step. Before anything changes the panel shows every
+   row with the injection it names and the value of each cell now and after. A row that names no
+   injection, or a role the app does not know, needs "Apply anyway"; any other problem stops the
+   import on the server and changes nothing. */
 const MAP_FIELDS = [
   { field: "key", label: "Injection named by", multi: false, required: true },
   { field: "sample_name", label: "Sample name from", multi: true },
@@ -3696,7 +3698,17 @@ const MAP_FIELDS = [
   { field: "concentration", label: "Concentration from", multi: false },
   { field: "include", label: "Include from", multi: false },
 ];
-const mapState = { text: "" };
+const MAP_CELL_LABELS = {
+  sample_name: "Sample name",
+  condition: "Condition",
+  role: "Role",
+  concentration: "Conc.",
+  include: "Include",
+};
+const PEAK_LEVEL_PREFIX = "concentration:";
+/* picked holds the columns of the joined fields in the order the user picked them; asked numbers
+   the checks so a slow answer for an older choice does not overwrite a newer one. */
+const mapState = { text: "", columns: [], picked: {}, check: null, asked: 0 };
 
 /* Korean Excel saves "CSV" in CP949 unless "CSV UTF-8" is chosen; read UTF-8 first, then EUC-KR. */
 async function readCsvText(file) {
@@ -3719,55 +3731,219 @@ async function openSampleMap(file) {
 
 function renderMapPanel(name, preview) {
   $("#map-name").textContent = `${name}, ${preview.rows} rows`;
+  mapState.columns = preview.columns;
+  mapState.picked = {};
+  mapState.check = null;
   const fields = MAP_FIELDS.map(({ field, label, multi, required }) => {
     const chosen = preview.guess[field];
-    const picked = new Set(Array.isArray(chosen) ? chosen : chosen ? [chosen] : []);
-    const options = preview.columns.map((c) => el("option", { value: c, selected: picked.has(c) }, c));
-    const select = multi
-      ? el("select", { className: "input", multiple: true, size: 3, dataset: { map: field } }, ...options)
-      : el(
-          "select",
-          { className: "input", dataset: { map: field } },
-          el("option", { value: "", selected: picked.size === 0 }, required ? "Choose a column" : "Leave unchanged"),
-          ...options,
-        );
-    const hint = multi ? "Ctrl+click picks several; they are joined with a space." : "";
-    return el(
-      "label",
-      { className: "field" },
-      el("span", { className: "field__label" }, label),
-      select,
-      hint ? el("span", { className: "field__hint" }, hint) : "",
+    if (multi) {
+      mapState.picked[field] = Array.isArray(chosen) ? [...chosen] : chosen ? [chosen] : [];
+      return el(
+        "div",
+        { className: "field chip-pick", dataset: { mapMulti: field } },
+        el("span", { className: "field__label" }, label),
+        el("div", { className: "chip-pick__list" }),
+        el("span", { className: "field__hint chip-pick__joined" }),
+      );
+    }
+    const select = el(
+      "select",
+      { className: "input", dataset: { map: field }, onchange: () => checkMap() },
+      el("option", { value: "", selected: !chosen }, required ? "Choose a column" : "Leave unchanged"),
+      ...preview.columns.map((c) => el("option", { value: c, selected: c === chosen }, c)),
     );
+    return el("label", { className: "field" }, el("span", { className: "field__label" }, label), select);
   });
   $("#map-fields").replaceChildren(...fields);
-  $("#map-head thead").replaceChildren(el("tr", {}, ...preview.columns.map((c) => el("th", {}, c))));
-  $("#map-head tbody").replaceChildren(
-    ...preview.head.map((row) => el("tr", {}, ...preview.columns.map((c) => el("td", {}, row[c] ?? "")))),
-  );
+  for (const field of Object.keys(mapState.picked)) renderChips(field);
   $("#map-report").hidden = true;
   $("#map-panel").hidden = false;
+  checkMap();
+}
+
+/* An ordered picker: the chips show the chosen columns in pick order, numbered, and are joined
+   with a space in that order. The menu after them adds one more column. */
+function renderChips(field) {
+  const box = document.querySelector(`#map-fields [data-map-multi="${field}"]`);
+  const label = MAP_FIELDS.find((f) => f.field === field).label;
+  const picked = mapState.picked[field];
+  const changed = () => {
+    renderChips(field);
+    checkMap();
+  };
+  const chips = picked.map((column, index) =>
+    el(
+      "span",
+      { className: "chip-pick__chip" },
+      el("span", { className: "chip-pick__order" }, String(index + 1)),
+      el("span", {}, column),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "chip-pick__remove",
+          title: `Remove ${column}`,
+          "aria-label": `Remove ${column} from ${label}`,
+          onclick: () => {
+            picked.splice(index, 1);
+            changed();
+          },
+        },
+        "\u00d7",
+      ),
+    ),
+  );
+  const rest = mapState.columns.filter((c) => !picked.includes(c));
+  const add = el(
+    "select",
+    {
+      className: "input chip-pick__add",
+      "aria-label": `Add a column to ${label}`,
+      disabled: rest.length === 0,
+      onchange: (event) => {
+        if (!event.target.value) return;
+        picked.push(event.target.value);
+        changed();
+      },
+    },
+    el("option", { value: "" }, picked.length ? "+ Add another column" : "Leave unchanged (add a column)"),
+    ...rest.map((c) => el("option", { value: c }, c)),
+  );
+  box.querySelector(".chip-pick__list").replaceChildren(...chips, add);
+  renderJoinedHint(field);
+}
+
+/* Under each joined picker: the text one matched row gets, so the order can be checked. The row
+   with the most words is shown, so a row with empty cells does not hide the order. */
+function renderJoinedHint(field) {
+  const hint = document.querySelector(`#map-fields [data-map-multi="${field}"] .chip-pick__joined`);
+  if (!hint) return;
+  const picked = mapState.picked[field];
+  if (picked.length === 0) {
+    hint.textContent = "Not changed.";
+    return;
+  }
+  const order = picked.length > 1 ? `Joined with a space in this order: ${picked.join(" + ")}.` : "";
+  const words = (row) => row.cells[field].after.split(" ").filter(Boolean).length;
+  const exampleRow = (mapState.check?.rows ?? [])
+    .filter((row) => row.cells[field])
+    .reduce((best, row) => (best && words(best) >= words(row) ? best : row), null);
+  const example = exampleRow ? ` Row ${exampleRow.row} gives "${exampleRow.cells[field].after}".` : "";
+  hint.textContent = `${order}${example}`.trim();
 }
 
 function currentMapping() {
   const mapping = {};
   for (const select of document.querySelectorAll("#map-fields [data-map]")) {
-    const values = [...select.selectedOptions].map((o) => o.value).filter(Boolean);
-    mapping[select.dataset.map] = select.multiple ? values : values[0] ?? null;
+    mapping[select.dataset.map] = select.value || null;
   }
+  for (const [field, columns] of Object.entries(mapState.picked)) mapping[field] = [...columns];
   return mapping;
+}
+
+async function checkMap() {
+  const ask = ++mapState.asked;
+  let check = null;
+  let problem = "";
+  try {
+    check = await api("POST", "/api/map-check", { text: mapState.text, mapping: currentMapping() });
+  } catch (error) {
+    problem = error.message;
+  }
+  if (ask !== mapState.asked) return;
+  mapState.check = check;
+  renderMapCheck(check, problem);
+}
+
+function mapCellLabel(field) {
+  return field.startsWith(PEAK_LEVEL_PREFIX) ? `Conc. ${field.slice(PEAK_LEVEL_PREFIX.length)}` : MAP_CELL_LABELS[field];
+}
+
+function renderMapCheck(check, problem) {
+  const apply = $("#map-apply");
+  $("#map-problem").hidden = !problem;
+  $("#map-problem").textContent = problem ? `${problem} Nothing can be applied until this is fixed.` : "";
+  apply.disabled = !check;
+  apply.textContent = check?.needs_confirm ? "Apply anyway" : "Apply to the table";
+  apply.classList.toggle("btn--warn", Boolean(check?.needs_confirm));
+  for (const field of Object.keys(mapState.picked)) renderJoinedHint(field);
+  const confirm = $("#map-confirm");
+  if (!check) {
+    confirm.hidden = true;
+    $("#map-summary").textContent = "";
+    $("#map-check thead").replaceChildren();
+    $("#map-check tbody").replaceChildren();
+    return;
+  }
+  const { report, fields, rows } = check;
+  const warnings = [];
+  if (report.unmatched_rows.length) {
+    warnings.push(`${report.unmatched_rows.length} row(s) match no injection and are skipped: ${report.unmatched_rows.join(", ")}.`);
+  }
+  if (report.unknown_roles.length) {
+    warnings.push(`Unknown role ${report.unknown_roles.join(", ")}: those injections keep their current role.`);
+  }
+  confirm.hidden = warnings.length === 0;
+  confirm.replaceChildren(
+    ...warnings.map((text) => el("p", { className: "map__confirm-line" }, text)),
+    warnings.length ? el("p", { className: "map__confirm-line" }, "Fix the file, or choose Apply anyway to apply the other rows.") : "",
+  );
+  const changing = rows.filter((row) => Object.values(row.cells).some((cell) => cell.before !== cell.after)).length;
+  const kept = report.not_in_file.length ? ` ${report.not_in_file.length} injections are not in the file and keep their values.` : "";
+  $("#map-summary").textContent = `${report.matched} of ${report.rows} rows name an injection; ${changing} injection(s) change (highlighted).${kept}`;
+  $("#map-check thead").replaceChildren(
+    el(
+      "tr",
+      {},
+      el("th", {}, "Row"),
+      el("th", {}, currentMapping().key),
+      el("th", {}, "Injection"),
+      ...fields.map((field) => el("th", {}, mapCellLabel(field))),
+    ),
+  );
+  $("#map-check tbody").replaceChildren(
+    ...rows.map((row) => {
+      const tr = el(
+        "tr",
+        { className: row.injection_id ? "" : "map__row--unmatched", dataset: { row: row.row } },
+        el("td", {}, String(row.row)),
+        el("td", {}, row.key),
+        el("td", { className: row.injection_id ? "" : "map__cell--warn" }, row.injection_id ?? "No injection: skipped"),
+      );
+      for (const field of fields) {
+        const cell = row.cells[field];
+        if (!cell) {
+          tr.append(el("td", {}));
+          continue;
+        }
+        if (field === "role" && row.unknown_role) {
+          tr.append(el("td", { className: "map__cell--warn" }, `${row.unknown_role}: keeps ${cell.before}`));
+          continue;
+        }
+        const changed = cell.before !== cell.after;
+        tr.append(
+          el(
+            "td",
+            { className: changed ? "map__cell--changed" : "", dataset: { field } },
+            changed ? `${cell.before || "(empty)"} \u2192 ${cell.after || "(empty)"}` : cell.after,
+          ),
+        );
+      }
+      return tr;
+    }),
+  );
 }
 
 function mapReportText(report) {
   const lines = [`Updated ${report.matched} injections from ${report.rows} rows.`];
   if (report.unmatched_rows.length) {
-    lines.push(`No injection for: ${report.unmatched_rows.join(", ")}.`);
+    lines.push(`Skipped, no injection for: ${report.unmatched_rows.join(", ")}.`);
   }
   if (report.not_in_file.length) {
     lines.push(`${report.not_in_file.length} injections are not in the file and keep their values.`);
   }
-  if (report.roles_read_as_sample.length) {
-    lines.push(`Role values read as sample: ${report.roles_read_as_sample.join(", ")}.`);
+  if (report.unknown_roles.length) {
+    lines.push(`Unknown role ${report.unknown_roles.join(", ")} kept the current role.`);
   }
   const peakColumns = Object.keys(report.peak_columns || {});
   if (peakColumns.length) lines.push(`Levels of ${peakColumns.join(", ")} came from their own columns.`);
@@ -3795,7 +3971,8 @@ $("#map-cancel").addEventListener("click", () => {
 });
 $("#map-apply").addEventListener("click", async (event) => {
   await run(async () => {
-    const res = await api("POST", "/api/map-apply", { text: mapState.text, mapping: currentMapping() });
+    const anyway = Boolean(mapState.check?.needs_confirm);
+    const res = await api("POST", "/api/map-apply", { text: mapState.text, mapping: currentMapping(), anyway });
     $("#map-panel").hidden = true;
     const back = res.snapshot.undo ? " Undo last change puts the table back as it was." : "";
     $("#map-report").textContent = `${mapReportText(res.report)}${back}`;

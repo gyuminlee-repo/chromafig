@@ -112,18 +112,31 @@ class Plan(unittest.TestCase):
                 "concentration": 1.0,
             },
         )
+        # "culture" is not a role: the injection keeps its current role instead of becoming
+        # a sample that would silently enter the condition statistics.
         self.assertEqual(
             updates["007-P1-B1-R1.D"],
             {
                 "sample_name": "Culture A r1",
                 "condition": "mid-exponential 0.0",
-                "role": "sample",
                 "concentration": None,
             },
         )
         self.assertEqual(report["matched"], 3)
-        self.assertEqual(report["roles_read_as_sample"], ["culture"])
+        self.assertEqual(report["unknown_roles"], ["culture"])
         self.assertEqual(report["unmatched_rows"], [])
+        self.assertEqual(
+            report["fields"], ["sample_name", "condition", "role", "concentration"]
+        )
+        self.assertEqual(
+            report["row_targets"][2],
+            {
+                "row": 4,
+                "key": "007",
+                "injection_id": "007-P1-B1-R1.D",
+                "unknown_role": "culture",
+            },
+        )
 
     def test_key_by_name_vial_and_unmatched(self) -> None:
         columns, rows = read_table("id,name\n002-P1-A2-S2,two\nP1-B1,seven\n099,none\n")
@@ -133,6 +146,15 @@ class Plan(unittest.TestCase):
         self.assertEqual(set(updates), {"002-P1-A2-S2.D", "007-P1-B1-R1.D"})
         self.assertEqual(report["unmatched_rows"], ["099"])
         self.assertEqual(report["not_in_file"], ["001-P1-A1-S1.D"])
+        # The preview lists the unmatched row in file order with no injection.
+        self.assertEqual(
+            [(t["row"], t["key"], t["injection_id"]) for t in report["row_targets"]],
+            [
+                (2, "002-P1-A2-S2", "002-P1-A2-S2.D"),
+                (3, "P1-B1", "007-P1-B1-R1.D"),
+                (4, "099", None),
+            ],
+        )
 
     def test_key_by_original_sample_name(self) -> None:
         names = {

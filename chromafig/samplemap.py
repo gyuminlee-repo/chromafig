@@ -245,7 +245,12 @@ def plan(
 
     고른 열은 그 대상을 값으로 바꾼다. 이름·조건·농도는 빈 칸이면 비운다. 낡은 이름표를
     바로잡는 것이 목적이라 빈 칸에 옛 값을 남기면 안 된다. role 과 include 는 값이 꼭 있어야 하는
-    칸이라 빈 칸이면 현재 값을 둔다.
+    칸이라 빈 칸이면 현재 값을 둔다. 알 수 없는 role 값(QC 등)도 현재 값을 둔다. sample 로 읽으면
+    그 주입이 조건 통계에 몰래 들어간다.
+
+    맞는 주입이 없는 행과 알 수 없는 role 값은 거부하지 않고 보고의 unmatched_rows, unknown_roles
+    에 담는다. 적용할지는 호출한 쪽이 사용자에게 묻는다. row_targets 는 대응표의 행마다
+    (행 번호, key 값, 맞은 주입 또는 None, 알 수 없는 role 값 또는 None)을 담아 미리보기에 쓴다.
     """
     key = mapping.get("key")
     if key not in columns:
@@ -277,12 +282,20 @@ def plan(
     updates: dict[str, dict] = {}
     source_row: dict[str, int] = {}
     unmatched: list[str] = []
-    as_sample: set[str] = set()
+    unknown_roles: set[str] = set()
+    row_targets: list[dict] = []
     for n, row in enumerate(rows, start=2):
         where = f"Row {n} ({key}={row[key]!r})"
         if row[key] == "":
             raise MapError(f"Row {n}: the {key} cell is empty.")
         hits = _match(row[key], ids, vials, names or {})
+        target_row = {
+            "row": n,
+            "key": row[key],
+            "injection_id": None,
+            "unknown_role": None,
+        }
+        row_targets.append(target_row)
         if not hits:
             unmatched.append(row[key])
             continue
@@ -298,6 +311,7 @@ def plan(
                 f"{where} and row {source_row[target]} both point at {target}."
             )
         source_row[target] = n
+        target_row["injection_id"] = target
         update: dict = {}
         for field, cols in joined.items():
             update[field] = " ".join(row[c] for c in cols if row[c])
@@ -305,9 +319,10 @@ def plan(
             raw = row[single["role"]]
             role = ROLE_ALIASES.get(raw.lower())
             if role is None:
-                role = "sample"
-                as_sample.add(raw)
-            update["role"] = role
+                unknown_roles.add(raw)
+                target_row["unknown_role"] = raw
+            else:
+                update["role"] = role
         if "concentration" in single:
             update["concentration"] = _number(row[single["concentration"]], where)
         if "include" in single:
@@ -333,7 +348,9 @@ def plan(
         "rows": len(rows),
         "unmatched_rows": unmatched,
         "not_in_file": [i for i in ids if i not in updates],
-        "roles_read_as_sample": sorted(as_sample),
+        "unknown_roles": sorted(unknown_roles),
+        "fields": [*joined, *single],
+        "row_targets": row_targets,
         "peak_columns": by_peak,
         "unknown_peak_columns": other_peaks,
     }

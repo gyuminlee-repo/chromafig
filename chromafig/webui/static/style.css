@@ -570,6 +570,31 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
   margin-bottom: var(--space-3);
 }
 .map__actions { display: flex; justify-content: flex-end; gap: var(--space-3); margin-top: var(--space-3); }
+.map__problem, .map__confirm { margin: 0 0 var(--space-3); }
+.map__confirm-line { margin: 0; }
+.map__summary { margin: 0 0 var(--space-2); }
+/* Every row of the file is listed; the panel scrolls instead of growing past the screen. */
+.map__preview { max-height: 22rem; overflow: auto; }
+.grid tbody td.map__cell--changed { background: var(--color-warn-soft); font-weight: var(--weight-semibold); }
+.grid tbody td.map__cell--warn { color: var(--color-warn); font-weight: var(--weight-semibold); }
+.grid tbody tr.map__row--unmatched td { color: var(--color-ink-muted); }
+.grid tbody tr.map__row--unmatched td.map__cell--warn { color: var(--color-warn); }
+.btn--warn { border-color: var(--color-warn); }
+.chip-pick__list { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.chip-pick__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1, 0.25rem);
+  padding: 0 0 0 var(--space-2);
+  border: 1px solid var(--color-accent);
+  border-radius: 999px;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.chip-pick__order { color: var(--color-accent); font-weight: var(--weight-bold); }
+.chip-pick__remove { border: 0; background: none; cursor: pointer; color: var(--color-ink-muted); padding: 0 var(--space-2); font-size: var(--text-sm, 0.875rem); }
+.chip-pick__remove:hover { color: var(--color-error); }
+.map__fields .chip-pick__add { width: auto; min-width: 0; flex: 1 1 8rem; }
 .signal__empty { margin: 0; padding: var(--space-6) var(--space-4); text-align: center; }
 .signal__note { margin: 0 0 var(--space-3); color: var(--color-ink-muted); font-size: var(--text-xs); }
 .signal__note--warn {

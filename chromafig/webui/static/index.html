@@ -77,10 +77,13 @@
           <div class="panel__head">
             <h3 class="panel__title">Sample map <span class="panel__sub" id="map-name"></span></h3>
           </div>
-          <p class="signal__note">Each row names one injection by its .D name, its sequence number or its vial. A chosen column replaces the value; an empty name, condition or concentration cell clears it, and an empty role or include cell keeps the current value. Columns left unchanged are not touched. If any row has a problem nothing is changed.</p>
+          <p class="signal__note">Each row names one injection by its .D name, its sequence number, its vial or its sample name in the sequence. A chosen column replaces the value; an empty name, condition or concentration cell clears it, and an empty role or include cell keeps the current value. A role other than sample, standard or blank (for example QC) also keeps the current role. Columns left unchanged are not touched. The preview below shows every row before anything changes. A row that matches no injection, or an unknown role, has to be confirmed with Apply anyway; any other problem stops the import and nothing is changed.</p>
           <div class="map__fields" id="map-fields"></div>
-          <div class="table-wrap table-wrap--panel">
-            <table class="grid grid--compact" id="map-head"><thead></thead><tbody></tbody></table>
+          <p class="alert alert--error map__problem" id="map-problem" role="alert" hidden></p>
+          <div class="alert alert--warn map__confirm" id="map-confirm" role="status" hidden></div>
+          <p class="hint map__summary" id="map-summary" aria-live="polite"></p>
+          <div class="table-wrap table-wrap--panel map__preview">
+            <table class="grid grid--compact" id="map-check"><thead></thead><tbody></tbody></table>
           </div>
           <div class="map__actions">
             <button type="button" class="btn" id="map-cancel">Cancel</button>

@@ -1095,18 +1095,85 @@ class AppState:
         )
 
     def map_preview(self, text: object) -> dict:
-        """대응표의 열 이름, 행 수, 앞 세 행과 추정한 열 선택."""
+        """대응표의 열 이름, 행 수와 추정한 열 선택. 행마다의 효과는 map_check 가 보인다."""
         self.require_open()
         columns, rows = self._map_table(text)
         return {
             "columns": columns,
             "rows": len(rows),
-            "head": rows[:3],
             "guess": samplemap.guess_mapping(columns),
         }
 
-    def map_apply(self, text: object, mapping: object) -> dict:
-        """대응표를 편집 값에 적용한다. 문제가 있으면 아무것도 바꾸지 않는다."""
+    def map_check(self, text: object, mapping: object) -> dict:
+        """고른 열로 적용하면 어떻게 되는지 바꾸지 않고 보인다. 대응표 행마다 맞은 주입과
+        칸마다 지금 값과 적용 뒤 값을 글로 내고 확인이 필요한지(needs_confirm)를 알린다."""
+        updates, report = self._map_plan(text, mapping)
+        mapped = set(report["peak_columns"])
+        fields = report["fields"] + [
+            samplemap.PEAK_PREFIX + p for p in report["peak_columns"]
+        ]
+        rows = []
+        for target in report["row_targets"]:
+            injection_id = target["injection_id"]
+            cells = {}
+            if injection_id is not None:
+                record = self.edits[injection_id]
+                update = updates[injection_id]
+                for field in fields:
+                    if field.startswith(samplemap.PEAK_PREFIX):
+                        peak = field[len(samplemap.PEAK_PREFIX) :]
+                        own = record.peak_concentrations
+                        after = {k: v for k, v in own.items() if k not in mapped}
+                        after |= update.get("peak_concentrations", {})
+                        before_text = _map_level(own, peak)
+                        after_text = _map_level(after, peak)
+                    else:
+                        value = getattr(record, field)
+                        before_text = _map_text(value)
+                        after_text = _map_text(update.get(field, value))
+                    cells[field] = {"before": before_text, "after": after_text}
+            rows.append({**target, "cells": cells})
+        return {
+            "fields": fields,
+            "rows": rows,
+            "report": {k: v for k, v in report.items() if k != "row_targets"},
+            "needs_confirm": bool(report["unmatched_rows"] or report["unknown_roles"]),
+        }
+
+    def map_apply(self, text: object, mapping: object, anyway: bool = False) -> dict:
+        """대응표를 편집 값에 적용한다. 문제가 있으면 아무것도 바꾸지 않는다. 주입에 맞지 않는
+        행이나 알 수 없는 role 값이 있으면 anyway 가 참일 때만 나머지 행을 적용한다."""
+        updates, report = self._map_plan(text, mapping)
+        if (report["unmatched_rows"] or report["unknown_roles"]) and not anyway:
+            problems = []
+            if report["unmatched_rows"]:
+                problems.append(
+                    f"no injection for {', '.join(report['unmatched_rows'])}"
+                )
+            if report["unknown_roles"]:
+                problems.append(f"unknown role {', '.join(report['unknown_roles'])}")
+            raise ApiError(
+                f"Nothing was changed: {'; '.join(problems)}. "
+                "Fix the file, or choose Apply anyway to apply the other rows "
+                "and keep the current role where it is unknown."
+            )
+        mapped = set(report["peak_columns"])
+        for injection_id, update in updates.items():
+            record = self.edits[injection_id]
+            for field, value in update.items():
+                if field == "peak_concentrations":
+                    # A peak column replaces that peak's levels; a blank cell drops one.
+                    own = {
+                        k: v
+                        for k, v in record.peak_concentrations.items()
+                        if k not in mapped
+                    }
+                    record.peak_concentrations = own | value
+                else:
+                    setattr(record, field, value)
+        return {k: v for k, v in report.items() if k != "row_targets"}
+
+    def _map_plan(self, text: object, mapping: object) -> tuple[dict, dict]:
         self.require_open()
         if not isinstance(mapping, dict):
             raise ApiError("mapping must be an object.")
@@ -1127,21 +1194,7 @@ class AppState:
             )
         except samplemap.MapError as exc:
             raise ApiError(str(exc)) from exc
-        mapped = set(report["peak_columns"])
-        for injection_id, update in updates.items():
-            record = self.edits[injection_id]
-            for field, value in update.items():
-                if field == "peak_concentrations":
-                    # A peak column replaces that peak's levels; a blank cell drops one.
-                    own = {
-                        k: v
-                        for k, v in record.peak_concentrations.items()
-                        if k not in mapped
-                    }
-                    record.peak_concentrations = own | value
-                else:
-                    setattr(record, field, value)
-        return report
+        return updates, report
 
     def map_export(self, output_dir: object, overwrite: bool) -> str:
         """Write the table as it is now to <output>/sample_map.csv. Importing that file
@@ -2125,6 +2178,25 @@ def _drop_unassigned(rows: list[dict]) -> list[dict]:
     return [r for r in rows if r["condition"]]
 
 
+def _map_text(value: object) -> str:
+    """A sample map preview cell: empty for no value, yes/no for include, 2.5 for 2.5."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:g}"
+    return str(value)
+
+
+def _map_level(levels: dict, peak: str) -> str:
+    """One peak's own level in the preview: empty when it uses Conc., '-' for no level."""
+    if peak not in levels:
+        return ""
+    value = levels[peak]
+    return samplemap.NO_LEVEL if value is None else _map_text(float(value))
+
+
 def _check_overwrite(planned: list[Path], out: Path, overwrite: bool) -> None:
     existing = [str(p) for p in planned if p.exists()]
     if existing and not overwrite:
@@ -2603,9 +2675,18 @@ class Handler(BaseHTTPRequestHandler):
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/map-preview":
                         self._json(HTTPStatus.OK, state.map_preview(body.get("text")))
+                    elif url.path == "/api/map-check":
+                        self._json(
+                            HTTPStatus.OK,
+                            state.map_check(body.get("text"), body.get("mapping")),
+                        )
                     elif url.path == "/api/map-apply":
                         before = state.copy_edits()
-                        report = state.map_apply(body.get("text"), body.get("mapping"))
+                        report = state.map_apply(
+                            body.get("text"),
+                            body.get("mapping"),
+                            bool(body.get("anyway")),
+                        )
                         state.remember("Sample map", before)
                         self._json(
                             HTTPStatus.OK,
