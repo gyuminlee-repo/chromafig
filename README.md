@@ -103,6 +103,12 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    visibility of each condition, and Width sets the final width of saved figures (see
    Figure conditions and width below).
 5. Review the live Results tables for peaks, condition summaries and calibrated concentrations. Filter rows, sort columns or copy a table into Excel or Prism without saving files.
+   Untick Include on a Peaks row to leave an injection out, the same switch as in
+   step 02; Summary counts it in `n_excluded`. Summary rows whose CV is above 20 % or
+   whose replicates hold a Grubbs outlier (two-sided, alpha 0.05, three or more
+   values) are highlighted with the reason, and the Peaks row of the outlier is highlighted
+   too. These are suggestions only: nothing is excluded until you untick it. With
+   Statistics on, a stats tab per peak lists every tested pair.
 6. Save the figures, CSV tables and session when the review is finished.
 
 Edits are stored in a session file. The original ChemStation files are only read,
@@ -113,7 +119,8 @@ sequence, so two sequences of one project never overwrite the files of the other
 folder you last saved a sequence to is remembered for that sequence. When you open a
 sequence again, chromafig looks for its saved `chromafig.json` and offers to restore
 the names, conditions, roles, concentrations, include flags, colours, peak windows,
-calibration choices, error bar choice, figure condition list and figure width; it warns when an input file changed since the save. Open session
+calibration choices, error bar choice, figure condition list, figure width and
+statistics settings; it warns when an input file changed since the save. Open session
 file (or Load on an output folder) does the same for a session saved elsewhere.
 Clicking the open sequence again only scrolls to its table, and Load on the same
 folder asks before it throws edits away.
@@ -181,6 +188,22 @@ that reaches half height only at the edge of the peak window.
   width in the journal layout is not scaled. Long labels wrap to the width of their bar
   instead of widening the figure. Auto (fit content) sizes each figure to its content.
 
+## Statistics
+
+The Statistics box under the Conditions list tests the conditions drawn in the
+Quantification and Concentration figures and draws brackets over the bars. It is off
+until you tick Test and mark significance.
+
+- Test: Welch t-test (unequal variances, uncorrected for multiple pairs) or one-way
+  ANOVA followed by Dunnett against the reference or Tukey HSD over all pairs (scipy).
+- Compare: each condition against a reference (the first condition in figure order
+  unless you pick one) or all pairs.
+- The test uses the values the figure draws: detected areas of included samples in the
+  Quantification figure, calibrated concentrations in the Concentration figure. Hidden
+  conditions and conditions with fewer than two values are not tested.
+- Marks: stars (`*` p < 0.05, `**` < 0.01, `***` < 0.001, `****` < 0.0001) or
+  p values. Only pairs with p < 0.05 get a bracket unless Show ns pairs is ticked.
+
 ## Output files
 
 For each peak definition `<peak>`:
@@ -194,17 +217,21 @@ For each peak definition `<peak>`:
 | `<peak>_concentration_summary.csv` | One row per condition: samples, how many have a concentration, how many lie outside the standard range or below the LOQ, mean, SD, SEM and CV of the concentration, with the unit, model, weight, LOQ and fit status (only when the peak has a calibration) |
 | `<peak>_calibration.csv` | One row per standard: concentration, area, whether it was used, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ) |
 | `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, a flag for areas outside the standard range, below 0 or not detected, and the fit status and warnings of the calibration |
+| `<peak>_stats.csv` | One row per tested pair of conditions on the area: method, n and mean of each group, test statistic, p value and mark, and the ANOVA F and p (only with Statistics on) |
+| `<peak>_concentration_stats.csv` | The same on the calibrated concentration (only with Statistics on and a calibration) |
 
 Once per run:
 
 | File | Content |
 |---|---|
 | `peaks.csv` | One row per injection and peak definition, including injections that were excluded or had no peak in the window |
-| `summary.csv` | One row per condition and peak definition: counts, mean, SD, SEM and CV of the area |
+| `summary.csv` | One row per condition and peak definition: counts (including `n_excluded`, the injections you left out), mean, SD, SEM and CV of the area, and a `suggestion` when the CV is above 20 % or Grubbs finds a possible outlier |
 | `chromafig.json` | Session: edits, peak definitions, chosen peaks and settings |
 
 With `P` peak definitions a save writes `4P` figure files and 2 CSV files, plus four
-figure files and three CSV files for each peak that has a calibration. CSV files
+figure files and three CSV files for each peak that has a calibration. With
+Statistics on, each peak adds `<peak>_stats.csv`, and a calibrated peak also
+`<peak>_concentration_stats.csv`. CSV files
 are UTF-8 with BOM so that Excel opens non-ASCII sample names correctly. SVG text is
 kept as text, not converted to paths, so it stays editable.
 
@@ -257,8 +284,7 @@ opening the folder.
   the AIA export. chromafig does not re-integrate the signal or recompute areas.
 - Version 1 supports a single detection wavelength per sequence. A sequence whose
   injections use different wavelengths is rejected.
-- Significance testing and a command line interface for batch use are planned for a
-  later version.
+- A command line interface for batch use is planned for a later version.
 
 ## Development
 

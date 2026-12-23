@@ -158,6 +158,7 @@ function render(snap) {
   renderTable(snap);
   renderDefinitions(snap.definitions);
   renderFigureOptions(snap);
+  renderStatistics(snap);
   renderViewer(snap.definitions);
   renderSignal();
   scheduleResults();
@@ -169,7 +170,7 @@ function resultRaw(value) {
 
 function resultNumericColumn(column) {
   return (
-    /^(n_|.*_area$|.*_percent$|.*_min$|.*concentration|.*error|.*back_calculated|^r2$|^lod$|^loq$|^slope$|^intercept$|^a$|^b$|^n$|^replicate$|^wavelength$|^height$|^width$|^symmetry$)/i.test(
+    /^(n_|.*_area$|.*_percent$|.*_min$|.*concentration|.*error|.*back_calculated|^p_value$|^statistic$|^mean_|^anova_|^r2$|^lod$|^loq$|^slope$|^intercept$|^a$|^b$|^n$|^replicate$|^wavelength$|^height$|^width$|^symmetry$)/i.test(
       column,
     )
   );
@@ -201,7 +202,33 @@ function resultTables(data) {
   for (const [peak, table] of Object.entries(data.concentration_summary || {})) {
     tables.push({ id: `concentration-summary:${peak}`, label: `${peak} by condition`, table });
   }
+  for (const [peak, table] of Object.entries(data.statistics || {})) {
+    tables.push({ id: `statistics:${peak}`, label: `${peak} stats`, table });
+  }
+  for (const [peak, table] of Object.entries(data.concentration_statistics || {})) {
+    tables.push({ id: `concentration-statistics:${peak}`, label: `${peak} concentration stats`, table });
+  }
   return tables;
+}
+
+/* Rows worth a second look: summary rows with a suggestion (CV above 20 % or a Grubbs
+   outlier) and the Peaks rows of those outliers. Nothing is excluded until the user
+   unticks Include. */
+function resultRowFlag(entry, row, outliers) {
+  const at = (column) => entry.table.columns.indexOf(column);
+  if (entry.id === "summary") return row[at("suggestion")] || "";
+  if (entry.id !== "peaks") return "";
+  const key = `${row[at("injection_id")]}|${row[at("peak_name")]}`;
+  return outliers.has(key) ? "Possible outlier (Grubbs, alpha 0.05). Untick Include to leave it out." : "";
+}
+
+function renderResultFlags(data) {
+  const box = $("#results-flags");
+  const flagged = (data?.summary?.rows || []).filter((row) => row[data.summary.columns.indexOf("suggestion")]);
+  box.hidden = flagged.length === 0;
+  box.textContent = flagged.length
+    ? `${plural(flagged.length, "summary row")} flagged (high CV or a possible outlier), highlighted in Summary and Peaks. These are suggestions only: untick Include on a Peaks row to leave an injection out.`
+    : "";
 }
 
 function resultTableView(table) {
@@ -249,6 +276,7 @@ function renderResults(data) {
   const filter = $("#results-filter");
   const copy = $("#results-copy");
   renderPrismControls(hasDefinitions && Boolean(data));
+  renderResultFlags(hasDefinitions ? data : null);
   if (!hasDefinitions || !data) {
     $("#results-tabs").replaceChildren();
     wrap.hidden = true;
@@ -288,6 +316,8 @@ function renderResults(data) {
   );
   const table = active.table;
   const rows = resultTableView(table).rows;
+  const outliers = new Set((data.outliers || []).map((o) => `${o.injection_id}|${o.peak_name}`));
+  const injectionAt = table.columns.indexOf("injection_id");
   const header = el(
     "tr",
     {},
@@ -319,20 +349,39 @@ function renderResults(data) {
   );
   $("#results-table thead").replaceChildren(header);
   $("#results-table tbody").replaceChildren(
-    ...rows.map((row) =>
-      el(
+    ...rows.map((row) => {
+      const flag = resultRowFlag(active, row, outliers);
+      return el(
         "tr",
-        { className: resultRowExcluded(table, row) ? "is-excluded" : "" },
+        {
+          className: [resultRowExcluded(table, row) ? "is-excluded" : "", flag ? "is-flagged" : ""].join(" ").trim(),
+          title: flag,
+        },
         ...row.map((value, index) => {
           const column = table.columns[index];
+          // Include on the Peaks tab is the same switch as Include in step 02.
+          if (active.id === "peaks" && column === "include" && injectionAt >= 0) {
+            const id = row[injectionAt];
+            return el(
+              "td",
+              { className: "cell-include" },
+              el("input", {
+                type: "checkbox",
+                checked: value === true,
+                "aria-label": `Include ${id}`,
+                title: "Untick to leave this injection out of the summary, figures and statistics",
+                onchange: (event) => sendEdit(id, "include", event.target.checked),
+              }),
+            );
+          }
           return el(
             "td",
             { className: resultNumericColumn(column) ? "num" : "" },
             formatResultValue(column, value),
           );
         }),
-      ),
-    ),
+      );
+    }),
   );
   wrap.hidden = false;
   filter.disabled = false;
@@ -914,6 +963,49 @@ $("#fig-custom").addEventListener("change", (event) =>
   postFigureOptions({ size: "custom", custom_mm: Number(event.target.value) }),
 );
 $("#cond-show-n").addEventListener("change", (event) => postFigureOptions({ show_n: event.target.checked }));
+
+const STAT_METHODS = {
+  "welch reference": "Welch t-test of each condition against the reference, uncorrected.",
+  "welch all": "Welch t-test of every pair, uncorrected.",
+  "anova reference": "One-way ANOVA, then Dunnett against the reference.",
+  "anova all": "One-way ANOVA, then Tukey HSD over every pair.",
+};
+
+async function postStatistics(body) {
+  await run(async () => render(await api("POST", "/api/statistics", body)));
+}
+
+/* Significance test of the Quantification and Concentration figures. The test uses the
+   points the figure draws; the Results tab shows the table and Save writes <peak>_stats.csv. */
+function renderStatistics(snap) {
+  const options = snap.statistics;
+  const shown = snap.figure_conditions.filter((c) => !c.hidden);
+  const reference = $("#stat-reference");
+  reference.replaceChildren(
+    el("option", { value: "" }, shown.length ? `First (${shown[0].label || shown[0].condition})` : "First condition"),
+    ...shown.map((c) => el("option", { value: c.condition }, c.label || c.condition)),
+  );
+  reference.value = shown.some((c) => c.condition === options.reference) ? options.reference : "";
+  $("#stat-enabled").checked = options.enabled;
+  $("#stat-test").value = options.test;
+  $("#stat-comparison").value = options.comparison;
+  $("#stat-marks").value = options.marks;
+  $("#stat-show-ns").checked = options.show_ns;
+  $("#stat-reference-field").hidden = options.comparison !== "reference";
+  for (const id of ["#stat-test", "#stat-comparison", "#stat-reference", "#stat-marks", "#stat-show-ns"]) {
+    $(id).disabled = !options.enabled;
+  }
+  $("#stat-note").textContent = options.enabled
+    ? `${STAT_METHODS[`${options.test} ${options.comparison}`]} Conditions with fewer than two values are not tested. ${options.show_ns ? "Every tested pair" : "Only pairs with p < 0.05"} get a bracket; see the stats tab in step 05 for every p value.`
+    : "Off: figures have no significance marks.";
+}
+
+$("#stat-enabled").addEventListener("change", (event) => postStatistics({ enabled: event.target.checked }));
+$("#stat-test").addEventListener("change", (event) => postStatistics({ test: event.target.value }));
+$("#stat-comparison").addEventListener("change", (event) => postStatistics({ comparison: event.target.value }));
+$("#stat-reference").addEventListener("change", (event) => postStatistics({ reference: event.target.value }));
+$("#stat-marks").addEventListener("change", (event) => postStatistics({ marks: event.target.value }));
+$("#stat-show-ns").addEventListener("change", (event) => postStatistics({ show_ns: event.target.checked }));
 
 /* The Concentration figure needs a fit of the previewed peak; without one it falls back to
    the area figure. */

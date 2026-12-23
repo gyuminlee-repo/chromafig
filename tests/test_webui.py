@@ -832,8 +832,17 @@ class ResultsApiTest(ServerCase):
         result = self.call("GET", "/api/results")
         self.assertEqual(
             set(result),
-            {"peaks", "summary", "concentrations", "concentration_summary"},
+            {
+                "peaks",
+                "summary",
+                "concentrations",
+                "concentration_summary",
+                "outliers",
+                "statistics",
+                "concentration_statistics",
+            },
         )
+        self.assertEqual(result["statistics"], {})
         self.assertEqual(result["concentrations"], {})
         self.assertEqual(result["concentration_summary"], {})
         for table in (result["peaks"], result["summary"]):

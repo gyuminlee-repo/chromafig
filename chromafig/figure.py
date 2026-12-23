@@ -363,10 +363,12 @@ def _condition_bars(
             alpha=0.6,
             zorder=1,
         )
+    tops = [0.0] * len(entries)
     for i, e in drawn:
         spread = e["sd"] if error == "sd" else e["sem"]
         if spread is not None and error == "ci95":
             spread *= float(stats.t.ppf(0.975, e["n"] - 1))
+        tops[i] = e["mean"] + (spread or 0.0)
         if spread is not None:
             ax.errorbar(
                 i,
@@ -386,6 +388,10 @@ def _condition_bars(
             np.linspace(-0.12, 0.12, len(values)) if len(values) > 1 else np.zeros(1)
         )
         xs = position[condition] + offsets
+        if values:
+            tops[position[condition]] = max(
+                tops[position[condition]], *(v for v, _ in values)
+            )
         for hollow in (False, True):
             pick = [j for j, (_, h) in enumerate(values) if h is hollow]
             if not pick:
@@ -435,6 +441,7 @@ def _condition_bars(
         ax.set_xticklabels(ticks)
     ax.set_xlim(-0.6, max(len(entries) - 0.4, 0.6))
     ax.set_ylim(bottom=0)
+    _draw_brackets(ax, position, tops, options.get("brackets") or ())
     ax.set_ylabel(y_label)
     # A paper figure has to say what its error bars are.
     ax.text(
@@ -447,6 +454,38 @@ def _condition_bars(
         fontsize="small",
     )
     return fig, ax
+
+
+def _draw_brackets(
+    ax: Axes, position: dict[str, int], tops: list[float], brackets: Sequence[dict]
+) -> None:
+    """Significance brackets over the bars, the shortest pairs lowest. Each bracket holds a,
+    b (conditions) and text; pairs with a condition that is not drawn are skipped."""
+    pairs = []
+    for b in brackets:
+        if b["a"] in position and b["b"] in position and b["a"] != b["b"]:
+            lo, hi = sorted((position[b["a"]], position[b["b"]]))
+            pairs.append(((lo, hi), b["text"]))
+    if not pairs:
+        return
+    pairs.sort(key=lambda p: (p[0][1] - p[0][0], p[0][0]))
+    step = 0.09 * (max(tops) or 1.0)
+    level = list(tops)
+    for (lo, hi), text in pairs:
+        y = max(level[lo : hi + 1]) + step * 0.5
+        ax.plot(
+            [lo, lo, hi, hi],
+            [y - step * 0.2, y, y, y - step * 0.2],
+            color="k",
+            lw=0.8,
+            zorder=4,
+        )
+        # An asterisk is drawn small and high in most fonts; stars get a larger size.
+        size = "large" if set(text) == {"*"} else "small"
+        ax.text((lo + hi) / 2, y, text, ha="center", va="bottom", fontsize=size)
+        for k in range(lo, hi + 1):
+            level[k] = y + step
+    ax.set_ylim(0, max(level) + step * 0.3)
 
 
 def quant_bar(
@@ -465,6 +504,7 @@ def quant_bar(
     conditions of standards or blanks; their bars are grey. options['labels'] and
     options['colors'] give a condition its display name and colour; options['show_n']
     False leaves the n line out of the labels; options['width_mm'] fixes the final width.
+    options['brackets'] lists significance brackets as a, b (conditions) and text.
     """
     options = options or {}
     rows = [r for r in summary_rows if r["peak_name"] == peak_name and r["condition"]]
@@ -545,7 +585,11 @@ def concentration_bar(
             fontsize="small",
         )
         values = [v for vs in points.values() for v, _ in vs]
-        ax.set_ylim(0, max([loq, *values]) * 1.12)
+        top = max([loq, *values]) * 1.12
+        # Brackets have already raised the top; the LOQ line must not cut them off.
+        if options.get("brackets"):
+            top = max(top, ax.get_ylim()[1])
+        ax.set_ylim(0, top)
     if any(h for vs in points.values() for _, h in vs):
         ax.text(
             0.0,

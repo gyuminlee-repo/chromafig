@@ -319,6 +319,39 @@
               <label class="toggle"><input type="checkbox" id="cond-show-n"> Show n under labels</label>
               <ol class="conds__list" id="cond-list"></ol>
               <p class="hint conds__hint" id="fig-size-note"></p>
+              <div class="stats" id="stats" role="group" aria-labelledby="h-stats">
+                <h3 class="conds__title" id="h-stats">Statistics</h3>
+                <label class="toggle"><input type="checkbox" id="stat-enabled"> Test and mark significance</label>
+                <div class="stats__fields">
+                  <label class="field">
+                    <span class="field__label">Test</span>
+                    <select id="stat-test" class="input">
+                      <option value="welch">Welch t-test</option>
+                      <option value="anova">One-way ANOVA + post hoc</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span class="field__label">Compare</span>
+                    <select id="stat-comparison" class="input">
+                      <option value="reference">Each vs reference</option>
+                      <option value="all">All pairs</option>
+                    </select>
+                  </label>
+                  <label class="field" id="stat-reference-field">
+                    <span class="field__label">Reference</span>
+                    <select id="stat-reference" class="input"></select>
+                  </label>
+                  <label class="field">
+                    <span class="field__label">Marks</span>
+                    <select id="stat-marks" class="input">
+                      <option value="stars">Stars (* p &lt; 0.05)</option>
+                      <option value="p">p values</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="toggle"><input type="checkbox" id="stat-show-ns"> Show ns pairs</label>
+                <p class="hint conds__hint" id="stat-note"></p>
+              </div>
             </aside>
           </div>
         </div>
@@ -410,6 +443,7 @@
                     title="Copy the areas of the chosen peak with one column per condition, for a Prism Column table. Only included injections with the peak detected are copied.">Copy for Prism</button>
           </div>
           <p class="hint results__note" id="prism-note" aria-live="polite" hidden></p>
+          <p class="results__flags" id="results-flags" aria-live="polite" hidden></p>
           <div class="table-wrap table-wrap--panel results__table-wrap" id="results-table-wrap">
             <table class="grid grid--compact" id="results-table">
               <thead></thead>

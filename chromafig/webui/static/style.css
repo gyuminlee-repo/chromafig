@@ -595,6 +595,19 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
   max-height: var(--height-table);
 }
 .results__note { margin: 0 0 var(--space-3); }
+.results__flags {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-warn-soft);
+  color: var(--color-warn);
+  font-size: var(--text-sm);
+  border-radius: var(--radius-sm);
+}
+.grid tr.is-flagged td { background: var(--color-warn-soft); }
+.grid tr.is-flagged td:first-child { box-shadow: inset 3px 0 0 var(--color-warn); }
+.stats { margin-top: var(--space-4); padding-top: var(--space-3); border-top: var(--border-hair) solid var(--color-rule); display: flex; flex-direction: column; gap: var(--space-2); }
+.stats__fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+.stats__fields .field[hidden] { display: none; }
 .results__table-wrap .grid {
   min-width: max-content;
 }

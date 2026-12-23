@@ -61,6 +61,7 @@ from chromafig import (
     samplemap,
     session,
     spectra,
+    stats,
 )
 from chromafig.models import Injection, PeakDefinition, PeakHit
 
@@ -141,6 +142,8 @@ class AppState:
         # Error bar of the quantification figure: one of figure.ERROR_BARS.
         self.error_bar = "sd"
         self.figure_options = _default_figure_options()
+        # Significance test and brackets of the quantification figures.
+        self.statistics = _default_statistics()
         # A saved session that matches the open sequence and has not been restored yet.
         self.session_offer: dict | None = None
         # What the last restore applied, shown once on the page.
@@ -272,13 +275,17 @@ class AppState:
     def edit_count(self) -> int:
         """Edits that a reload would lose: changed fields, peaks, calibrations, unit and
         figure options."""
-        return _count_edits(
-            self.injections,
-            self.edits,
-            len(self.definitions),
-            len(self.calibrations),
-            self.concentration_unit,
-        ) + _figure_option_edits(self.figure_options)
+        return (
+            _count_edits(
+                self.injections,
+                self.edits,
+                len(self.definitions),
+                len(self.calibrations),
+                self.concentration_unit,
+            )
+            + _figure_option_edits(self.figure_options)
+            + _statistics_edits(self.statistics)
+        )
 
     def _find_session(self, seq_dir: str) -> dict | None:
         """The newest saved session for seq_dir in its remembered or default output
@@ -321,13 +328,17 @@ class AppState:
                     if field.name in rec:
                         setattr(base, field.name, rec[field.name])
             records[inj.injection_id] = base
-        return _count_edits(
-            self.injections,
-            records,
-            len(data.get("peak_definitions") or []),
-            len(data.get("calibration") or {}),
-            data.get("concentration_unit") or "",
-        ) + _figure_option_edits(data.get("figure") or {})
+        return (
+            _count_edits(
+                self.injections,
+                records,
+                len(data.get("peak_definitions") or []),
+                len(data.get("calibration") or {}),
+                data.get("concentration_unit") or "",
+            )
+            + _figure_option_edits(data.get("figure") or {})
+            + _statistics_edits(data.get("statistics") or {})
+        )
 
     def _apply_session(self, path: str, data: dict) -> None:
         """Replace edits, peaks, calibrations, unit and colours with the saved ones.
@@ -338,6 +349,7 @@ class AppState:
             dict(self.calibrations),
             self.concentration_unit,
             copy.deepcopy(self.figure_options),
+            dict(self.statistics),
         )
         unknown: list[str] = []
         try:
@@ -377,6 +389,12 @@ class AppState:
             self.set_figure_options(
                 {k: saved_figure[k] for k in self.figure_options if k in saved_figure}
             )
+            saved_stats = data.get("statistics") or {}
+            self.statistics = _default_statistics()
+            if isinstance(saved_stats, dict):
+                self.set_statistics(
+                    {k: saved_stats[k] for k in self.statistics if k in saved_stats}
+                )
         except ApiError as exc:
             (
                 self.edits,
@@ -384,6 +402,7 @@ class AppState:
                 self.calibrations,
                 self.concentration_unit,
                 self.figure_options,
+                self.statistics,
             ) = before
             raise ApiError(f"Cannot restore {path}: {exc}") from exc
         seq_dir = self.require_open()
@@ -740,6 +759,109 @@ class AppState:
             new["custom_mm"] = width
         self.figure_options = new
 
+    def set_statistics(self, body: object) -> None:
+        """Change the significance test of the quantification figures. Keys left out keep
+        their value; a bad value changes nothing. A reference that is not a drawn condition
+        falls back to the first one when the test runs."""
+        self.require_open()
+        if not isinstance(body, dict):
+            raise ApiError("Statistics options must be a JSON object.")
+        unknown = sorted(set(body) - set(self.statistics))
+        if unknown:
+            raise ApiError(f"Unknown statistics option(s): {', '.join(unknown)}.")
+        new = dict(self.statistics)
+        for key in ("enabled", "show_ns"):
+            if key in body:
+                if not isinstance(body[key], bool):
+                    raise ApiError(f"{key} must be true or false.")
+                new[key] = body[key]
+        for key, allowed in (
+            ("test", stats.TESTS),
+            ("comparison", stats.COMPARISONS),
+            ("marks", stats.MARKS),
+        ):
+            if key in body:
+                if body[key] not in allowed:
+                    raise ApiError(f"{key} must be one of {', '.join(allowed)}.")
+                new[key] = body[key]
+        if "reference" in body:
+            if not isinstance(body["reference"], str):
+                raise ApiError("reference must be a condition.")
+            new["reference"] = body["reference"]
+        self.statistics = new
+
+    def significance(self, groups: dict[str, list[float]]) -> dict:
+        options = self.statistics
+        return stats.compare(
+            groups, options["test"], options["comparison"], options["reference"]
+        )
+
+    def brackets_for(self, groups: dict[str, list[float]]) -> list[dict]:
+        if not self.statistics["enabled"]:
+            return []
+        return stats.brackets(
+            self.significance(groups),
+            self.statistics["marks"],
+            self.statistics["show_ns"],
+        )
+
+    def area_groups(
+        self, views: list[Injection], definition: PeakDefinition
+    ) -> dict[str, list[float]]:
+        """Detected areas of the included samples per condition the figures draw, in
+        figure order. These are the values the significance test compares. A condition
+        takes its place at its first injection, detected or not, as in the figure."""
+        wanted = set(self.figure_set(False)[0])
+        groups: dict[str, list[float]] = {}
+        for hit in peaks.select(views, [definition]):
+            condition = self.edits[hit.injection_id].condition
+            if hit.injection_id not in wanted or not condition:
+                continue
+            values = groups.setdefault(condition, [])
+            if hit.detected and hit.peak is not None:
+                values.append(hit.peak.area)
+        return dict(sorted(groups.items(), key=lambda kv: self.figure_rank(kv[0])))
+
+    def concentration_groups(self, payload: dict) -> dict[str, list[float]]:
+        hidden = set(self.figure_options["hidden"])
+        groups: dict[str, list[float]] = {}
+        for s in payload["samples"]:
+            if not s["condition"] or s["condition"] in hidden:
+                continue
+            values = groups.setdefault(s["condition"], [])
+            if s.get("concentration") is not None:
+                values.append(s["concentration"])
+        return dict(sorted(groups.items(), key=lambda kv: self.figure_rank(kv[0])))
+
+    def statistics_tables(self) -> tuple[dict[str, dict], dict[str, dict]]:
+        """Stats tables of every peak by area and, for fitted peaks, by concentration.
+        Both are empty while statistics are off."""
+        by_area: dict[str, dict] = {}
+        by_concentration: dict[str, dict] = {}
+        if not self.statistics["enabled"]:
+            return by_area, by_concentration
+        views = self.views()
+        for d in self.definitions:
+            columns, rows = export.build_stats_rows(
+                d.name,
+                AREA_QUANTITY,
+                self.significance(self.area_groups(views, d)),
+            )
+            by_area[d.name] = {"columns": columns, "rows": rows}
+            payload = self.calibration_of(d.name)
+            if payload["fit"] is None:
+                continue
+            columns, rows = export.build_stats_rows(
+                d.name,
+                _concentration_quantity(payload),
+                self.significance(self.concentration_groups(payload)),
+            )
+            by_concentration[d.name] = {"columns": columns, "rows": rows}
+        return by_area, by_concentration
+
+    def excluded(self) -> list[str]:
+        return [i for i, record in self.edits.items() if not record.include]
+
     def figure_width_mm(self) -> float | None:
         size = self.figure_options["size"]
         if size == "auto":
@@ -820,7 +942,11 @@ class AppState:
             payload["fit"],
             payload["peak"],
             payload["unit"],
-            {**self.figure_style(), "error": error_bar},
+            {
+                **self.figure_style(),
+                "error": error_bar,
+                "brackets": self.brackets_for(self.concentration_groups(payload)),
+            },
         )
 
     def map_preview(self, text: object) -> dict:
@@ -1286,6 +1412,12 @@ class AppState:
                 "sizes": list(FIGURE_SIZES),
             },
             "figure_conditions": self.figure_conditions(),
+            "statistics": {
+                **self.statistics,
+                "tests": list(stats.TESTS),
+                "comparisons": list(stats.COMPARISONS),
+                "marks_choices": list(stats.MARKS),
+            },
             "injections": rows,
             "unassigned": sum(1 for r in rows if not r["condition"]),
             "definitions": report,
@@ -1346,7 +1478,12 @@ class AppState:
             definition.name,
             hits,
             views,
-            {**self.figure_style(), "reference": grey, "error": error_bar},
+            {
+                **self.figure_style(),
+                "reference": grey,
+                "error": error_bar,
+                "brackets": self.brackets_for(self.area_groups(views, definition)),
+            },
         )
 
     def build_figure(
@@ -1391,9 +1528,15 @@ class AppState:
             views, hits, included, wavelength, self.definitions
         )
         summary_rows = self.in_figure_order(
-            _drop_unassigned(peaks.summarize(hits, views, included))
+            _drop_unassigned(peaks.summarize(hits, views, included, self.excluded()))
         )
         summary_columns, summary_values = export.build_summary_rows(summary_rows)
+        outliers = [
+            {"injection_id": r["outlier_id"], "peak_name": r["peak_name"]}
+            for r in summary_rows
+            if r["outlier_id"]
+        ]
+        statistics, concentration_statistics = self.statistics_tables()
         concentrations: dict[str, dict] = {}
         concentration_summary: dict[str, dict] = {}
         for definition in self.definitions:
@@ -1414,6 +1557,9 @@ class AppState:
                     "summary": {"columns": summary_columns, "rows": summary_values},
                     "concentrations": concentrations,
                     "concentration_summary": concentration_summary,
+                    "outliers": outliers,
+                    "statistics": statistics,
+                    "concentration_statistics": concentration_statistics,
                 }
             ),
         )
@@ -1454,13 +1600,21 @@ class AppState:
                 out / f"{c['peak']}_concentrations.csv",
                 out / f"{c['peak']}_concentration_summary.csv",
             ]
+        by_area, by_concentration = self.statistics_tables()
+        stats_files = {
+            out / f"{name}_stats.csv": table for name, table in by_area.items()
+        } | {
+            out / f"{name}_concentration_stats.csv": table
+            for name, table in by_concentration.items()
+        }
+        planned += list(stats_files)
         _check_overwrite(planned, out, overwrite)
 
         views = self.views()
         included = self.included()
         hits = self.hits(views)
         summary = self.in_figure_order(
-            _drop_unassigned(peaks.summarize(hits, views, included))
+            _drop_unassigned(peaks.summarize(hits, views, included, self.excluded()))
         )
         with _writing(out):
             out.mkdir(parents=True, exist_ok=True)
@@ -1517,6 +1671,10 @@ class AppState:
                         c,
                     )
                 )
+            for path, table in stats_files.items():
+                written.append(
+                    export.write_rows_csv(str(path), table["columns"], table["rows"])
+                )
             session_path = out / SESSION_FILE
             session.save(
                 session_path, self._session_payload(seq_dir, hits, str(out), bar)
@@ -1565,7 +1723,7 @@ class AppState:
             },
             "figure": {"error_bar": error_bar, **copy.deepcopy(self.figure_options)},
             "style": None,
-            "statistics": {"enabled": False},
+            "statistics": dict(self.statistics),
             "output_dir": output_dir,
         }
 
@@ -1682,6 +1840,31 @@ def _default_figure_options() -> dict:
         "size": "180",
         "custom_mm": 85.0,
     }
+
+
+AREA_QUANTITY = "area (mAU·s)"
+
+
+def _concentration_quantity(payload: dict) -> str:
+    return f"concentration ({payload['unit']})" if payload["unit"] else "concentration"
+
+
+def _default_statistics() -> dict:
+    """Off by default. reference empty means the first condition in figure order."""
+    return {
+        "enabled": False,
+        "test": "welch",
+        "comparison": "reference",
+        "reference": "",
+        "marks": "stars",
+        "show_ns": False,
+    }
+
+
+def _statistics_edits(options: dict) -> int:
+    """1 when the statistics options differ from the defaults; missing keys count 0."""
+    default = _default_statistics()
+    return int(any(options.get(k, v) != v for k, v in default.items()))
 
 
 def _figure_option_edits(options: dict) -> int:
@@ -2096,6 +2279,9 @@ class Handler(BaseHTTPRequestHandler):
                         self._json(HTTPStatus.OK, payload)
                     elif url.path == "/api/figure-options":
                         state.set_figure_options(body)
+                        self._json(HTTPStatus.OK, state.snapshot())
+                    elif url.path == "/api/statistics":
+                        state.set_statistics(body)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/unit":
                         state.set_unit(body.get("unit"))

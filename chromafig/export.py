@@ -34,10 +34,12 @@ SUMMARY_COLUMNS = [
     "n_total",
     "n_detected",
     "n_missing",
+    "n_excluded",
     "mean_area",
     "sd_area",
     "sem_area",
     "cv_percent",
+    "suggestion",
 ]
 
 
@@ -286,3 +288,53 @@ def write_summary_csv(path: str, summary_rows: Iterable[dict]) -> str:
 def build_summary_rows(summary_rows: Iterable[dict]) -> tuple[list[str], list[list]]:
     rows = [[row[col] for col in SUMMARY_COLUMNS] for row in summary_rows]
     return SUMMARY_COLUMNS.copy(), rows
+
+
+STATS_COLUMNS = [
+    "peak_name",
+    "quantity",
+    "method",
+    "group_a",
+    "group_b",
+    "n_a",
+    "n_b",
+    "mean_a",
+    "mean_b",
+    "statistic",
+    "p_value",
+    "mark",
+    "anova_f",
+    "anova_p",
+]
+
+
+def write_rows_csv(path: str, columns: list[str], rows: Iterable[list]) -> str:
+    """Write a table built by one of the build_*_rows functions."""
+    return _write(path, columns, rows)
+
+
+def build_stats_rows(
+    peak_name: str, quantity: str, result: dict
+) -> tuple[list[str], list[list]]:
+    """One row per tested pair of stats.compare. quantity says what was compared (area or
+    concentration with its unit); the method and the ANOVA F and p repeat on every row."""
+    rows = [
+        [
+            peak_name,
+            quantity,
+            result["method"],
+            r["group_a"],
+            r["group_b"],
+            r["n_a"],
+            r["n_b"],
+            r["mean_a"],
+            r["mean_b"],
+            r["statistic"],
+            r["p_value"],
+            r["mark"],
+            result["anova_f"],
+            result["anova_p"],
+        ]
+        for r in result["rows"]
+    ]
+    return STATS_COLUMNS.copy(), rows

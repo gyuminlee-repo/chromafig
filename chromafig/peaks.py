@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 
+from scipy import stats as scistats
+
 from chromafig.models import (
     NO_PEAK_IN_WINDOW,
     NO_SIGNAL_FILE,
@@ -56,29 +58,56 @@ def select(
     return hits
 
 
+# A replicate CV above this is flagged in the summary as a suggestion to look at the points.
+HIGH_CV_PERCENT = 20.0
+# Two-sided significance level of the Grubbs outlier suggestion.
+GRUBBS_ALPHA = 0.05
+
+
 def summarize(
     hits: Iterable[PeakHit],
     injections: Sequence[Injection],
     include: Iterable[str],
+    excluded: Iterable[str] = (),
 ) -> list[dict]:
     """(condition, peak_name) 마다 요약 1 행을 낸다.
 
     통계는 검출된 주입만으로 낸다. 미검출을 0 으로 넣지 않는다.
     include 에 든 injection_id 만 센다. 행 순서는 처음 나온 순서다.
+    excluded 는 사용자가 뺀 주입이다. 같은 condition 의 행이 있으면 n_excluded 로 센다.
+    suggestion 은 CV 가 HIGH_CV_PERCENT 를 넘거나 Grubbs 검정이 이상치 후보를 찾으면
+    그 사실을 적는다. 제안일 뿐이고 어떤 값도 빼지 않는다.
     """
     included = set(include)
+    left_out = set(excluded) - included
     condition_of = {inj.injection_id: inj.condition for inj in injections}
     groups: dict[tuple[str, str], list[PeakHit]] = {}
+    n_excluded: dict[tuple[str, str], int] = {}
     for hit in hits:
-        if hit.injection_id not in included:
-            continue
         key = (condition_of[hit.injection_id], hit.peak_name)
-        groups.setdefault(key, []).append(hit)
+        if hit.injection_id in included:
+            groups.setdefault(key, []).append(hit)
+        elif hit.injection_id in left_out:
+            n_excluded[key] = n_excluded.get(key, 0) + 1
 
     rows: list[dict] = []
     for (condition, peak_name), group in groups.items():
-        areas = [h.peak.area for h in group if h.detected and h.peak is not None]
+        detected = [
+            (h.injection_id, h.peak.area)
+            for h in group
+            if h.detected and h.peak is not None
+        ]
+        areas = [area for _, area in detected]
         mean, sd, sem, cv = _describe(areas)
+        notes = []
+        if cv is not None and cv > HIGH_CV_PERCENT:
+            notes.append(f"CV above {HIGH_CV_PERCENT:g} %")
+        outlier = grubbs_outlier(areas)
+        if outlier is not None:
+            notes.append(
+                f"possible outlier {detected[outlier][0]} "
+                f"(Grubbs, alpha {GRUBBS_ALPHA:g})"
+            )
         rows.append(
             {
                 "condition": condition,
@@ -86,13 +115,33 @@ def summarize(
                 "n_total": len(group),
                 "n_detected": len(areas),
                 "n_missing": len(group) - len(areas),
+                "n_excluded": n_excluded.get((condition, peak_name), 0),
                 "mean_area": mean,
                 "sd_area": sd,
                 "sem_area": sem,
                 "cv_percent": cv,
+                "suggestion": "; ".join(notes),
+                "outlier_id": None if outlier is None else detected[outlier][0],
             }
         )
     return rows
+
+
+def grubbs_outlier(values: Sequence[float], alpha: float = GRUBBS_ALPHA) -> int | None:
+    """Index of the value farthest from the mean when the two-sided Grubbs test rejects
+    it at alpha, else None. Needs at least three values that are not all equal."""
+    n = len(values)
+    if n < 3:
+        return None
+    mean = sum(values) / n
+    sd = math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1))
+    if not sd:
+        return None
+    index = max(range(n), key=lambda i: abs(values[i] - mean))
+    g = abs(values[index] - mean) / sd
+    t = float(scistats.t.ppf(1 - alpha / (2 * n), n - 2))
+    critical = (n - 1) / math.sqrt(n) * math.sqrt(t * t / (n - 2 + t * t))
+    return index if g > critical else None
 
 
 def _describe(values: list[float]):

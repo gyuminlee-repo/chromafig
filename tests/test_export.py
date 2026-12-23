@@ -108,10 +108,12 @@ class ExportTest(unittest.TestCase):
                 "n_total",
                 "n_detected",
                 "n_missing",
+                "n_excluded",
                 "mean_area",
                 "sd_area",
                 "sem_area",
                 "cv_percent",
+                "suggestion",
             ],
         )
 
@@ -191,10 +193,12 @@ class ExportTest(unittest.TestCase):
                 "n_total": 1,
                 "n_detected": 1,
                 "n_missing": 0,
+                "n_excluded": 0,
                 "mean_area": 5.0,
                 "sd_area": None,
                 "sem_area": None,
                 "cv_percent": None,
+                "suggestion": "",
             }
         ]
         path = os.path.join(self.dir, "deep", "er", "summary.csv")

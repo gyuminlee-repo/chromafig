@@ -27,6 +27,11 @@ class ReadmeMatchesAppTests(unittest.TestCase):
         self.assertIn('id="calib-peak"', INDEX)
         self.assertNotIn("calibration", _section("Limitations").lower())
 
+    def test_limitations_do_not_list_shipped_significance_tests(self):
+        self.assertIn('id="stat-enabled"', INDEX)
+        self.assertNotIn("significance", _section("Limitations").lower())
+        self.assertIn("<peak>_stats.csv", _section("Output files"))
+
 
 if __name__ == "__main__":
     unittest.main()
