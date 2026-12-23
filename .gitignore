@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# chromafig output
+chromafig_out/
+/*.svg
+/*.png
+
+# desktop app
+node_modules/
+src-tauri/target/
+src-tauri/binaries/
+src-tauri/gen/
+dist-sidecar/

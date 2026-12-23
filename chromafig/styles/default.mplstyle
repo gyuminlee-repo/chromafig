@@ -1,0 +1,26 @@
+# chromafig neutral default style.
+# Uses only the DejaVu Sans family that matplotlib bundles, so it renders the
+# same on every machine. Override it with any .mplstyle via apply_style(path).
+
+font.family: sans-serif
+font.sans-serif: DejaVu Sans
+font.size: 9
+axes.labelsize: 10
+axes.linewidth: 0.8
+axes.spines.top: False
+axes.spines.right: False
+axes.prop_cycle: cycler('color', ['1f77b4', 'd62728', '2ca02c', 'ff7f0e', '9467bd', '8c564b', 'e377c2', '7f7f7f', 'bcbd22', '17becf'])
+xtick.labelsize: 9
+ytick.labelsize: 9
+xtick.direction: out
+ytick.direction: out
+xtick.major.width: 0.8
+ytick.major.width: 0.8
+lines.linewidth: 1.2
+legend.fontsize: 8
+legend.frameon: False
+figure.figsize: 3.5, 2.6
+figure.dpi: 100
+savefig.dpi: 300
+savefig.bbox: tight
+svg.fonttype: none

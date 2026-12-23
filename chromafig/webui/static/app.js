@@ -1,0 +1,1689 @@
+"use strict";
+
+const $ = (selector) => document.querySelector(selector);
+
+const ACQUISITION_LABELS = [
+  ["wavelength", "Wavelength"],
+  ["flow", "Flow"],
+  ["column_temperature", "Column"],
+  ["injection_volume", "Injection"],
+  ["stoptime", "Stop time"],
+];
+const MISSING_TEXT = {
+  no_peak_in_window: "not detected",
+  no_signal_file: "no signal file",
+  corrupt_signal_file: "unreadable signal",
+};
+
+const app = {
+  snap: null,
+  tableShape: "",
+  rows: new Map(),
+  view: { peak: null, kind: "chromatogram" },
+  figureTicket: 0,
+  figureTimer: null,
+  outDirFor: null,
+  results: {
+    data: null,
+    filter: "",
+    tab: "peaks",
+    sort: { column: null, direction: 1 },
+    ticket: 0,
+    timer: null,
+  },
+};
+
+class ApiFailure extends Error {
+  constructor(message, status, data) {
+    super(message);
+    this.status = status;
+    this.data = data || {};
+  }
+}
+
+async function api(method, url, body) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (_) {
+    throw new ApiFailure("Cannot reach the chromafig server. Check that the chromafig command is still running.", 0);
+  }
+  const type = response.headers.get("Content-Type") || "";
+  if (type.startsWith("application/json")) {
+    const data = await response.json();
+    if (!response.ok) throw new ApiFailure(data.error || `Request failed (${response.status}).`, response.status, data);
+    return data;
+  }
+  if (!response.ok) throw new ApiFailure(`Request failed (${response.status}).`, response.status);
+  return response.text();
+}
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key === "className") node.className = value;
+    else if (key === "dataset") Object.assign(node.dataset, value);
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key in node) node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  for (const child of children) {
+    if (child !== null && child !== undefined) node.append(child);
+  }
+  return node;
+}
+
+function showError(message) {
+  const box = $("#error");
+  box.textContent = message;
+  box.hidden = false;
+  box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+function clearError() {
+  $("#error").hidden = true;
+  $("#error").textContent = "";
+}
+
+async function run(task, button) {
+  if (button) button.disabled = true;
+  try {
+    clearError();
+    return await task();
+  } catch (error) {
+    showError(error.message);
+    return undefined;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function formatNumber(value, digits) {
+  return value === null || value === undefined ? "" : Number(value).toFixed(digits);
+}
+
+function formatArea(value) {
+  if (value === null || value === undefined) return "";
+  return Math.abs(value) >= 1000 ? value.toFixed(0) : value.toPrecision(4);
+}
+
+function setLocked(locked) {
+  for (const id of ["#step-table", "#step-signal", "#step-peaks", "#step-results", "#step-save"]) {
+    if (locked) $(id).setAttribute("data-locked", "");
+    else $(id).removeAttribute("data-locked");
+  }
+}
+
+function render(snap) {
+  app.snap = snap;
+  if (!snap.open) {
+    setLocked(true);
+    if (snap.error) showError(snap.error);
+    return;
+  }
+  setLocked(false);
+  if (document.activeElement !== $("#seq-path")) $("#seq-path").value = snap.seq_dir;
+  if (app.outDirFor !== snap.seq_dir) {
+    $("#out-dir").value = snap.default_output_dir;
+    app.outDirFor = snap.seq_dir;
+    $("#saved").hidden = true;
+    resetSignal(snap);
+  }
+  renderAcquisition(snap);
+  renderWarnings(snap.warnings);
+  renderUnassigned(snap.unassigned);
+  renderTable(snap);
+  renderDefinitions(snap.definitions);
+  renderViewer(snap.definitions);
+  renderSignal();
+  scheduleResults();
+}
+
+function resultRaw(value) {
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function resultNumericColumn(column) {
+  return (
+    /^(n_|.*_area$|.*_percent$|.*_min$|.*concentration|.*error|.*back_calculated|^r2$|^lod$|^loq$|^slope$|^intercept$|^a$|^b$|^n$|^replicate$|^wavelength$|^height$|^width$|^symmetry$)/i.test(
+      column,
+    )
+  );
+}
+
+function formatResultValue(column, value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value !== "number" || !Number.isFinite(value)) return String(value);
+  if (/area/i.test(column)) return value.toPrecision(4);
+  if (/rt|_min$/i.test(column)) return value.toFixed(3);
+  if (/^n_|^replicate$|^used$|^include$|^detected$/i.test(column)) return String(value);
+  return value.toPrecision(4);
+}
+
+function resultTables(data) {
+  const tables = [
+    { id: "peaks", label: "Peaks", table: data.peaks },
+    { id: "summary", label: "Summary", table: data.summary },
+  ];
+  for (const [peak, table] of Object.entries(data.concentrations || {})) {
+    tables.push({ id: `concentrations:${peak}`, label: `${peak} concentrations`, table });
+  }
+  return tables;
+}
+
+function resultTableView(table) {
+  if (!table) return { rows: [], column: null };
+  let rows = table.rows.filter((row) => {
+    const query = app.results.filter.trim().toLocaleLowerCase();
+    return !query || row.some((value) => resultRaw(value).toLocaleLowerCase().includes(query));
+  });
+  const column = app.results.sort.column;
+  if (column && table.columns.includes(column)) {
+    const index = table.columns.indexOf(column);
+    const direction = app.results.sort.direction;
+    rows = [...rows].sort((left, right) => {
+      const a = left[index];
+      const b = right[index];
+      if (a === null || a === undefined || a === "") return b === null || b === undefined || b === "" ? 0 : 1;
+      if (b === null || b === undefined || b === "") return -1;
+      const compared =
+        typeof a === "number" && typeof b === "number"
+          ? a - b
+          : resultRaw(a).localeCompare(resultRaw(b), undefined, { numeric: true, sensitivity: "base" });
+      return compared * direction;
+    });
+  }
+  return { rows, column };
+}
+
+function resultRowExcluded(table, row) {
+  const injectionIndex = table.columns.indexOf("injection_id");
+  if (injectionIndex < 0) return false;
+  const source = rowOf(row[injectionIndex]);
+  return Boolean(source && !source.include);
+}
+
+function currentResultTable() {
+  if (!app.results.data) return null;
+  const tables = resultTables(app.results.data);
+  return tables.find((entry) => entry.id === app.results.tab) || tables[0] || null;
+}
+
+function renderResults(data) {
+  const hasDefinitions = Boolean(app.snap?.definitions?.length);
+  const empty = $("#results-empty");
+  const wrap = $("#results-table-wrap");
+  const filter = $("#results-filter");
+  const copy = $("#results-copy");
+  if (!hasDefinitions || !data) {
+    $("#results-tabs").replaceChildren();
+    wrap.hidden = true;
+    filter.disabled = true;
+    copy.disabled = true;
+    empty.hidden = false;
+    empty.textContent = hasDefinitions ? "Results are loading." : "Add a peak definition in step 04 to see results.";
+    return;
+  }
+
+  const tables = resultTables(data);
+  if (!tables.some((entry) => entry.id === app.results.tab)) app.results.tab = tables[0].id;
+  const active = currentResultTable();
+  const view = resultTableView(active.table);
+  if (view.column && !active.table.columns.includes(view.column)) {
+    app.results.sort = { column: null, direction: 1 };
+  }
+  $("#results-tabs").replaceChildren(
+    ...tables.map((entry) =>
+      el(
+        "button",
+        {
+          type: "button",
+          className: "seg__item",
+          role: "tab",
+          "aria-selected": String(entry.id === app.results.tab),
+          "aria-pressed": String(entry.id === app.results.tab),
+          onclick: () => {
+            app.results.tab = entry.id;
+            app.results.sort = { column: null, direction: 1 };
+            renderResults(app.results.data);
+          },
+        },
+        entry.label,
+      ),
+    ),
+  );
+  const table = active.table;
+  const rows = resultTableView(table).rows;
+  const header = el(
+    "tr",
+    {},
+    ...table.columns.map((column) => {
+      const activeSort = app.results.sort.column === column;
+      const direction = activeSort && app.results.sort.direction < 0 ? "descending" : "ascending";
+      return el(
+        "th",
+        { className: resultNumericColumn(column) ? "num" : "", "aria-sort": activeSort ? direction : "none" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "result-sort",
+            "aria-label": `Sort by ${column}`,
+            onclick: () => {
+              app.results.sort = {
+                column,
+                direction: activeSort ? app.results.sort.direction * -1 : 1,
+              };
+              renderResults(app.results.data);
+            },
+          },
+          column,
+          activeSort ? (app.results.sort.direction > 0 ? " ↑" : " ↓") : "",
+        ),
+      );
+    }),
+  );
+  $("#results-table thead").replaceChildren(header);
+  $("#results-table tbody").replaceChildren(
+    ...rows.map((row) =>
+      el(
+        "tr",
+        { className: resultRowExcluded(table, row) ? "is-excluded" : "" },
+        ...row.map((value, index) => {
+          const column = table.columns[index];
+          return el(
+            "td",
+            { className: resultNumericColumn(column) ? "num" : "" },
+            formatResultValue(column, value),
+          );
+        }),
+      ),
+    ),
+  );
+  wrap.hidden = false;
+  filter.disabled = false;
+  copy.disabled = false;
+  empty.hidden = rows.length !== 0;
+  empty.textContent = app.results.filter ? "No rows match this filter." : "No rows are available for this table.";
+  if (document.activeElement !== filter) filter.value = app.results.filter;
+  copy.textContent = "Copy table";
+}
+
+function scheduleResults() {
+  clearTimeout(app.results.timer);
+  app.results.timer = setTimeout(loadResults, 180);
+}
+
+async function loadResults() {
+  if (!app.snap?.open) {
+    renderResults(null);
+    return;
+  }
+  const ticket = ++app.results.ticket;
+  try {
+    const data = await api("GET", "/api/results");
+    if (ticket !== app.results.ticket) return;
+    app.results.data = data;
+    renderResults(data);
+  } catch (error) {
+    if (ticket === app.results.ticket) showError(error.message);
+  }
+}
+
+async function copyResultsTable(button) {
+  const entry = currentResultTable();
+  if (!entry) return;
+  const rows = resultTableView(entry.table).rows;
+  const text = [entry.table.columns, ...rows]
+    .map((row) => row.map(resultRaw).join("\t"))
+    .join("\n");
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+  } else {
+    const textarea = el("textarea", { value: text, "aria-hidden": "true" });
+    document.body.append(textarea);
+    textarea.select();
+    if (!document.execCommand("copy")) throw new Error("Clipboard access is unavailable.");
+    textarea.remove();
+  }
+  button.textContent = "Copied";
+}
+
+function renderAcquisition(snap) {
+  const box = $("#acquisition");
+  box.replaceChildren();
+  for (const [key, label] of ACQUISITION_LABELS) {
+    const value = snap.acquisition[key];
+    if (value) box.append(el("div", { className: "chip" }, el("dt", {}, label), el("dd", {}, value)));
+  }
+  box.append(
+    el("div", { className: "chip" }, el("dt", {}, "Injections"), el("dd", {}, String(snap.injections.length))),
+  );
+  box.hidden = false;
+}
+
+function renderWarnings(warnings) {
+  const list = $("#warnings");
+  list.replaceChildren(...warnings.map((text) => el("li", {}, text)));
+  list.hidden = warnings.length === 0;
+}
+
+function renderUnassigned(count) {
+  const box = $("#unassigned");
+  box.hidden = count === 0;
+  box.textContent = count === 0 ? "" : `${count} injection(s) have no condition. Fill in a condition to put them in figures and summary.csv.`;
+}
+
+function renderTable(snap) {
+  const names = snap.definitions.map((d) => d.name);
+  const shape = JSON.stringify([snap.seq_dir, snap.injections.map((r) => r.injection_id), names]);
+  if (shape !== app.tableShape) {
+    buildTable(snap, names);
+    app.tableShape = shape;
+  }
+  for (const row of snap.injections) fillRow(app.rows.get(row.injection_id), row, names);
+}
+
+function buildTable(snap, names) {
+  const head = el(
+    "tr",
+    {},
+    el(
+      "th",
+      { className: "cell-overlay" },
+      el(
+        "label",
+        { className: "overlay-head" },
+        el("input", {
+          type: "checkbox",
+          id: "overlay-all",
+          "aria-label": "Overlay every injection",
+          onchange: (event) => setOverlayAll(event.target.checked),
+        }),
+        "Overlay",
+      ),
+    ),
+    el("th", { className: "num" }, "#"),
+    el("th", {}, "Injection"),
+    el("th", {}, "Vial"),
+    el("th", {}, "Sample name"),
+    el("th", {}, "Condition"),
+    el("th", {}, "Role"),
+    el("th", { className: "num" }, "Conc."),
+    el("th", {}, "Include"),
+    ...names.map((name) => el("th", {}, name)),
+  );
+  $("#injections thead").replaceChildren(head);
+  app.rows.clear();
+  const body = snap.injections.map((row) => {
+    const id = row.injection_id;
+    const textCell = (field, label) =>
+      el(
+        "td",
+        { className: "col-text" },
+        el("input", {
+          className: "input input--cell",
+          type: "text",
+          value: row[field],
+          dataset: { field },
+          "aria-label": `${label} of ${id}`,
+          onchange: (event) => sendEdit(id, field, event.target.value.trim()),
+        }),
+      );
+    const role = el(
+      "select",
+      {
+        className: "input input--cell",
+        dataset: { field: "role" },
+        "aria-label": `Role of ${id}`,
+        onchange: (event) => sendEdit(id, "role", event.target.value),
+      },
+      ...snap.roles.map((r) => el("option", { value: r }, r)),
+    );
+    const include = el("input", {
+      type: "checkbox",
+      dataset: { field: "include" },
+      "aria-label": `Include ${id}`,
+      onchange: (event) => sendEdit(id, "include", event.target.checked),
+    });
+    const overlay = el("input", {
+      type: "checkbox",
+      dataset: { overlay: id },
+      "aria-label": `Overlay ${id}`,
+      onchange: (event) => setOverlay(id, event.target.checked),
+    });
+    const name = el(
+      "button",
+      {
+        type: "button",
+        className: "inj-link",
+        title: "Focus this injection in the Signal plot. Ctrl+click toggles it in the overlay; Shift+click adds the rows since the last click.",
+        onclick: (event) => selectRow(id, event),
+      },
+      id,
+    );
+    const tr = el(
+      "tr",
+      {},
+      el("td", { className: "cell-overlay" }, overlay),
+      el("td", { className: "num" }, String(row.order)),
+      el("td", { className: "mono" }, name),
+      el("td", { className: "mono" }, row.vial),
+      textCell("sample_name", "Sample name"),
+      textCell("condition", "Condition"),
+      el("td", {}, role),
+      el(
+        "td",
+        { className: "num" },
+        el("input", {
+          className: "input input--cell input--num",
+          type: "number",
+          step: "any",
+          min: "0",
+          value: row.concentration ?? "",
+          dataset: { field: "concentration" },
+          "aria-label": `Concentration of ${id}`,
+          onchange: (event) => {
+            if (event.target.validity.badInput) {
+              showError(`Concentration of ${id} must be a number. The previous value is kept.`);
+              event.target.value = rowOf(id)?.concentration ?? "";
+              return;
+            }
+            sendEdit(id, "concentration", event.target.value === "" ? null : Number(event.target.value));
+          },
+        }),
+      ),
+      el("td", { className: "cell-include" }, include),
+      ...names.map((name) => el("td", { dataset: { peak: name } })),
+    );
+    app.rows.set(id, tr);
+    return tr;
+  });
+  $("#injections tbody").replaceChildren(...body);
+}
+
+function fillRow(tr, row, names) {
+  tr.classList.toggle("is-excluded", !row.include);
+  for (const control of tr.querySelectorAll("[data-field]")) {
+    if (control === document.activeElement) continue;
+    const field = control.dataset.field;
+    if (field === "include") control.checked = row.include;
+    else control.value = row[field] ?? "";
+  }
+  for (const name of names) {
+    const cell = tr.querySelector(`td[data-peak="${CSS.escape(name)}"]`);
+    cell.replaceChildren(hitBadge(row.hits[name], row.has_signal));
+  }
+}
+
+function hitBadge(hit, hasSignal) {
+  if (!hit) return "";
+  if (!hit.detected) {
+    const reason = hasSignal ? MISSING_TEXT[hit.missing_reason] : MISSING_TEXT.no_signal_file;
+    return el("span", { className: "hit hit--no" }, reason || "not detected");
+  }
+  const badge = el(
+    "span",
+    { className: "hit hit--yes" },
+    `${formatNumber(hit.rt, 3)} min, ${formatArea(hit.area)}`,
+  );
+  if (hit.n_candidates > 1) {
+    badge.classList.add("hit--multi");
+    badge.title = `${hit.n_candidates} peaks in the window; the largest area is used.`;
+    badge.append(` (${hit.n_candidates})`);
+  }
+  return badge;
+}
+
+function renderDefinitions(definitions) {
+  const table = $("#definitions");
+  $("#definitions-wrap").hidden = definitions.length === 0;
+  const rows = definitions.map((d) =>
+    el(
+      "tr",
+      {},
+      el("td", {}, d.name),
+      el("td", { className: "mono" }, `${formatNumber(d.lo, 2)} to ${formatNumber(d.hi, 2)}`),
+      el("td", { className: "num count--ok" }, String(d.detected)),
+      el("td", { className: `num ${d.not_detected ? "count--miss" : ""}` }, String(d.not_detected)),
+      el("td", { className: "num" }, String(d.included)),
+      el(
+        "td",
+        {},
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn--ghost",
+            "aria-label": `Remove ${d.name}`,
+            onclick: (event) => removeDefinition(d.name, event.currentTarget),
+          },
+          "Remove",
+        ),
+      ),
+    ),
+  );
+  table.tBodies[0].replaceChildren(...rows);
+}
+
+function renderViewer(definitions) {
+  const viewer = $("#viewer");
+  viewer.hidden = definitions.length === 0;
+  const names = definitions.map((d) => d.name);
+  if (!names.includes(app.view.peak)) app.view.peak = names[names.length - 1] || null;
+  const select = $("#view-peak");
+  select.replaceChildren(...names.map((name) => el("option", { value: name }, name)));
+  if (app.view.peak) select.value = app.view.peak;
+  scheduleFigure();
+}
+
+function scheduleFigure() {
+  clearTimeout(app.figureTimer);
+  app.figureTimer = setTimeout(loadFigure, 120);
+  scheduleCalibration();
+}
+
+async function fetchSvg(kind, peak) {
+  const text = await api("GET", `/api/figure?${new URLSearchParams({ kind, peak })}`);
+  const svg = new DOMParser().parseFromString(text, "image/svg+xml").documentElement;
+  if (svg.nodeName !== "svg") throw new Error("The server returned a figure that is not SVG.");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `${kind} for ${peak}`);
+  return document.importNode(svg, true);
+}
+
+async function loadFigure() {
+  const canvas = $("#figure");
+  if (!app.view.peak) {
+    canvas.replaceChildren();
+    return;
+  }
+  const ticket = ++app.figureTicket;
+  canvas.classList.add("is-loading");
+  try {
+    const svg = await fetchSvg(app.view.kind, app.view.peak);
+    if (ticket !== app.figureTicket) return;
+    canvas.replaceChildren(svg);
+  } catch (error) {
+    if (ticket !== app.figureTicket) return;
+    canvas.replaceChildren(el("p", { className: "viewer__empty" }, error.message));
+  } finally {
+    if (ticket === app.figureTicket) canvas.classList.remove("is-loading");
+  }
+}
+
+/* Calibration of the peak chosen in the figure preview: standards, model comparison,
+   fitted curve and sample concentrations. */
+const calib = { ticket: 0, timer: null };
+const MODEL_TEXT = { linear: "Linear", origin: "Linear through origin", power: "Power (log-log)" };
+
+function scheduleCalibration() {
+  clearTimeout(calib.timer);
+  calib.timer = setTimeout(() => loadCalibration(), 150);
+}
+
+async function loadCalibration(change) {
+  const peak = app.view.peak;
+  $("#calib").hidden = !peak;
+  if (!peak) return;
+  const ticket = ++calib.ticket;
+  try {
+    const data = change
+      ? await api("POST", "/api/calibration", { peak, ...change })
+      : await api("GET", `/api/calibration?${new URLSearchParams({ peak })}`);
+    if (ticket !== calib.ticket) return;
+    renderCalibration(data);
+    scheduleResults();
+    const svg = data.fit ? await fetchSvg("calibration", peak) : "";
+    if (ticket !== calib.ticket) return;
+    $("#calib-figure").replaceChildren(svg);
+  } catch (error) {
+    if (ticket === calib.ticket) showError(error.message);
+  }
+}
+
+function pct(value) {
+  return value === null || value === undefined ? "--" : `${value > 0 ? "+" : ""}${value.toFixed(1)}`;
+}
+
+function renderCalibration(d) {
+  $("#calib-peak").textContent = d.peak;
+  if (document.activeElement !== $("#calib-unit")) $("#calib-unit").value = d.unit;
+  $("#calib-model").value = d.model;
+  $("#calib-weight").value = d.weight;
+  $("#calib-weight").disabled = d.model === "power";
+  $("#calib-error").hidden = !d.error;
+  $("#calib-error").textContent = d.error ?? "";
+  const unit = d.unit ? ` ${d.unit}` : "";
+  $("#calib-compare tbody").replaceChildren(
+    ...d.compare.map((c) =>
+      el(
+        "tr",
+        { className: c.model === d.model ? "is-focused" : "" },
+        el("td", {}, MODEL_TEXT[c.model]),
+        c.error
+          ? el("td", { colSpan: 2 }, c.error)
+          : el("td", { className: "num" }, c.r2 === null ? "--" : c.r2.toFixed(4)),
+        c.error ? "" : el("td", { className: "num" }, c.max_error_pct === null ? "--" : `${c.max_error_pct.toFixed(1)} %`),
+      ),
+    ),
+  );
+  const f = d.fit;
+  let params = "";
+  if (f) {
+    const p = f.params;
+    params =
+      f.model === "linear"
+        ? `area = ${p.slope.toPrecision(4)} × c ${p.intercept < 0 ? "−" : "+"} ${Math.abs(p.intercept).toPrecision(4)}`
+        : f.model === "origin"
+          ? `area = ${p.slope.toPrecision(4)} × c`
+          : `area = ${p.a.toPrecision(4)} × c^${p.b.toFixed(3)}`;
+    params += `; range ${formatNumber(f.lo, 3)} to ${formatNumber(f.hi, 3)}${unit}`;
+    if (f.lod !== null) params += `; LOD ${formatNumber(f.lod, 3)}${unit}, LOQ ${formatNumber(f.loq, 3)}${unit}`;
+  }
+  $("#calib-params").textContent = params;
+  $("#calib-standards tbody").replaceChildren(
+    ...d.standards.map((s) =>
+      el(
+        "tr",
+        { className: s.used ? "" : "is-excluded" },
+        el("td", {}, s.sample_name || s.injection_id),
+        el("td", { className: "num" }, s.concentration === null ? "--" : formatNumber(s.concentration, 3)),
+        el("td", { className: "num" }, s.area === null ? "--" : formatArea(s.area)),
+        el("td", { className: "num" }, s.back === undefined || s.back === null ? "--" : formatNumber(s.back, 3)),
+        el("td", { className: "num" }, pct(s.error_pct)),
+        el("td", {}, s.reason),
+      ),
+    ),
+  );
+  $("#calib-samples tbody").replaceChildren(
+    ...d.samples.map((s) =>
+      el(
+        "tr",
+        {},
+        el("td", {}, s.sample_name || s.injection_id),
+        el("td", {}, s.condition),
+        el("td", { className: "num" }, s.area === null ? "--" : formatArea(s.area)),
+        el("td", { className: "num" }, s.concentration === null || s.concentration === undefined ? "--" : formatNumber(s.concentration, 3)),
+        el("td", {}, s.flag ?? ""),
+      ),
+    ),
+  );
+}
+
+$("#calib-model").addEventListener("change", (event) => loadCalibration({ model: event.target.value }));
+$("#calib-weight").addEventListener("change", (event) => loadCalibration({ weight: event.target.value }));
+$("#calib-unit").addEventListener("change", async (event) => {
+  await run(async () => {
+    render(await api("POST", "/api/unit", { unit: event.target.value }));
+  });
+});
+
+async function sendEdit(injectionId, field, value) {
+  await run(async () => {
+    render(await api("POST", "/api/edit", { injection_id: injectionId, field, value }));
+  });
+}
+
+function currentDefinitions() {
+  return (app.snap?.definitions || []).map(({ name, lo, hi }) => ({ name, lo, hi }));
+}
+
+async function postDefinitions(definitions, button) {
+  return run(async () => {
+    render(await api("POST", "/api/peaks", { definitions }));
+    return true;
+  }, button);
+}
+
+async function removeDefinition(name, button) {
+  await postDefinitions(
+    currentDefinitions().filter((d) => d.name !== name),
+    button,
+  );
+}
+
+/* POST that asks before overwriting: on HTTP 409 show the file list, confirm, resend. */
+async function postWithOverwrite(url, body) {
+  try {
+    return await api("POST", url, body);
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    const existing = (error.data.existing || []).join("\n");
+    if (!window.confirm(`${error.message}\n\n${existing}`)) return null;
+    return api("POST", url, { ...body, overwrite: true });
+  }
+}
+
+// Signal viewer ------------------------------------------------------------
+
+const PLOT_CLICK_SLOP_PX = 4;
+const DBLCLICK_WINDOW_MS = 250;
+const WHEEL_ZOOM_IN = 0.8;
+const DEFAULT_OFFSET_FRACTION = 0.1;
+// Auto y range padding as a fraction of the data span; the top keeps room for RT labels.
+const Y_PAD_BELOW = 0.05;
+const Y_PAD_ABOVE = 0.25;
+const SPECTRA_CAP = 8;
+const TRACE_COUNT = 8;
+
+const sig = {
+  checked: new Set(),
+  focus: null,
+  layout: "overlay",
+  offset: 0,
+  offsetEdited: false,
+  source: "aia",
+  center: null,
+  bw: null,
+  key: "",
+  series: [],
+  peakCache: new Map(),
+  tableId: null,
+  anchor: null,
+  plot: null,
+  zoomed: false,
+  ticket: 0,
+  timer: null,
+  clickTimer: null,
+  spectra: [],
+  spectrumKey: 0,
+  specPlot: null,
+  normalize: false,
+};
+
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function cssNumber(name) {
+  return Number(cssVar(name));
+}
+
+function remPx(name) {
+  return parseFloat(cssVar(name)) * parseFloat(getComputedStyle(document.documentElement).fontSize);
+}
+
+function traceColor(i) {
+  return cssVar(`--trace-${(i % TRACE_COUNT) + 1}`);
+}
+
+function contentWidth(holder) {
+  const style = getComputedStyle(holder);
+  return Math.max(0, holder.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+}
+
+function rowOf(id) {
+  return app.snap?.injections.find((row) => row.injection_id === id);
+}
+
+function seriesLabel(id) {
+  return sig.series.find((s) => s.id === id)?.label ?? id;
+}
+
+function nearestValue(times, values, x) {
+  let lo = 0;
+  let hi = times.length - 1;
+  if (hi < 0) return null;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] < x) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(times[lo] - x) <= Math.abs(times[hi] - x) ? values[lo] : values[hi];
+}
+
+function resetSignal(snap) {
+  sig.checked.clear();
+  sig.focus = null;
+  sig.peakCache = new Map();
+  sig.tableId = null;
+  sig.anchor = null;
+  sig.series = [];
+  sig.key = "";
+  sig.zoomed = false;
+  sig.offsetEdited = false;
+  sig.source = "aia";
+  sig.center = snap.dad_default.center;
+  sig.bw = snap.dad_default.bandwidth;
+  sig.spectra = [];
+  $("#sig-source").value = "aia";
+  $("#sig-center").value = sig.center ?? "";
+  $("#sig-bw").value = sig.bw ?? "";
+  $("#sig-saved").hidden = true;
+  $("#sig-purity").hidden = true;
+  renderSpectra();
+}
+
+/* Shown traces: every ticked injection plus the focused one, in injection order.
+   In overlay the focused trace goes last so it is drawn on top. */
+function shownIds() {
+  if (!app.snap?.open) return [];
+  const wanted = new Set(sig.checked);
+  if (sig.focus) wanted.add(sig.focus);
+  const ids = app.snap.injections.map((row) => row.injection_id).filter((id) => wanted.has(id));
+  if (sig.layout === "overlay" && sig.focus && ids.length > 1) {
+    return [...ids.filter((id) => id !== sig.focus), sig.focus];
+  }
+  return ids;
+}
+
+function signalKey(ids) {
+  const meta = ids.map((id) => {
+    const row = rowOf(id);
+    return [id, row.condition, row.sample_name];
+  });
+  return JSON.stringify([meta, sig.source, sig.source === "dad" ? [sig.center, sig.bw] : null]);
+}
+
+function renderSignal() {
+  syncOverlayControls();
+  updateSourceControls();
+  scheduleSignal();
+}
+
+function syncOverlayControls() {
+  const ids = app.snap.injections.map((row) => row.injection_id);
+  for (const [id, tr] of app.rows) {
+    tr.querySelector("[data-overlay]").checked = sig.checked.has(id);
+    tr.classList.toggle("is-focused", id === sig.focus);
+  }
+  const all = $("#overlay-all");
+  if (!all) return;
+  const count = ids.filter((id) => sig.checked.has(id)).length;
+  all.checked = count > 0 && count === ids.length;
+  all.indeterminate = count > 0 && count < ids.length;
+}
+
+function updateSourceControls() {
+  const ids = shownIds();
+  const missing = ids.filter((id) => !rowOf(id).has_dad);
+  const dad = $("#sig-source").querySelector('option[value="dad"]');
+  dad.disabled = ids.length === 0 || missing.length > 0;
+  if (dad.disabled && sig.source === "dad") {
+    sig.source = "aia";
+    $("#sig-source").value = "aia";
+  }
+  const hint = $("#sig-dad-hint");
+  hint.hidden = missing.length === 0;
+  hint.textContent = missing.length
+    ? `DAD extract needs a .UV file in every shown injection; ${missing.join(", ")} ${missing.length === 1 ? "has" : "have"} none.`
+    : "";
+  $("#sig-center").disabled = sig.source !== "dad";
+  $("#sig-bw").disabled = sig.source !== "dad";
+  $("#sig-offset").disabled = sig.layout !== "stack";
+}
+
+function setOverlay(id, on) {
+  if (on) sig.checked.add(id);
+  else sig.checked.delete(id);
+  renderSignal();
+}
+
+function setOverlayAll(on) {
+  sig.checked = new Set(on ? app.snap.injections.map((row) => row.injection_id) : []);
+  renderSignal();
+}
+
+function focusInjection(id) {
+  sig.focus = id;
+  sig.tableId = id;
+  $("#sig-purity").hidden = true;
+  renderSignal();
+}
+
+/* ChemStation-style row selection: a plain click focuses one injection,
+   Ctrl/Cmd+click toggles it in the overlay, Shift+click adds the run from the last clicked row. */
+function selectRow(id, event) {
+  const ids = app.snap.injections.map((row) => row.injection_id);
+  const anchor = ids.indexOf(sig.anchor);
+  if (event.shiftKey && anchor >= 0) {
+    const [a, b] = [anchor, ids.indexOf(id)].sort((x, y) => x - y);
+    for (const k of ids.slice(a, b + 1)) sig.checked.add(k);
+    sig.tableId = id;
+    renderSignal();
+    return;
+  }
+  sig.anchor = id;
+  if (event.ctrlKey || event.metaKey) {
+    // The focused trace is always drawn, so taking it out of the overlay also clears the focus.
+    if (id === sig.focus) {
+      sig.focus = null;
+      sig.checked.delete(id);
+    } else if (sig.checked.has(id)) sig.checked.delete(id);
+    else sig.checked.add(id);
+    sig.tableId = id;
+    renderSignal();
+    return;
+  }
+  focusInjection(id);
+}
+
+/* The peak table follows the chosen trace while it is shown, else the focused one, else the first. */
+function tableId() {
+  const ids = shownIds();
+  if (ids.includes(sig.tableId)) return sig.tableId;
+  if (sig.focus && ids.includes(sig.focus)) return sig.focus;
+  return ids[0] ?? null;
+}
+
+function scheduleSignal() {
+  clearTimeout(sig.timer);
+  sig.timer = setTimeout(loadSignal, 120);
+}
+
+async function loadSignal() {
+  const ids = shownIds();
+  const ticket = ++sig.ticket;
+  try {
+    if (ids.length === 0) {
+      sig.series = [];
+      sig.key = "";
+    } else {
+      const key = signalKey(ids);
+      if (key !== sig.key) {
+        const query = new URLSearchParams({ ids: ids.join(","), source: sig.source });
+        if (sig.source === "dad") {
+          query.set("center", sig.center ?? "");
+          query.set("bw", sig.bw ?? "");
+        }
+        const data = await api("GET", `/api/signal?${query}`);
+        if (ticket !== sig.ticket) return;
+        sig.series = data.series;
+        sig.key = key;
+        if (!sig.offsetEdited) setDefaultOffset();
+      }
+    }
+    const missing = ids.filter((id) => !sig.peakCache.has(id));
+    const fetched = await Promise.all(
+      missing.map((id) => api("GET", `/api/peaks-of?${new URLSearchParams({ id })}`)),
+    );
+    if (ticket !== sig.ticket) return;
+    for (const peaks of fetched) sig.peakCache.set(peaks.id, peaks);
+  } catch (error) {
+    if (ticket === sig.ticket) showError(error.message);
+    return;
+  }
+  drawSignal();
+  renderPeaks();
+}
+
+function setDefaultOffset() {
+  let top = 0;
+  for (const s of sig.series) {
+    for (const v of s.y) if (v !== null && Math.abs(v) > top) top = Math.abs(v);
+  }
+  sig.offset = top > 0 ? Number((top * DEFAULT_OFFSET_FRACTION).toPrecision(2)) : 1;
+  $("#sig-offset").value = sig.offset;
+}
+
+function axis(label) {
+  const font = `${remPx("--text-xs")}px ${cssVar("--font-sans")}`;
+  const rule = { stroke: cssVar("--color-rule"), width: cssNumber("--mark-width") };
+  return {
+    label,
+    font,
+    labelFont: `${cssVar("--weight-semibold")} ${font}`,
+    stroke: cssVar("--color-ink-muted"),
+    grid: rule,
+    ticks: rule,
+  };
+}
+
+function stackOffsets() {
+  return sig.series.map((_, i) => (sig.layout === "stack" ? i * sig.offset : 0));
+}
+
+function drawSignal() {
+  const holder = $("#sig-plot");
+  const keep = sig.zoomed && sig.plot ? [sig.plot.scales.x.min, sig.plot.scales.x.max] : null;
+  if (sig.plot) sig.plot.destroy();
+  sig.plot = null;
+  holder.replaceChildren();
+  const empty = sig.series.length === 0;
+  holder.hidden = empty;
+  $("#sig-empty").hidden = !empty;
+  $("#sig-save").disabled = empty;
+  $("#sig-reset").disabled = empty;
+  $("#sig-headers").replaceChildren(
+    ...sig.series.map((s, i) => {
+      const line = el("li", {}, s.header ?? s.label);
+      line.style.color = traceColor(i);
+      return line;
+    }),
+  );
+  if (empty) return;
+
+  const offsets = stackOffsets();
+  const data = uPlot.join(
+    sig.series.map((s, i) => [s.t, offsets[i] ? s.y.map((v) => (v === null ? null : v + offsets[i])) : s.y]),
+  );
+  const dim = sig.focus !== null && sig.series.length > 1;
+  const series = [
+    { label: "Time (min)", value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(3)) },
+    ...sig.series.map((s, i) => {
+      const focused = s.id === sig.focus;
+      return {
+        label: s.label,
+        stroke: traceColor(i),
+        width: cssNumber(focused ? "--trace-width-focus" : "--trace-width"),
+        alpha: dim && !focused ? cssNumber("--trace-dim-opacity") : 1,
+        spanGaps: true,
+        points: { show: false },
+        // Legend values are the recorded mAU; the stack offset is taken back out.
+        value: (u, v) => (v === null || v === undefined ? "--" : (v - offsets[i]).toFixed(2)),
+      };
+    }),
+  ];
+  const yLabel = sig.source === "dad" ? `mAU at ${sig.center} nm, bw ${sig.bw} nm` : "mAU";
+  sig.plot = new uPlot(
+    {
+      width: contentWidth(holder),
+      height: remPx("--height-plot"),
+      series,
+      scales: { x: { time: false }, y: { range: paddedRange } },
+      axes: [axis("Time (min)"), axis(yLabel)],
+      cursor: { drag: { x: true, y: true, dist: PLOT_CLICK_SLOP_PX } },
+      legend: { live: true },
+      hooks: {
+        draw: [drawPeakMarks],
+        setScale: [(u, key) => key === "x" && (sig.zoomed = !isFullX(u))],
+      },
+    },
+    data,
+    holder,
+  );
+  bindPlotGestures(sig.plot);
+  if (keep) sig.plot.setScale("x", { min: keep[0], max: keep[1] });
+}
+
+function paddedRange(u, min, max) {
+  const span = max - min || Math.abs(max) || 1;
+  return [min - span * Y_PAD_BELOW, max + span * Y_PAD_ABOVE];
+}
+
+function isFullX(u) {
+  const xs = u.data[0];
+  const span = xs[xs.length - 1] - xs[0];
+  const tolerance = span * 1e-9;
+  return u.scales.x.min <= xs[0] + tolerance && u.scales.x.max >= xs[xs.length - 1] - tolerance;
+}
+
+function resetZoom() {
+  const u = sig.plot;
+  if (!u) return;
+  const xs = u.data[0];
+  u.setScale("x", { min: xs[0], max: xs[xs.length - 1] });
+}
+
+/* Wheel zooms time around the cursor; a click that did not move becomes a
+   spectrum request unless a second click turns it into a double-click reset. */
+function bindPlotGestures(u) {
+  const over = u.over;
+  let down = null;
+  over.addEventListener("mousedown", (event) => {
+    down = { x: event.clientX, y: event.clientY };
+  });
+  over.addEventListener("mouseup", (event) => {
+    if (!down) return;
+    const moved = Math.hypot(event.clientX - down.x, event.clientY - down.y);
+    down = null;
+    if (moved >= PLOT_CLICK_SLOP_PX) return;
+    const t = u.posToVal(event.clientX - over.getBoundingClientRect().left, "x");
+    clearTimeout(sig.clickTimer);
+    sig.clickTimer = setTimeout(() => addSpectrumAt(t), DBLCLICK_WINDOW_MS);
+  });
+  over.addEventListener("dblclick", () => clearTimeout(sig.clickTimer));
+  over.addEventListener(
+    "wheel",
+    (event) => {
+      event.preventDefault();
+      const xs = u.data[0];
+      const { min, max } = u.scales.x;
+      const at = u.posToVal(event.clientX - over.getBoundingClientRect().left, "x");
+      const factor = event.deltaY < 0 ? WHEEL_ZOOM_IN : 1 / WHEEL_ZOOM_IN;
+      const lo = Math.max(xs[0], at - (at - min) * factor);
+      const hi = Math.min(xs[xs.length - 1], at + (max - at) * factor);
+      if (hi > lo) u.setScale("x", { min: lo, max: hi });
+    },
+    { passive: false },
+  );
+}
+
+function baselineAt(p, t) {
+  const { baseline_start_time: t0, baseline_start_value: v0, baseline_stop_time: t1, baseline_stop_value: v1 } = p;
+  if ([t0, v0, t1, v1].some((v) => v === null) || t1 <= t0) return null;
+  return v0 + ((t - t0) / (t1 - t0)) * (v1 - v0);
+}
+
+/* ChemStation marks on every shown trace in its own colour: baseline segment, drop lines from the
+   signal to the baseline at the peak start and end, and a vertical RT label at the apex.
+   A label that would overlap the previous one on the same trace is skipped; zooming in brings it back. */
+function drawPeakMarks(u) {
+  if (sig.source !== "aia") return;
+  const offsets = stackOffsets();
+  sig.series.forEach((trace, index) => {
+    const data = sig.peakCache.get(trace.id);
+    if (data) drawTraceMarks(u, trace, data.peaks, offsets[index], traceColor(index));
+  });
+}
+
+function drawTraceMarks(u, trace, peaks, lift, color) {
+  const px = uPlot.pxRatio;
+  const x = (v) => u.valToPos(v, "x", true);
+  const y = (v) => u.valToPos(v + lift, "y", true);
+  const { ctx } = u;
+  const { left, top, width, height } = u.bbox;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, width, height);
+  ctx.clip();
+  ctx.lineWidth = cssNumber("--mark-width") * px;
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.font = `${remPx("--text-xs") * px}px ${cssVar("--font-mono")}`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  const gap = remPx("--space-1") * px;
+  const labelWidth = remPx("--text-xs") * px;
+  let lastLabel = -Infinity;
+  for (const p of [...peaks].sort((a, b) => a.rt - b.rt)) {
+    if (baselineAt(p, p.rt) !== null) {
+      ctx.beginPath();
+      ctx.moveTo(x(p.baseline_start_time), y(p.baseline_start_value));
+      ctx.lineTo(x(p.baseline_stop_time), y(p.baseline_stop_value));
+      for (const edge of [p.start, p.end]) {
+        const top = nearestValue(trace.t, trace.y, edge);
+        const foot = baselineAt(p, edge);
+        if (top === null || foot === null) continue;
+        ctx.moveTo(x(edge), y(top));
+        ctx.lineTo(x(edge), y(foot));
+      }
+      ctx.stroke();
+    }
+    const apex = nearestValue(trace.t, trace.y, p.rt);
+    if (apex === null || x(p.rt) - lastLabel < labelWidth) continue;
+    lastLabel = x(p.rt);
+    ctx.save();
+    ctx.translate(x(p.rt), y(apex) - gap);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText(p.rt.toFixed(3), 0, 0);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function renderPeaks() {
+  const id = tableId();
+  const data = id ? sig.peakCache.get(id) : null;
+  const body = $("#sig-peaks tbody");
+  const target = $("#sig-peaks-target");
+  const ids = shownIds();
+  target.replaceChildren(...ids.map((k) => el("option", { value: k }, `${seriesLabel(k)} (${k})`)));
+  target.value = id ?? "";
+  target.disabled = ids.length < 2;
+  const empty = $("#sig-peaks-empty");
+  empty.hidden = Boolean(data && data.peaks.length);
+  empty.textContent = data
+    ? "ChemStation reported no peaks for this injection."
+    : "Click an injection name to list its peaks.";
+  if (!data) {
+    body.replaceChildren();
+    return;
+  }
+  const rows = data.peaks.map((p) =>
+    el(
+      "tr",
+      {},
+      el("td", { className: "num" }, formatNumber(p.rt, 3)),
+      el("td", { className: "mono" }, p.peak_type ?? "--"),
+      el("td", { className: "num" }, formatArea(p.area)),
+      el("td", { className: "num" }, formatArea(p.height)),
+      el("td", { className: "num" }, formatNumber(p.width, 3)),
+      el("td", { className: "num" }, formatNumber(p.symmetry, 2)),
+      el("td", { className: "num" }, formatNumber(p.area_pct, 1)),
+      el(
+        "td",
+        {},
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn--ghost",
+            disabled: !data.has_dad,
+            title: data.has_dad ? "Compare up-slope and down-slope spectra with the apex" : "No DAD .UV file for this injection",
+            onclick: (event) => runPurity(data.id, p, event.currentTarget),
+          },
+          "Purity",
+        ),
+      ),
+    ),
+  );
+  body.replaceChildren(...rows);
+}
+
+async function fetchSpectrum(id, t) {
+  const res = await api("GET", `/api/spectrum?${new URLSearchParams({ id, t })}`);
+  sig.spectrumKey += 1;
+  return {
+    key: sig.spectrumKey,
+    id,
+    t: res.t,
+    label: `${seriesLabel(id)} @ ${res.t.toFixed(3)} min`,
+    wl: res.wl,
+    a: res.a,
+  };
+}
+
+function addSpectra(entries) {
+  sig.spectra = [...sig.spectra, ...entries].slice(-SPECTRA_CAP);
+  renderSpectra();
+}
+
+async function addSpectrumAt(t) {
+  const id = sig.focus;
+  if (!id) {
+    showError("Click an injection name first; spectra come from the focused injection.");
+    return;
+  }
+  if (!rowOf(id)?.has_dad) {
+    showError(`${id} has no DAD .UV file, so it has no spectra.`);
+    return;
+  }
+  await run(async () => addSpectra([await fetchSpectrum(id, t)]));
+}
+
+async function runPurity(id, peak, button) {
+  await run(async () => {
+    const res = await api("GET", `/api/purity?${new URLSearchParams({ id, index: peak.index })}`);
+    const box = $("#sig-purity");
+    box.hidden = false;
+    if (res.reason) {
+      box.textContent = `Purity not available for the peak at ${formatNumber(peak.rt, 3)} min: ${res.reason}.`;
+      return;
+    }
+    box.textContent =
+      `Peak at ${formatNumber(peak.rt, 3)} min: up ${formatNumber(res.up_match, 1)}, down ${formatNumber(res.down_match, 1)} ` +
+      `(cos^2 match x1000 against the apex at half-height up and down slopes, ${(res.wl_used || res.wl_range)[0]} to ${(res.wl_used || res.wl_range)[1]} nm${res.wl_used && res.wl_used[0] > res.wl_range[0] || res.wl_used && res.wl_used[1] < res.wl_range[1] ? ", noisy channels dropped" : ""})`;
+    const times = [res.up_time, res.apex_time, res.down_time];
+    addSpectra(await Promise.all(times.map((t) => fetchSpectrum(id, t))));
+  }, button);
+}
+
+function normalized(values) {
+  let top = 0;
+  for (const v of values) if (v !== null && Math.abs(v) > top) top = Math.abs(v);
+  return top > 0 ? values.map((v) => (v === null ? null : v / top)) : values;
+}
+
+function renderSpectra() {
+  const list = $("#spec-list");
+  list.replaceChildren(
+    ...sig.spectra.map((s, i) => {
+      const item = el(
+        "li",
+        {},
+        s.label,
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn--ghost",
+            "aria-label": `Remove ${s.label}`,
+            onclick: () => {
+              sig.spectra = sig.spectra.filter((other) => other.key !== s.key);
+              renderSpectra();
+            },
+          },
+          "Remove",
+        ),
+      );
+      item.style.setProperty("--swatch", traceColor(i));
+      return item;
+    }),
+  );
+  const holder = $("#spec-plot");
+  if (sig.specPlot) sig.specPlot.destroy();
+  sig.specPlot = null;
+  holder.replaceChildren();
+  const empty = sig.spectra.length === 0;
+  holder.hidden = empty;
+  $("#spec-empty").hidden = !empty;
+  $("#spec-save").disabled = empty;
+  if (empty) return;
+  const digits = sig.normalize ? 3 : 2;
+  sig.specPlot = new uPlot(
+    {
+      width: contentWidth(holder),
+      height: remPx("--height-spectra"),
+      series: [
+        { label: "Wavelength (nm)", value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(0)) },
+        ...sig.spectra.map((s, i) => ({
+          label: s.label,
+          stroke: traceColor(i),
+          width: cssNumber("--trace-width"),
+          spanGaps: true,
+          points: { show: false },
+          value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(digits)),
+        })),
+      ],
+      scales: { x: { time: false } },
+      axes: [axis("Wavelength (nm)"), axis(sig.normalize ? "Normalized" : "mAU")],
+      cursor: { drag: { x: true, y: true, dist: PLOT_CLICK_SLOP_PX } },
+    },
+    uPlot.join(sig.spectra.map((s) => [s.wl, sig.normalize ? normalized(s.a) : s.a])),
+    holder,
+  );
+}
+
+function showSignalSaved(files) {
+  $("#sig-saved-count").textContent = `${files.length} files written.`;
+  $("#sig-saved-files").replaceChildren(...files.map((path) => el("li", {}, path)));
+  $("#sig-saved").hidden = false;
+}
+
+async function saveView(button) {
+  const u = sig.plot;
+  if (!u) return;
+  const body = {
+    ids: sig.series.map((s) => s.id),
+    source: sig.source,
+    center: sig.center,
+    bw: sig.bw,
+    x_range: [u.scales.x.min, u.scales.x.max],
+    y_range: [u.scales.y.min, u.scales.y.max],
+    mode: sig.layout,
+    offset: sig.layout === "stack" ? sig.offset : 0,
+    output_dir: $("#out-dir").value,
+  };
+  await run(async () => {
+    const result = await postWithOverwrite("/api/view-figure", body);
+    if (result) showSignalSaved(result.files);
+  }, button);
+}
+
+async function saveSpectra(button) {
+  const body = {
+    items: sig.spectra.map(({ id, t, label }) => ({ id, t, label })),
+    normalize: sig.normalize,
+    output_dir: $("#out-dir").value,
+  };
+  await run(async () => {
+    const result = await postWithOverwrite("/api/spectra-figure", body);
+    if (result) showSignalSaved(result.files);
+  }, button);
+}
+
+for (const button of document.querySelectorAll("[data-layout]")) {
+  button.addEventListener("click", () => {
+    sig.layout = button.dataset.layout;
+    for (const other of document.querySelectorAll("[data-layout]")) {
+      other.setAttribute("aria-pressed", String(other === button));
+    }
+    renderSignal();
+  });
+}
+
+$("#sig-offset").addEventListener("input", (event) => {
+  const value = Number(event.target.value);
+  if (!Number.isFinite(value) || value < 0) return;
+  sig.offset = value;
+  sig.offsetEdited = true;
+  drawSignal();
+});
+
+$("#sig-source").addEventListener("change", (event) => {
+  sig.source = event.target.value;
+  renderSignal();
+});
+
+for (const [selector, field] of [
+  ["#sig-center", "center"],
+  ["#sig-bw", "bw"],
+]) {
+  $(selector).addEventListener("change", (event) => {
+    const value = event.target.value === "" ? null : Number(event.target.value);
+    sig[field] = value;
+    scheduleSignal();
+  });
+}
+
+$("#sig-reset").addEventListener("click", resetZoom);
+$("#sig-peaks-target").addEventListener("change", (event) => {
+  sig.tableId = event.target.value;
+  $("#sig-purity").hidden = true;
+  renderPeaks();
+});
+$("#sig-save").addEventListener("click", (event) => saveView(event.currentTarget));
+$("#spec-save").addEventListener("click", (event) => saveSpectra(event.currentTarget));
+$("#spec-normalize").addEventListener("change", (event) => {
+  sig.normalize = event.target.checked;
+  renderSpectra();
+});
+$("#results-filter").addEventListener("input", (event) => {
+  app.results.filter = event.target.value;
+  renderResults(app.results.data);
+});
+$("#results-copy").addEventListener("click", (event) => {
+  run(() => copyResultsTable(event.currentTarget), event.currentTarget);
+});
+
+const plotWidths = new Map();
+new ResizeObserver(() => {
+  for (const [plot, holder, height] of [
+    [sig.plot, $("#sig-plot"), "--height-plot"],
+    [sig.specPlot, $("#spec-plot"), "--height-spectra"],
+  ]) {
+    const width = contentWidth(holder);
+    if (!plot || plotWidths.get(holder) === width) continue;
+    plotWidths.set(holder, width);
+    plot.setSize({ width, height: remPx(height) });
+  }
+}).observe($("#step-signal"));
+
+$("#open-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await run(async () => {
+    app.tableShape = "";
+    const snap = await api("POST", "/api/open", { path: $("#seq-path").value });
+    // Re-opening the same folder may follow a re-export or re-integration; drop cached traces and peaks
+    // and invalidate any request still in flight so it cannot refill the cache with old peaks.
+    clearTimeout(sig.timer);
+    sig.ticket += 1;
+    sig.peakCache = new Map();
+    sig.key = "";
+    render(snap);
+  }, event.submitter);
+});
+
+/* Folder browser: walk the data folders the way the ChemStation tree does and open a sequence. */
+async function browseTo(path) {
+  await run(async () => {
+    const data = await api("GET", `/api/browse?${new URLSearchParams({ path: path ?? "" })}`);
+    $("#browse-path").textContent = data.path;
+    $("#browse-up").disabled = !data.parent;
+    $("#browse-up").onclick = () => browseTo(data.parent);
+    const item = (label, sequence, onclick) =>
+      el(
+        "li",
+        {},
+        el(
+          "button",
+          { type: "button", className: `browser__item${sequence ? " browser__item--seq" : ""}`, onclick },
+          label,
+          sequence ? el("span", { className: "browser__tag" }, "sequence") : "",
+        ),
+      );
+    const items = data.entries.map((e) =>
+      item(e.name, e.sequence, () => (e.sequence ? openSequence(e.path) : browseTo(e.path))),
+    );
+    if (data.sequence) items.unshift(item("Open this folder", true, () => openSequence(data.path)));
+    if (items.length === 0) items.push(el("li", { className: "browser__empty" }, "No sub-folders here."));
+    $("#browse-list").replaceChildren(...items);
+    $("#browser").hidden = false;
+  });
+}
+
+function openSequence(path) {
+  $("#seq-path").value = path;
+  $("#browser").hidden = true;
+  $("#open-form").requestSubmit();
+}
+
+$("#browse-open").addEventListener("click", () => browseTo($("#seq-path").value.trim()));
+$("#browse-close").addEventListener("click", () => {
+  $("#browser").hidden = true;
+});
+
+/* Sample map: a CSV with one row per injection replaces names, conditions, roles,
+   concentrations and include flags in one step. The server checks every row first and
+   changes nothing if any row has a problem. */
+const MAP_FIELDS = [
+  { field: "key", label: "Injection named by", multi: false, required: true },
+  { field: "sample_name", label: "Sample name from", multi: true },
+  { field: "condition", label: "Condition from", multi: true },
+  { field: "role", label: "Role from", multi: false },
+  { field: "concentration", label: "Concentration from", multi: false },
+  { field: "include", label: "Include from", multi: false },
+];
+const mapState = { text: "" };
+
+/* Korean Excel saves "CSV" in CP949 unless "CSV UTF-8" is chosen; read UTF-8 first, then EUC-KR. */
+async function readCsvText(file) {
+  const bytes = await file.arrayBuffer();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder("euc-kr").decode(bytes);
+  }
+}
+
+async function openSampleMap(file) {
+  const text = await readCsvText(file);
+  await run(async () => {
+    const preview = await api("POST", "/api/map-preview", { text });
+    mapState.text = text;
+    renderMapPanel(file.name, preview);
+  });
+}
+
+function renderMapPanel(name, preview) {
+  $("#map-name").textContent = `${name}, ${preview.rows} rows`;
+  const fields = MAP_FIELDS.map(({ field, label, multi, required }) => {
+    const chosen = preview.guess[field];
+    const picked = new Set(Array.isArray(chosen) ? chosen : chosen ? [chosen] : []);
+    const options = preview.columns.map((c) => el("option", { value: c, selected: picked.has(c) }, c));
+    const select = multi
+      ? el("select", { className: "input", multiple: true, size: 3, dataset: { map: field } }, ...options)
+      : el(
+          "select",
+          { className: "input", dataset: { map: field } },
+          el("option", { value: "", selected: picked.size === 0 }, required ? "Choose a column" : "Leave unchanged"),
+          ...options,
+        );
+    const hint = multi ? "Ctrl+click picks several; they are joined with a space." : "";
+    return el(
+      "label",
+      { className: "field" },
+      el("span", { className: "field__label" }, label),
+      select,
+      hint ? el("span", { className: "field__hint" }, hint) : "",
+    );
+  });
+  $("#map-fields").replaceChildren(...fields);
+  $("#map-head thead").replaceChildren(el("tr", {}, ...preview.columns.map((c) => el("th", {}, c))));
+  $("#map-head tbody").replaceChildren(
+    ...preview.head.map((row) => el("tr", {}, ...preview.columns.map((c) => el("td", {}, row[c] ?? "")))),
+  );
+  $("#map-report").hidden = true;
+  $("#map-panel").hidden = false;
+}
+
+function currentMapping() {
+  const mapping = {};
+  for (const select of document.querySelectorAll("#map-fields [data-map]")) {
+    const values = [...select.selectedOptions].map((o) => o.value).filter(Boolean);
+    mapping[select.dataset.map] = select.multiple ? values : values[0] ?? null;
+  }
+  return mapping;
+}
+
+function mapReportText(report) {
+  const lines = [`Updated ${report.matched} injections from ${report.rows} rows.`];
+  if (report.unmatched_rows.length) {
+    lines.push(`No injection for: ${report.unmatched_rows.join(", ")}.`);
+  }
+  if (report.not_in_file.length) {
+    lines.push(`${report.not_in_file.length} injections are not in the file and keep their values.`);
+  }
+  if (report.roles_read_as_sample.length) {
+    lines.push(`Role values read as sample: ${report.roles_read_as_sample.join(", ")}.`);
+  }
+  return lines.join(" ");
+}
+
+$("#map-file").addEventListener("change", async (event) => {
+  const [file] = event.target.files;
+  event.target.value = "";
+  if (file) await openSampleMap(file);
+});
+$("#map-cancel").addEventListener("click", () => {
+  $("#map-panel").hidden = true;
+});
+$("#map-apply").addEventListener("click", async (event) => {
+  await run(async () => {
+    const res = await api("POST", "/api/map-apply", { text: mapState.text, mapping: currentMapping() });
+    $("#map-panel").hidden = true;
+    $("#map-report").textContent = mapReportText(res.report);
+    $("#map-report").hidden = false;
+    render(res.snapshot);
+  }, event.currentTarget);
+});
+
+$("#peak-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const name = $("#peak-name").value.trim();
+  const lo = Number($("#peak-lo").value);
+  const hi = Number($("#peak-hi").value);
+  if (!(hi > lo)) {
+    showError(`The window must have To greater than From (got ${lo} and ${hi}).`);
+    return;
+  }
+  app.view.peak = name;
+  const ok = await postDefinitions([...currentDefinitions(), { name, lo, hi }], event.submitter);
+  if (ok) event.target.reset();
+});
+
+$("#view-peak").addEventListener("change", (event) => {
+  app.view.peak = event.target.value;
+  scheduleFigure();
+});
+
+for (const button of document.querySelectorAll(".seg__item")) {
+  button.addEventListener("click", () => {
+    app.view.kind = button.dataset.kind;
+    for (const other of document.querySelectorAll(".seg__item")) {
+      other.setAttribute("aria-pressed", String(other === button));
+    }
+    scheduleFigure();
+  });
+}
+
+$("#save-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.submitter;
+  const outputDir = $("#out-dir").value;
+  await run(async () => {
+    const result = await postWithOverwrite("/api/save", { output_dir: outputDir });
+    if (!result) return;
+    $("#saved-count").textContent = `${result.files.length} files written.`;
+    $("#saved-files").replaceChildren(...result.files.map((path) => el("li", {}, path)));
+    $("#saved").hidden = false;
+  }, button);
+});
+
+run(async () => render(await api("GET", "/api/injections")));

@@ -1,0 +1,1306 @@
+"""Local browser app: a standard library HTTP server, one page, a small JSON API.
+
+The server binds to 127.0.0.1 only and keeps every edit in memory. Source files
+are only read. Writing happens on save, into the output folder the user picks.
+
+Endpoints:
+    GET  /                      the page
+    POST /api/open              {path}
+    GET  /api/injections
+    GET  /api/results
+    POST /api/edit              {injection_id, field, value}
+    POST /api/peaks             {definitions: [{name, lo, hi}]}
+    GET  /api/figure?kind=chromatogram|quant&peak=<name>   image/svg+xml
+    POST /api/save              {output_dir, overwrite?}
+    GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm>&bw=<nm>
+    GET  /api/peaks-of?id=<injection>
+    GET  /api/spectrum?id=<injection>&t=<min>
+    GET  /api/purity?id=<injection>&index=<peak index>
+    POST /api/view-figure       {ids, source, center?, bw?, x_range, y_range?, mode,
+                                 offset, output_dir, overwrite?}
+    POST /api/spectra-figure    {items: [{id, t, label}], normalize, output_dir,
+                                 overwrite?}
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import io
+import json
+import math
+import os
+import re
+import threading
+import warnings
+from collections import Counter
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import cast
+from urllib.parse import parse_qs, urlparse
+
+import matplotlib
+import numpy as np
+
+from chromafig import (
+    calibration,
+    export,
+    figure,
+    peaks,
+    reader,
+    samplemap,
+    session,
+    spectra,
+)
+from chromafig.models import Injection, PeakDefinition, PeakHit
+
+HOST = "127.0.0.1"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/vendor/uplot/uPlot.iife.min.js": (
+        "vendor/uplot/uPlot.iife.min.js",
+        "text/javascript; charset=utf-8",
+    ),
+    "/vendor/uplot/uPlot.min.css": (
+        "vendor/uplot/uPlot.min.css",
+        "text/css; charset=utf-8",
+    ),
+}
+TEXT_FIELDS = ("sample_name", "condition")
+ROLES = samplemap.ROLES
+FIGURE_KINDS = ("chromatogram", "quant")
+SOURCES = ("aia", "dad")
+VIEW_MODES = ("overlay", "stack")
+MAX_BODY_BYTES = 1_000_000
+# Peak names become file names, so keep them portable across Windows and Linux.
+_BAD_NAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+# matplotlib rcParams are process global; one render at a time keeps styles apart.
+_RENDER_LOCK = threading.Lock()
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = HTTPStatus.BAD_REQUEST, **extra):
+        super().__init__(message)
+        self.status = status
+        self.extra = extra
+
+
+@dataclasses.dataclass
+class Edit:
+    sample_name: str
+    condition: str
+    role: str = "sample"
+    include: bool = True
+    concentration: float | None = None
+
+
+class AppState:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.seq_dir: str | None = None
+        self.injections: list[Injection] = []
+        self.edits: dict[str, Edit] = {}
+        self.definitions: list[PeakDefinition] = []
+        self.warnings: list[str] = []
+        self.acquisition: dict = {}
+        self.dad_default: dict = {"center": None, "bandwidth": None}
+        self.has_dad: set[str] = set()
+        self.error: str | None = None
+        # 피크 정의 이름마다 고른 검량선 (모델, 가중치)
+        self.calibrations: dict[str, tuple[str, str]] = {}
+        self.concentration_unit = ""
+        # DAD cubes load lazily on first use; None marks a .D folder without .UV.
+        self.cube_lock = threading.Lock()
+        self.cubes: dict[str, spectra.DadCube | None] = {}
+
+    def browse(self, path: object) -> dict:
+        """폴더 하나의 하위 폴더 목록. .D 폴더를 담은 폴더는 시퀀스로 표시한다.
+
+        path 가 비면 열린 시퀀스의 상위 폴더, 없으면 홈 폴더에서 시작한다.
+        """
+        if isinstance(path, str) and path.strip():
+            where = _user_path(path)
+        elif self.seq_dir:
+            where = os.path.dirname(self.seq_dir)
+        else:
+            where = os.path.expanduser("~")
+        try:
+            children = sorted(
+                (
+                    e
+                    for e in os.scandir(where)
+                    if e.is_dir() and not e.name.startswith(".")
+                ),
+                key=lambda e: e.name.lower(),
+            )
+        except FileNotFoundError as exc:
+            raise ApiError(f"No such folder: {where}") from exc
+        except NotADirectoryError as exc:
+            raise ApiError(f"Not a folder: {where}") from exc
+        except PermissionError as exc:
+            raise ApiError(f"Cannot read {where}: permission denied.") from exc
+        entries = []
+        for entry in children:
+            if entry.name.upper().endswith(".D"):
+                continue
+            entries.append(
+                {
+                    "name": entry.name,
+                    "path": entry.path,
+                    "sequence": _holds_injections(entry.path),
+                }
+            )
+        parent = os.path.dirname(where)
+        return {
+            "path": where,
+            "parent": parent if parent != where else None,
+            "sequence": _holds_injections(where),
+            "entries": entries,
+        }
+
+    def open(self, path: object) -> None:
+        if not isinstance(path, str) or not path.strip():
+            raise ApiError("Enter the path of a ChemStation sequence folder.")
+        seq_dir = _user_path(path)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                injections = reader.read_sequence(seq_dir)
+                acquisition = reader.acquisition_summary(seq_dir)
+            has_dad = {
+                i.injection_id for i in injections if _has_uv(seq_dir, i.injection_id)
+            }
+            dad_default = {
+                "center": next(
+                    (
+                        i.wavelength_nm
+                        for i in injections
+                        if i.wavelength_nm is not None
+                    ),
+                    None,
+                ),
+                "bandwidth": _acq_bandwidth(seq_dir, injections),
+            }
+        except PermissionError as exc:
+            raise ApiError(
+                f"Cannot read {exc.filename or seq_dir}: permission denied. "
+                "Check that the folder is readable and try again."
+            ) from exc
+        except (FileNotFoundError, ValueError) as exc:
+            raise ApiError(str(exc)) from exc
+        except OSError as exc:
+            raise ApiError(f"Cannot read {seq_dir}: {exc}") from exc
+
+        notes = [str(w.message) for w in caught]
+        notes += [n for n in acquisition.pop("warnings", []) if n not in notes]
+        with self.lock:
+            self.seq_dir = seq_dir
+            self.injections = injections
+            self.has_dad = has_dad
+            self.dad_default = dad_default
+            with self.cube_lock:
+                self.cubes = {}
+            self.edits = {
+                inj.injection_id: Edit(inj.sample_name, inj.condition)
+                for inj in injections
+            }
+            self.definitions = []
+            self.calibrations = {}
+            self.concentration_unit = ""
+            self.warnings = notes
+            self.acquisition = acquisition
+            self.error = None
+
+    def require_open(self) -> str:
+        if self.seq_dir is None:
+            raise ApiError("No sequence is open. Load a sequence folder first.")
+        return self.seq_dir
+
+    def edit(self, injection_id: object, field: object, value: object) -> None:
+        self.require_open()
+        if not isinstance(injection_id, str) or injection_id not in self.edits:
+            raise ApiError(f"Unknown injection_id: {injection_id!r}")
+        record = self.edits[injection_id]
+        if isinstance(field, str) and field in TEXT_FIELDS:
+            if not isinstance(value, str):
+                raise ApiError(f"{field} must be text.")
+            setattr(record, field, value.strip())
+        elif field == "role":
+            if not isinstance(value, str) or value not in ROLES:
+                raise ApiError(f"role must be one of {', '.join(ROLES)}.")
+            record.role = value
+        elif field == "include":
+            if not isinstance(value, bool):
+                raise ApiError("include must be true or false.")
+            record.include = value
+        elif field == "concentration":
+            if value is None or value == "":
+                record.concentration = None
+                return
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ApiError("concentration must be a number or empty.")
+            try:
+                number = float(value)
+            except OverflowError:
+                raise ApiError("concentration is too large.") from None
+            if not math.isfinite(number) or number < 0:
+                raise ApiError("concentration must be 0 or more.")
+            record.concentration = number + 0.0
+        else:
+            raise ApiError(
+                f"Field {field!r} is not editable. Editable fields: "
+                f"{', '.join((*TEXT_FIELDS, 'role', 'include', 'concentration'))}."
+            )
+
+    def set_unit(self, unit: object) -> None:
+        self.require_open()
+        if not isinstance(unit, str) or len(unit.strip()) > 20:
+            raise ApiError(
+                "The concentration unit must be text of at most 20 characters."
+            )
+        self.concentration_unit = unit.strip()
+
+    def _standard_points(
+        self, peak_name: str
+    ) -> tuple[list[dict], list[tuple[float, float]], list[dict]]:
+        """표준 주입 행, 회귀에 쓸 (농도, 면적), 시료 행."""
+        views = self.views()
+        hit_of = {
+            h.injection_id: h for h in self.hits(views) if h.peak_name == peak_name
+        }
+        standards: list[dict] = []
+        points: list[tuple[float, float]] = []
+        samples: list[dict] = []
+        for inj in views:
+            record = self.edits[inj.injection_id]
+            hit = hit_of.get(inj.injection_id)
+            area = hit.peak.area if hit and hit.detected and hit.peak else None
+            row = {
+                "injection_id": inj.injection_id,
+                "sample_name": record.sample_name,
+                "condition": record.condition,
+                "area": area,
+            }
+            if record.role != "standard":
+                if record.role == "sample" and record.include:
+                    samples.append(row)
+                continue
+            if not record.include:
+                reason = "excluded"
+            elif record.concentration is None:
+                reason = "no concentration"
+            elif area is None:
+                reason = "not detected"
+            else:
+                reason = ""
+                points.append((record.concentration, area))
+            standards.append(
+                row
+                | {
+                    "concentration": record.concentration,
+                    "used": not reason,
+                    "reason": reason,
+                }
+            )
+        return standards, points, samples
+
+    def calibration_of(
+        self, peak_name: object, model: object = None, weight: object = None
+    ) -> dict:
+        """한 피크의 검량선. model 과 weight 를 주면 그 선택을 기억한다."""
+        self.require_open()
+        name = self.definition(str(peak_name)).name
+        if model is not None or weight is not None:
+            current = self.calibrations.get(name, ("linear", "none"))
+            chosen = (model or current[0], weight or current[1])
+            if chosen[0] not in calibration.MODELS:
+                raise ApiError(f"model must be one of {', '.join(calibration.MODELS)}.")
+            if chosen[1] not in calibration.WEIGHTS:
+                raise ApiError(
+                    f"weight must be one of {', '.join(calibration.WEIGHTS)}."
+                )
+            self.calibrations[name] = (str(chosen[0]), str(chosen[1]))
+        model_name, weight_name = self.calibrations.get(name, ("linear", "none"))
+        standards, points, samples = self._standard_points(name)
+        payload: dict = {
+            "peak": name,
+            "unit": self.concentration_unit,
+            "model": model_name,
+            "weight": weight_name,
+            "models": list(calibration.MODELS),
+            "weights": list(calibration.WEIGHTS),
+            "standards": standards,
+            "samples": samples,
+            "compare": [],
+            "fit": None,
+            "curve": None,
+            "error": None,
+        }
+        for m in calibration.MODELS:
+            try:
+                other = calibration.fit(points, m, weight_name)
+            except calibration.CalibrationError as exc:
+                payload["compare"].append({"model": m, "error": str(exc)})
+                continue
+            errors = [
+                abs(r["error_pct"])
+                for r in calibration.back_calculated(other, points)
+                if r["error_pct"] is not None
+            ]
+            payload["compare"].append(
+                {
+                    "model": m,
+                    "weight": other.weight,
+                    "r2": _finite(other.r2),
+                    "max_error_pct": max(errors) if errors else None,
+                    "error": None,
+                }
+            )
+        try:
+            fitted = calibration.fit(points, model_name, weight_name)
+        except calibration.CalibrationError as exc:
+            payload["error"] = str(exc)
+            return payload
+        back = iter(calibration.back_calculated(fitted, points))
+        for row in standards:
+            if row["used"]:
+                b = next(back)
+                row["back"], row["error_pct"] = b["back"], b["error_pct"]
+        for row in samples:
+            conc = fitted.invert(row["area"]) if row["area"] is not None else None
+            row["concentration"] = conc
+            row["flag"] = (
+                fitted.flag(conc) if row["area"] is not None else "not detected"
+            )
+        xs = (
+            np.geomspace(fitted.lo, fitted.hi, 80)
+            if fitted.lo > 0
+            else np.linspace(fitted.lo, fitted.hi, 80)
+        )
+        payload["fit"] = {
+            "model": fitted.model,
+            "weight": fitted.weight,
+            "params": fitted.params,
+            "r2": _finite(fitted.r2),
+            "n": fitted.n,
+            "lod": fitted.lod,
+            "loq": fitted.loq,
+            "lo": fitted.lo,
+            "hi": fitted.hi,
+        }
+        payload["curve"] = {
+            "x": _floats(xs),
+            "y": _floats(fitted.predict(float(x)) for x in xs),
+        }
+        return payload
+
+    def map_preview(self, text: object) -> dict:
+        """대응표의 열 이름, 행 수, 앞 세 행과 추정한 열 선택."""
+        self.require_open()
+        columns, rows = self._map_table(text)
+        return {
+            "columns": columns,
+            "rows": len(rows),
+            "head": rows[:3],
+            "guess": samplemap.guess_mapping(columns),
+        }
+
+    def map_apply(self, text: object, mapping: object) -> dict:
+        """대응표를 편집 값에 적용한다. 문제가 있으면 아무것도 바꾸지 않는다."""
+        self.require_open()
+        if not isinstance(mapping, dict):
+            raise ApiError("mapping must be an object.")
+        columns, rows = self._map_table(text)
+        ids = [inj.injection_id for inj in self.injections]
+        vials = {inj.injection_id: inj.vial for inj in self.injections}
+        try:
+            updates, report = samplemap.plan(columns, rows, mapping, ids, vials)
+        except samplemap.MapError as exc:
+            raise ApiError(str(exc)) from exc
+        for injection_id, update in updates.items():
+            record = self.edits[injection_id]
+            for field, value in update.items():
+                setattr(record, field, value)
+        return report
+
+    @staticmethod
+    def _map_table(text: object) -> tuple[list[str], list[dict[str, str]]]:
+        if not isinstance(text, str) or not text.strip():
+            raise ApiError("The sample map file is empty.")
+        try:
+            return samplemap.read_table(text)
+        except samplemap.MapError as exc:
+            raise ApiError(str(exc)) from exc
+
+    def set_definitions(self, raw: object) -> None:
+        self.require_open()
+        if not isinstance(raw, list):
+            raise ApiError("definitions must be a list of {name, lo, hi}.")
+        parsed: list[PeakDefinition] = []
+        seen: set[str] = set()
+        for i, item in enumerate(raw, start=1):
+            if not isinstance(item, dict):
+                raise ApiError(
+                    f"Peak definition {i} must be an object with name, lo, hi."
+                )
+            name = str(item.get("name", "")).strip()
+            if not name:
+                raise ApiError(f"Peak definition {i} needs a name.")
+            if _BAD_NAME_CHARS.search(name):
+                raise ApiError(
+                    f'Peak name {name!r} cannot contain \\ / : * ? " < > | '
+                    "because it becomes a file name."
+                )
+            if name in seen:
+                raise ApiError(
+                    f"Peak name {name!r} is used twice. Names must be unique."
+                )
+            try:
+                lo, hi = float(item["lo"]), float(item["hi"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ApiError(
+                    f"Peak {name!r}: lo and hi must be numbers in minutes."
+                ) from exc
+            if hi <= lo:
+                raise ApiError(
+                    f"Peak {name!r}: the window must have hi > lo, got lo={lo:g}, hi={hi:g}."
+                )
+            seen.add(name)
+            parsed.append(PeakDefinition(name=name, lo=lo, hi=hi))
+        self.definitions = parsed
+
+    def injection(self, injection_id: object) -> Injection:
+        self.require_open()
+        for inj in self.injections:
+            if inj.injection_id == injection_id:
+                return inj
+        raise ApiError(f"Unknown injection_id: {injection_id!r}")
+
+    def labels(self, ids: list[str]) -> dict[str, str]:
+        """Trace label: condition, else sample name; shared labels get ' #<order>'."""
+        order = {inj.injection_id: n for n, inj in enumerate(self.injections, start=1)}
+        base = {}
+        for injection_id in ids:
+            record = self.edits[injection_id]
+            base[injection_id] = record.condition or record.sample_name or injection_id
+        counts = Counter(base.values())
+        return {
+            i: f"{label} #{order[i]}" if counts[label] > 1 else label
+            for i, label in base.items()
+        }
+
+    def cube(self, injection_id: str) -> spectra.DadCube:
+        seq_dir = self.require_open()
+        with self.cube_lock:
+            if injection_id not in self.cubes:
+                try:
+                    loaded = spectra.load_cube(os.path.join(seq_dir, injection_id))
+                except ValueError as exc:
+                    raise ApiError(str(exc)) from exc
+                self.cubes[injection_id] = loaded
+            cube = self.cubes[injection_id]
+        if cube is None:
+            raise ApiError(
+                f"{injection_id} has no DAD .UV file, so DAD extraction, spectra "
+                "and purity are not available for it."
+            )
+        return cube
+
+    def signal_series(
+        self, ids: list[str], source: object, center: object, bandwidth: object
+    ) -> list[dict]:
+        """Series in the order of ids. source 'dad' re-extracts from the DAD cube."""
+        if source not in SOURCES:
+            raise ApiError(f"source must be one of {', '.join(SOURCES)}.")
+        injections = [self.injection(i) for i in ids]
+        labels = self.labels(ids)
+        band = None
+        if source == "dad":
+            band = (_number(center, "center"), _number(bandwidth, "bw"))
+            if band[1] <= 0:
+                raise ApiError("bw must be greater than 0 nm.")
+        seq_name = os.path.basename(os.path.normpath(self.require_open()))
+        series = []
+        for inj in injections:
+            # ChemStation 신호 머리줄: DAD1 A, Sig=280,4 Ref=off (시퀀스\001-INJ-1.D)
+            where = f"({seq_name}\\{inj.injection_id})"
+            header = (
+                f"{inj.detector or 'Signal'} {where}"
+                if band is None
+                else f"DAD extract, Sig={band[0]:g},{band[1]:g} {where}"
+            )
+            if band is None:
+                t, y = inj.time, inj.signal
+            else:
+                cube = self.cube(inj.injection_id)
+                try:
+                    y = spectra.extract(cube, *band)
+                except ValueError as exc:
+                    raise ApiError(f"{inj.injection_id}: {exc}") from exc
+                t = cube.time
+            series.append(
+                {
+                    "id": inj.injection_id,
+                    "label": labels[inj.injection_id],
+                    "header": header,
+                    "t": _floats(t),
+                    "y": _floats(y),
+                }
+            )
+        return series
+
+    def peaks_of(self, injection_id: object) -> dict:
+        inj = self.injection(injection_id)
+        total = sum(p.area for p in inj.peaks if math.isfinite(p.area))
+        rows = []
+        for p in inj.peaks:
+            row = {k: _finite(v) for k, v in dataclasses.asdict(p).items()}
+            row["area_pct"] = _finite(100.0 * p.area / total) if total else None
+            rows.append(row)
+        return {
+            "id": inj.injection_id,
+            "label": self.labels([inj.injection_id])[inj.injection_id],
+            "has_dad": inj.injection_id in self.has_dad,
+            "peaks": rows,
+        }
+
+    def spectrum(self, injection_id: object, t: object) -> dict:
+        inj = self.injection(injection_id)
+        cube = self.cube(inj.injection_id)
+        actual, absorbance = spectra.spectrum_at(cube, _number(t, "t"))
+        return {
+            "id": inj.injection_id,
+            "t": actual,
+            "wl": _floats(cube.wavelengths),
+            "a": _floats(absorbance),
+        }
+
+    def purity(self, injection_id: object, index: object) -> dict:
+        inj = self.injection(injection_id)
+        try:
+            wanted = int(str(index))
+        except ValueError as exc:
+            raise ApiError("index must be a whole number (the peak index).") from exc
+        peak = next((p for p in inj.peaks if p.index == wanted), None)
+        if peak is None:
+            raise ApiError(
+                f"{inj.injection_id} has no peak with index {wanted}.",
+                HTTPStatus.NOT_FOUND,
+            )
+        result = spectra.purity(
+            self.cube(inj.injection_id), peak.start, peak.rt, peak.end
+        )
+        return {
+            "id": inj.injection_id,
+            "index": peak.index,
+            "rt": peak.rt,
+            **{
+                k: _finite(v)
+                for k, v in result.items()
+                if k not in ("wl_range", "wl_used")
+            },
+            "wl_range": list(result["wl_range"]),
+            "wl_used": list(result["wl_used"]) if result["wl_used"] else None,
+        }
+
+    def view_figure(self, body: dict) -> list[str]:
+        ids = _id_list(body.get("ids"))
+        if not ids:
+            raise ApiError("Show at least one injection before saving the view.")
+        source = body.get("source")
+        mode = body.get("mode", "overlay")
+        if mode not in VIEW_MODES:
+            raise ApiError(f"mode must be one of {', '.join(VIEW_MODES)}.")
+        offset = _number(body.get("offset", 0.0), "offset")
+        x_lo, x_hi = _range(body.get("x_range"), "x_range")
+        y_range = body.get("y_range")
+        y_range = None if y_range is None else _range(y_range, "y_range")
+        series = self.signal_series(ids, source, body.get("center"), body.get("bw"))
+        if source == "dad":
+            y_label = (
+                f"Absorbance at {_number(body.get('center'), 'center'):g} nm, "
+                f"bw {_number(body.get('bw'), 'bw'):g} nm (mAU)"
+            )
+        else:
+            y_label = "Absorbance (mAU)"
+        triples = [(s["label"], _array(s["t"]), _array(s["y"])) for s in series]
+        return self._write_figure(
+            body.get("output_dir"),
+            bool(body.get("overwrite")),
+            f"view_{x_lo:.2f}-{x_hi:.2f}min",
+            lambda: figure.view_signals(
+                triples, (x_lo, x_hi), y_range, mode, offset, y_label
+            ),
+        )
+
+    def spectra_figure(self, body: dict) -> list[str]:
+        items = body.get("items")
+        if not isinstance(items, list) or not items:
+            raise ApiError("items must be a non-empty list of {id, t, label}.")
+        triples = []
+        for n, item in enumerate(items, start=1):
+            if not isinstance(item, dict):
+                raise ApiError(f"Spectrum {n} must be an object with id, t, label.")
+            label = item.get("label")
+            if not isinstance(label, str) or not label.strip():
+                raise ApiError(f"Spectrum {n} needs a label.")
+            spec = self.spectrum(item.get("id"), item.get("t"))
+            triples.append((label.strip(), _array(spec["wl"]), _array(spec["a"])))
+        normalize = bool(body.get("normalize"))
+        return self._write_figure(
+            body.get("output_dir"),
+            bool(body.get("overwrite")),
+            f"spectra_{len(triples)}",
+            lambda: figure.view_spectra(triples, normalize),
+        )
+
+    def _output_dir(self, output_dir: object) -> Path:
+        seq_dir = self.require_open()
+        if not isinstance(output_dir, str) or not output_dir.strip():
+            raise ApiError("Enter an output folder.")
+        out = Path(os.path.expanduser(output_dir.strip().strip('"'))).resolve()
+        if out.is_relative_to(Path(seq_dir).resolve()):
+            raise ApiError(
+                "Choose an output folder other than the sequence folder or a folder "
+                "inside it; source data is never written to."
+            )
+        return out
+
+    def _write_figure(
+        self, output_dir: object, overwrite: bool, stem: str, build
+    ) -> list[str]:
+        out = self._output_dir(output_dir)
+        planned = [out / f"{stem}.{ext}" for ext in ("svg", "png")]
+        _check_overwrite(planned, out, overwrite)
+        with _writing(out), _styled():
+            return figure.save(build(), out, stem)
+
+    def views(self) -> list[Injection]:
+        out = []
+        for inj in self.injections:
+            record = self.edits[inj.injection_id]
+            view = dataclasses.replace(
+                inj, sample_name=record.sample_name, condition=record.condition
+            )
+            setattr(view, "role", record.role)
+            out.append(view)
+        return out
+
+    def included(self) -> list[str]:
+        return [i for i, record in self.edits.items() if record.include]
+
+    def hits(self, views: list[Injection]) -> list[PeakHit]:
+        return peaks.select(views, self.definitions)
+
+    def definition(self, name: str) -> PeakDefinition:
+        for d in self.definitions:
+            if d.name == name:
+                return d
+        raise ApiError(f"No peak definition named {name!r}.", HTTPStatus.NOT_FOUND)
+
+    def snapshot(self) -> dict:
+        if self.seq_dir is None:
+            return {"open": False, "error": self.error}
+        views = self.views()
+        hits = self.hits(views)
+        included = set(self.included())
+        by_injection: dict[str, dict] = {}
+        for hit in hits:
+            by_injection.setdefault(hit.injection_id, {})[hit.peak_name] = _hit_json(
+                hit
+            )
+
+        rows = []
+        for order, inj in enumerate(views, start=1):
+            record = self.edits[inj.injection_id]
+            rows.append(
+                {
+                    "order": order,
+                    "injection_id": inj.injection_id,
+                    "vial": inj.vial,
+                    "sample_name": record.sample_name,
+                    "condition": record.condition,
+                    "role": record.role,
+                    "include": record.include,
+                    "concentration": record.concentration,
+                    "has_signal": len(inj.signal) > 0,
+                    "has_dad": inj.injection_id in self.has_dad,
+                    "hits": by_injection.get(inj.injection_id, {}),
+                }
+            )
+
+        report = []
+        for d in self.definitions:
+            mine = [
+                h for h in hits if h.peak_name == d.name and h.injection_id in included
+            ]
+            detected = sum(1 for h in mine if h.detected)
+            report.append(
+                {
+                    "name": d.name,
+                    "lo": d.lo,
+                    "hi": d.hi,
+                    "included": len(mine),
+                    "detected": detected,
+                    "not_detected": len(mine) - detected,
+                }
+            )
+        return {
+            "open": True,
+            "seq_dir": self.seq_dir,
+            "default_output_dir": os.path.join(
+                os.path.dirname(self.seq_dir), "chromafig_out"
+            ),
+            "acquisition": self.acquisition,
+            "dad_default": self.dad_default,
+            "warnings": self.warnings,
+            "roles": list(ROLES),
+            "concentration_unit": self.concentration_unit,
+            "injections": rows,
+            "unassigned": sum(1 for r in rows if not r["condition"]),
+            "definitions": report,
+        }
+
+    def build_figure(self, kind: str, peak_name: str):
+        """Build a matplotlib Figure. Call inside _styled() so the style applies."""
+        self.require_open()
+        if kind == "calibration":
+            payload = self.calibration_of(peak_name)
+            if payload["fit"] is None:
+                raise ApiError(payload["error"])
+            return figure.calibration_curve(payload)
+        if kind not in FIGURE_KINDS:
+            raise ApiError(
+                f"kind must be one of {', '.join((*FIGURE_KINDS, 'calibration'))}."
+            )
+        definition = self.definition(peak_name)
+        views = self.views()
+        included = self.included()
+        if kind == "chromatogram":
+            return figure.chromatogram_overlay(views, definition, included)
+        hits = [
+            h
+            for h in peaks.select(views, [definition])
+            if h.injection_id in set(included)
+        ]
+        rows = _drop_unassigned(peaks.summarize(hits, views, included))
+        return figure.quant_bar(rows, definition.name, hits, views)
+
+    def results(self) -> dict:
+        self.require_open()
+        views = self.views()
+        included = self.included()
+        hits = self.hits(views)
+        wavelength = next(
+            (i.wavelength_nm for i in views if i.wavelength_nm is not None), None
+        )
+        peak_columns, peak_rows = export.build_peaks_rows(
+            views, hits, included, wavelength, self.definitions
+        )
+        summary_rows = _drop_unassigned(peaks.summarize(hits, views, included))
+        summary_columns, summary_values = export.build_summary_rows(summary_rows)
+        concentrations: dict[str, dict] = {}
+        for definition in self.definitions:
+            payload = self.calibration_of(definition.name)
+            if payload["fit"] is None:
+                continue
+            columns, rows = export.build_concentrations_rows(payload)
+            concentrations[definition.name] = {"columns": columns, "rows": rows}
+        return cast(
+            dict,
+            _json_safe(
+                {
+                    "peaks": {"columns": peak_columns, "rows": peak_rows},
+                    "summary": {"columns": summary_columns, "rows": summary_values},
+                    "concentrations": concentrations,
+                }
+            ),
+        )
+
+    def save(self, output_dir: object, overwrite: bool) -> list[str]:
+        seq_dir = self.require_open()
+        out = self._output_dir(output_dir)
+        if not self.definitions:
+            raise ApiError("Add at least one peak definition before saving.")
+
+        planned = [
+            out / f"{d.name}_{kind}.{ext}"
+            for d in self.definitions
+            for kind in FIGURE_KINDS
+            for ext in ("svg", "png")
+        ] + [out / "peaks.csv", out / "summary.csv", out / "chromafig.json"]
+        # 표준이 모자라 검량선을 못 만드는 피크는 검량선 파일을 쓰지 않는다.
+        calibrated = [
+            c
+            for c in (self.calibration_of(d.name) for d in self.definitions)
+            if c["fit"] is not None
+        ]
+        for c in calibrated:
+            planned += [
+                out / f"{c['peak']}_calibration.{ext}" for ext in ("svg", "png", "csv")
+            ] + [out / f"{c['peak']}_concentrations.csv"]
+        _check_overwrite(planned, out, overwrite)
+
+        views = self.views()
+        included = self.included()
+        hits = self.hits(views)
+        summary = _drop_unassigned(peaks.summarize(hits, views, included))
+        included_set = set(included)
+        with _writing(out):
+            out.mkdir(parents=True, exist_ok=True)
+            written: list[str] = []
+            with _styled():
+                for d in self.definitions:
+                    fig = figure.chromatogram_overlay(views, d, included)
+                    written += figure.save(fig, out, f"{d.name}_chromatogram")
+                    mine = [
+                        h
+                        for h in hits
+                        if h.peak_name == d.name and h.injection_id in included_set
+                    ]
+                    fig = figure.quant_bar(summary, d.name, mine, views)
+                    written += figure.save(fig, out, f"{d.name}_quant")
+            wavelength = next(
+                (i.wavelength_nm for i in views if i.wavelength_nm is not None), None
+            )
+            written.append(
+                export.write_peaks_csv(
+                    str(out / "peaks.csv"),
+                    views,
+                    hits,
+                    included,
+                    wavelength,
+                    self.definitions,
+                )
+            )
+            written.append(export.write_summary_csv(str(out / "summary.csv"), summary))
+            for c in calibrated:
+                with _styled():
+                    written += figure.save(
+                        figure.calibration_curve(c), out, f"{c['peak']}_calibration"
+                    )
+                written.append(
+                    export.write_calibration_csv(
+                        str(out / f"{c['peak']}_calibration.csv"), c
+                    )
+                )
+                written.append(
+                    export.write_concentrations_csv(
+                        str(out / f"{c['peak']}_concentrations.csv"), c
+                    )
+                )
+            session_path = out / "chromafig.json"
+            session.save(session_path, self._session_payload(seq_dir, hits, str(out)))
+            written.append(str(session_path))
+        return written
+
+    def _session_payload(
+        self, seq_dir: str, hits: list[PeakHit], output_dir: str
+    ) -> dict:
+        chosen: dict[str, dict] = {}
+        for hit in hits:
+            if hit.detected and hit.peak is not None:
+                chosen.setdefault(hit.injection_id, {})[hit.peak_name] = {
+                    # Peak.index counts from 1; the session stores a 0-based ordinal.
+                    "ordinal": hit.peak.index - 1,
+                    "rt": hit.peak.rt,
+                    "area": hit.peak.area,
+                }
+        return {
+            "source_path": seq_dir,
+            "inputs": session.scan_inputs(seq_dir),
+            "peak_definitions": [
+                {"name": d.name, "lo": d.lo, "hi": d.hi} for d in self.definitions
+            ],
+            "injections": {
+                inj_id: {
+                    "sample_name": r.sample_name,
+                    "condition": r.condition,
+                    "role": r.role,
+                    "include": r.include,
+                    "concentration": r.concentration,
+                    "chosen_peak": chosen.get(inj_id, {}),
+                }
+                for inj_id, r in self.edits.items()
+            },
+            "concentration_unit": self.concentration_unit,
+            "calibration": {
+                name: {"model": m, "weight": w}
+                for name, (m, w) in self.calibrations.items()
+            },
+            "figure": {"error_bar": "sd"},
+            "style": None,
+            "statistics": {"enabled": False},
+            "output_dir": output_dir,
+        }
+
+
+def _drop_unassigned(rows: list[dict]) -> list[dict]:
+    return [r for r in rows if r["condition"]]
+
+
+def _check_overwrite(planned: list[Path], out: Path, overwrite: bool) -> None:
+    existing = [str(p) for p in planned if p.exists()]
+    if existing and not overwrite:
+        raise ApiError(
+            f"{len(existing)} file(s) already exist in {out}. Confirm to overwrite them.",
+            HTTPStatus.CONFLICT,
+            existing=existing,
+        )
+
+
+@contextlib.contextmanager
+def _writing(out: Path):
+    """Turn write failures into messages that name the folder."""
+    try:
+        yield
+    except PermissionError as exc:
+        raise ApiError(
+            f"Cannot write to {exc.filename or out}: permission denied. "
+            "Pick another output folder."
+        ) from exc
+    except OSError as exc:
+        raise ApiError(f"Cannot write to {out}: {exc}") from exc
+
+
+def _has_uv(seq_dir: str, injection_id: str) -> bool:
+    names = os.listdir(os.path.join(seq_dir, injection_id))
+    return any(name.lower().endswith(".uv") for name in names)
+
+
+def _acq_bandwidth(seq_dir: str, injections: list[Injection]) -> float | None:
+    """Signal A bandwidth (nm) from the first acq.txt that states one."""
+    for inj in injections:
+        path = os.path.join(seq_dir, inj.injection_id, "acq.txt")
+        if os.path.isfile(path):
+            signal = reader.acq_signal(path)
+            if signal is not None:
+                return signal[1]
+    return None
+
+
+def _number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ApiError(f"{name} must be a number, got {value!r}.")
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise ApiError(f"{name} must be a number, got {value!r}.") from exc
+    if not math.isfinite(number):
+        raise ApiError(f"{name} must be a finite number, got {value!r}.")
+    return number
+
+
+def _range(value: object, name: str) -> tuple[float, float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ApiError(f"{name} must be [low, high].")
+    lo, hi = _number(value[0], name), _number(value[1], name)
+    if hi <= lo:
+        raise ApiError(f"{name} must have high > low, got [{lo:g}, {hi:g}].")
+    return lo, hi
+
+
+def _id_list(value: object) -> list[str]:
+    """Injection ids from a list or a comma separated string, duplicates dropped."""
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ApiError("ids must be a list of injection ids.")
+    return list(dict.fromkeys(v.strip() for v in value if v.strip()))
+
+
+def _user_path(path: str) -> str:
+    """화면에서 들어온 경로. Windows 탐색기에서 복사하면 붙는 따옴표를 떼고 ~ 를 풀어 절대 경로로 바꾼다."""
+    return os.path.abspath(os.path.expanduser(path.strip().strip('"')))
+
+
+def _holds_injections(folder: str) -> bool:
+    try:
+        with os.scandir(folder) as it:
+            return any(e.name.upper().endswith(".D") and e.is_dir() for e in it)
+    except OSError:
+        return False
+
+
+def _finite(value: object) -> object:
+    """JSON has no NaN; non-finite floats go out as null."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _json_safe(value: object) -> object:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _floats(values) -> list[float | None]:
+    return [v if math.isfinite(v) else None for v in map(float, values)]
+
+
+def _array(values: list[float | None]) -> np.ndarray:
+    return np.array([np.nan if v is None else v for v in values], dtype=float)
+
+
+def _hit_json(hit: PeakHit) -> dict:
+    p = hit.peak if hit.detected else None
+    return {
+        "detected": hit.detected,
+        "n_candidates": hit.n_candidates,
+        "missing_reason": hit.missing_reason,
+        "rt": p.rt if p else None,
+        "area": p.area if p else None,
+    }
+
+
+class _styled:
+    def __enter__(self):
+        _RENDER_LOCK.acquire()
+        self._rc = matplotlib.rc_context()
+        self._rc.__enter__()
+        try:
+            figure.apply_style()
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self._rc.__exit__(*exc)
+        finally:
+            _RENDER_LOCK.release()
+        return False
+
+
+def render_svg(state: AppState, kind: str, peak_name: str) -> bytes:
+    with state.lock, _styled():
+        fig = state.build_figure(kind, peak_name)
+        buf = io.BytesIO()
+        with matplotlib.rc_context({"svg.fonttype": "none"}):
+            fig.savefig(buf, format="svg")
+    return buf.getvalue()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "chromafig"
+
+    def log_message(self, format, *args):  # noqa: A002 - signature from base class
+        pass
+
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
+
+    def _body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY_BYTES:
+            raise ApiError(
+                "Request body is too large.", HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+            )
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(f"Request body is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ApiError("Request body must be a JSON object.")
+        return data
+
+    def _guard(self, method: str) -> None:
+        """Refuse requests that a page from another site could make.
+
+        The Host check blocks DNS rebinding. For POST the Origin check and the
+        JSON-only body make a cross-site form or fetch fail before any write.
+        """
+        assert isinstance(self.server, ChromafigServer)
+        port = self.server.server_address[1]
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if self.headers.get("Host", "") not in hosts:
+            raise ApiError(
+                "Open this app at 127.0.0.1 or localhost.", HTTPStatus.FORBIDDEN
+            )
+        if method != "POST":
+            return
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in {f"http://{h}" for h in hosts}:
+            raise ApiError(f"Request from {origin} refused.", HTTPStatus.FORBIDDEN)
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            raise ApiError(
+                "POST bodies must be sent as application/json.",
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+            )
+
+    def _dispatch(self, method: str) -> None:
+        url = urlparse(self.path)
+        route = (method, url.path)
+        assert isinstance(self.server, ChromafigServer)
+        state = self.server.state
+        try:
+            self._guard(method)
+            if method == "GET" and url.path in STATIC_FILES:
+                name, ctype = STATIC_FILES[url.path]
+                self._send(HTTPStatus.OK, (STATIC_DIR / name).read_bytes(), ctype)
+                return
+            if route == ("GET", "/api/figure"):
+                query = parse_qs(url.query)
+                kind = query.get("kind", [""])[0]
+                peak = query.get("peak", [""])[0]
+                self._send(
+                    HTTPStatus.OK, render_svg(state, kind, peak), "image/svg+xml"
+                )
+                return
+            if route == ("GET", "/api/calibration"):
+                query = {k: v[0] for k, v in parse_qs(url.query).items()}
+                with state.lock:
+                    payload = state.calibration_of(query.get("peak", ""))
+                self._json(HTTPStatus.OK, payload)
+                return
+            if route == ("GET", "/api/browse"):
+                query = {k: v[0] for k, v in parse_qs(url.query).items()}
+                with state.lock:
+                    payload = state.browse(query.get("path", ""))
+                self._json(HTTPStatus.OK, payload)
+                return
+            if route == ("GET", "/api/injections"):
+                with state.lock:
+                    self._json(HTTPStatus.OK, state.snapshot())
+                return
+            if route == ("GET", "/api/results"):
+                with state.lock:
+                    self._json(HTTPStatus.OK, state.results())
+                return
+            if method == "GET" and url.path in (
+                "/api/signal",
+                "/api/peaks-of",
+                "/api/spectrum",
+                "/api/purity",
+            ):
+                query = {k: v[0] for k, v in parse_qs(url.query).items()}
+                with state.lock:
+                    if url.path == "/api/signal":
+                        payload = {
+                            "series": state.signal_series(
+                                _id_list(query.get("ids", "")),
+                                query.get("source", "aia"),
+                                query.get("center"),
+                                query.get("bw"),
+                            )
+                        }
+                    elif url.path == "/api/peaks-of":
+                        payload = state.peaks_of(query.get("id"))
+                    elif url.path == "/api/spectrum":
+                        payload = state.spectrum(query.get("id"), query.get("t"))
+                    else:
+                        payload = state.purity(query.get("id"), query.get("index"))
+                self._json(HTTPStatus.OK, payload)
+                return
+            if method == "POST" and url.path.startswith("/api/"):
+                body = self._body()
+                with state.lock:
+                    if url.path == "/api/open":
+                        state.open(body.get("path"))
+                        self._json(HTTPStatus.OK, state.snapshot())
+                    elif url.path == "/api/edit":
+                        state.edit(
+                            body.get("injection_id"),
+                            body.get("field"),
+                            body.get("value"),
+                        )
+                        self._json(HTTPStatus.OK, state.snapshot())
+                    elif url.path == "/api/peaks":
+                        state.set_definitions(body.get("definitions"))
+                        self._json(HTTPStatus.OK, state.snapshot())
+                    elif url.path == "/api/calibration":
+                        payload = state.calibration_of(
+                            body.get("peak"), body.get("model"), body.get("weight")
+                        )
+                        self._json(HTTPStatus.OK, payload)
+                    elif url.path == "/api/unit":
+                        state.set_unit(body.get("unit"))
+                        self._json(HTTPStatus.OK, state.snapshot())
+                    elif url.path == "/api/map-preview":
+                        self._json(HTTPStatus.OK, state.map_preview(body.get("text")))
+                    elif url.path == "/api/map-apply":
+                        report = state.map_apply(body.get("text"), body.get("mapping"))
+                        self._json(
+                            HTTPStatus.OK,
+                            {"report": report, "snapshot": state.snapshot()},
+                        )
+                    elif url.path == "/api/save":
+                        files = state.save(
+                            body.get("output_dir"), bool(body.get("overwrite"))
+                        )
+                        self._json(HTTPStatus.OK, {"files": files})
+                    elif url.path == "/api/view-figure":
+                        self._json(HTTPStatus.OK, {"files": state.view_figure(body)})
+                    elif url.path == "/api/spectra-figure":
+                        self._json(HTTPStatus.OK, {"files": state.spectra_figure(body)})
+                    else:
+                        raise ApiError(
+                            f"Unknown endpoint {url.path}", HTTPStatus.NOT_FOUND
+                        )
+                return
+            raise ApiError(f"Not found: {url.path}", HTTPStatus.NOT_FOUND)
+        except ApiError as exc:
+            self._json(exc.status, {"error": str(exc), **exc.extra})
+        except Exception as exc:
+            self._json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": f"Unexpected error: {type(exc).__name__}: {exc}"},
+            )
+
+    def do_GET(self):  # noqa: N802 - name fixed by BaseHTTPRequestHandler
+        self._dispatch("GET")
+
+    def do_POST(self):  # noqa: N802
+        self._dispatch("POST")
+
+
+class ChromafigServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, port: int = 0) -> None:
+        super().__init__((HOST, port), Handler)
+        self.state = AppState()
+
+    @property
+    def url(self) -> str:
+        host, port = self.server_address[:2]
+        return f"http://{host}:{port}/"
+
+
+def create_server(port: int = 0, initial_path: str | None = None) -> ChromafigServer:
+    """Bind to 127.0.0.1. port=0 lets the OS pick a free port.
+
+    If initial_path is given it is opened now; a failure is kept as text and shown
+    by the page instead of stopping the server.
+    """
+    server = ChromafigServer(port)
+    if initial_path:
+        try:
+            server.state.open(initial_path)
+        except ApiError as exc:
+            server.state.error = str(exc)
+    return server

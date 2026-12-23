@@ -1,1 +1,203 @@
 # chromafig
+
+chromafig turns an Agilent ChemStation sequence folder into publication figures and
+tidy CSV tables. It reads the peak tables ChemStation already integrated, lets you
+pick a retention time window for each compound, and writes an overlaid chromatogram,
+a per-condition quantification bar chart and two CSV files. Nothing has to be copied
+by hand into a spreadsheet or a plotting program.
+
+## Desktop app
+
+Download the installer for your operating system from the GitHub Releases page:
+
+- Windows: `.msi` or setup `.exe`
+- macOS: `.dmg` for Apple silicon (M1 or later). On an Intel Mac, install the
+  Python package as described under Install below.
+- Linux: `.deb` or `.AppImage`
+
+The desktop app does not need Python. Unsigned builds may show Windows SmartScreen.
+Choose **More info > Run anyway** to start the installer. macOS Gatekeeper may also
+block the app. Right-click the app and choose **Open** the first time.
+
+## Building the desktop app
+
+Developers can build the desktop app from the repository root. Install Python,
+Node.js and Rust first, then run:
+
+```
+pip install -e ".[build]"
+python scripts/build_sidecar.py
+npm install
+npx tauri build
+```
+
+The installers are written under `src-tauri/target/release/bundle/`. Cut a release
+by pushing a tag that starts with `v`, or run the release workflow from the Actions
+tab on GitHub.
+
+## Install
+
+Python 3.10 or newer is required. Install into a virtual environment inside the
+repository folder:
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -e .
+```
+
+A venv is needed because recent Linux distributions block `pip install` on the
+system Python (PEP 668). Run the tool as `.venv/bin/chromafig`, or activate the venv
+first. On Windows the paths are `.venv\Scripts\pip` and `.venv\Scripts\chromafig`.
+
+The runtime dependencies are numpy, scipy, matplotlib and rainbow-api. rainbow-api
+reads the DAD `.UV` files inside each `.D` folder for the spectrum views.
+
+## Run
+
+```
+chromafig
+```
+
+This starts a small server bound to `127.0.0.1` on a free port and opens it in your
+browser. If no browser opens, the address is printed in the terminal. You can also
+pass a sequence folder to open it on start:
+
+```
+chromafig path/to/sequence_folder
+```
+
+Press Ctrl+C in the terminal to stop. The command exits with code 0.
+
+## Six steps on screen
+
+1. Choose the sequence folder: paste its path, or click Browse and walk the folders.
+   Folders that hold .D injections are marked as sequences and open with one click.
+   The injection table appears.
+2. Edit sample names and conditions in the table, and tick the injections to include
+   in the figures. Import sample map (CSV) replaces names, conditions, roles, standard
+   concentrations and include flags in one step when the ChemStation sequence names
+   are out of date. Each CSV row names one injection by its .D name, its sequence
+   number (the digits at the start of the .D name) or its vial; you pick which column
+   goes into which field, and several columns can be joined into one condition. A
+   chosen column replaces the value and an empty name, condition or concentration
+   cell clears it. If any row has a problem, nothing is changed.
+3. Define one or more peaks: drag a window on the overlaid chromatogram, or type the
+   start and end times, and give each peak a name.
+4. Preview the figures and choose calibration settings.
+5. Review the live Results tables for peaks, condition summaries and calibrated concentrations. Filter rows, sort columns or copy a table into Excel or Prism without saving files.
+6. Save the figures, CSV tables and session when the review is finished.
+
+Edits are stored in a session file. The original ChemStation files are only read,
+never changed.
+
+## Signal viewer
+
+The chromatogram panel works like the ChemStation signal view.
+
+- Click an injection name to focus it. Ctrl+click (Cmd+click on a Mac) adds or removes
+  an injection from the overlay, and Shift+click adds every row since the last click,
+  as in the ChemStation sequence table. The Overlay column does the same with ticks.
+- Every drawn trace gets its ChemStation marks in its own colour: RT labels, the
+  integration baseline and drop lines at the peak start and end. A header line above
+  the plot names each trace the way ChemStation does, for example
+  `DAD1 A, Sig=280,4 Ref=off (sequence\001-INJ-1.D)`.
+- The peak table lists one drawn injection at a time; pick it from the menu above the
+  table. It includes the ChemStation peak Type (BB, BV, VV, VB).
+- Drag a box to zoom, use the mouse wheel to zoom in and out, and double-click to
+  reset. The cursor readout shows retention time and signal.
+- Switch between overlay (one axis) and stack (one trace per row).
+- Save this view writes the current range as SVG and PNG.
+- Click a time point to see the DAD spectrum there. Several spectra can be overlaid,
+  optionally normalized. You can also re-extract the chromatogram at another
+  wavelength and check peak purity.
+
+Peak areas and every number in `peaks.csv` and `summary.csv` still come from the
+ChemStation peak table in the AIA export. Signals re-extracted from the DAD file are
+for viewing and figures only. Peak purity is a match factor (cosine squared of two
+spectra times 1000). The up-slope and down-slope spectra are taken where the
+baseline-corrected total absorbance falls to half of the apex, and each is compared
+with the apex spectrum. It is not claimed to equal the ChemStation Purify value.
+No number is shown, only the reason, when the peak cannot be compared: fewer than
+five DAD scans, a corrected apex that is not positive, an apex below 10 times the
+noise (ICH Q2 quantitation convention; noise by the DER_SNR estimate), or a signal
+that reaches half height only at the edge of the peak window.
+
+## Output files
+
+For each peak definition `<peak>`:
+
+| File | Content |
+|---|---|
+| `<peak>_chromatogram.svg`, `.png` | Overlaid chromatograms of the included injections around the window |
+| `<peak>_quant.svg`, `.png` | Mean peak area per condition with individual injections and SD or SEM error bars |
+| `<peak>_calibration.svg`, `.png` | Standards and the fitted curve (only when the peak has a calibration) |
+| `<peak>_calibration.csv` | One row per standard: concentration, area, whether it was used, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ) |
+| `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, and a flag for areas outside the standard range or not detected |
+
+Once per run:
+
+| File | Content |
+|---|---|
+| `peaks.csv` | One row per injection and peak definition, including injections that were excluded or had no peak in the window |
+| `summary.csv` | One row per condition and peak definition: counts, mean, SD, SEM and CV of the area |
+| `chromafig.json` | Session: edits, peak definitions, chosen peaks and settings |
+
+With `P` peak definitions a save writes `4P` figure files and 2 CSV files, plus two
+figure files and two CSV files for each peak that has a calibration. CSV files
+are UTF-8 with BOM so that Excel opens non-ASCII sample names correctly. SVG text is
+kept as text, not converted to paths, so it stays editable.
+
+An injection with no peak in the window is reported as not detected, never as an
+area of 0. Means and spreads use detected injections only, and `summary.csv` reports
+how many injections were missing next to each mean.
+
+## Calibration
+
+Give the standard injections the role `standard` and a concentration (type it in the
+Conc. column or import it with the sample map), set the unit, and define the peak.
+The Calibration panel under the figure preview fits the standards that are included,
+have a concentration and were detected:
+
+- Models: straight line, straight line through the origin, and power (`area = a · c^b`,
+  fitted on log-log axes). R² is computed on the area scale for all three so they
+  can be compared.
+- Weighting `1/x` or `1/x²` for the straight lines. Over a wide concentration range an
+  unweighted line is set by the top standards and the low standards back-calculate
+  badly; the panel lists the worst back-calculated error of each model so the
+  difference is visible before you choose.
+- LOD and LOQ are given for unweighted straight lines only, as 3.3 and 10 times the
+  residual standard deviation over the slope (ICH Q2 calibration method). They are not
+  the blank-based limits.
+- A calibration needs at least three usable standards at two or more concentrations.
+
+## Supported ChemStation input
+
+One sequence folder from OpenLab CDS ChemStation Edition containing:
+
+| Path | Used for |
+|---|---|
+| `*.D/SAMPLE.XML` | Sample name and description (the default condition) |
+| `*.D/acq.txt` | Detection wavelength, flow, injection volume, column temperature |
+| `*.aia/*.cdf` | Detector signal and the integrated peak table (AIA / ANDI export) |
+
+Each `.cdf` file is matched to its `.D` folder through its `source_file_reference`
+attribute, not by file name order. Export the AIA files from ChemStation before
+opening the folder.
+
+## Limitations
+
+- Peak areas, heights, widths and symmetry come from the ChemStation integration in
+  the AIA export. chromafig does not re-integrate the signal or recompute areas.
+- Version 1 supports a single detection wavelength per sequence. A sequence whose
+  injections use different wavelengths is rejected.
+- Calibration curves and concentration conversion, significance testing, and a
+  command line interface for batch use are planned for a later version.
+
+## Development
+
+Tests use the standard library `unittest`. See [docs/rerun.md](docs/rerun.md) for
+the exact commands, including the optional reference sequence regression run.
+
+## License
+
+MIT
