@@ -107,7 +107,12 @@ class ReopenTest(SessionFlowCase):
         self.assertEqual(err["confirm"], "discard")
         self.assertEqual(err["edits"], 1)
         self.assertIn("Reload", err["error"])
-        self.assertIn("discard 1 edit?", err["error"])
+        self.assertIn(
+            "Your 1 change not saved stay in the autosave and are offered again right "
+            "after the reload.",
+            err["error"],
+        )
+        self.assertNotIn("discard", err["error"])
         kept = self.call("GET", "/api/injections")
         self.assertEqual(kept["injections"][0]["sample_name"], "renamed")
 
@@ -123,6 +128,130 @@ class ReopenTest(SessionFlowCase):
         self.assertIn(f"Open {other}", err["error"])
         snap = self.call("POST", "/api/open", {"path": other, "discard": True})
         self.assertEqual(snap["seq_dir"], other)
+
+    def test_leaving_names_the_change_count_and_the_autosave_that_keeps_it(
+        self,
+    ) -> None:
+        # R3-07: two changes to one cell are one edit; the question counts changes, as
+        # the note next to Save does, and the edits are offered again on return.
+        other = build_sequence(os.path.join(self.tmp, "other"))
+        self.call("POST", "/api/open", {"path": self.seq})
+        snap: dict = {}
+        for value in ("first", "second"):
+            snap = self.call(
+                "POST",
+                "/api/edit",
+                {"injection_id": IDS[0], "field": "sample_name", "value": value},
+            )
+        self.assertEqual((snap["edit_count"], snap["unsaved_changes"]), (1, 2))
+        err = self.call("POST", "/api/open", {"path": other}, expect=409)
+        self.assertEqual(err["edits"], 2)
+        self.assertEqual(
+            err["error"],
+            f"Open {other}? Your 2 changes not saved stay in the autosave and are "
+            "offered when you open SEQ demo again.",
+        )
+        self.call("POST", "/api/open", {"path": other, "discard": True})
+        back = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertIs(back["session_offer"]["autosave"], True)
+        self.assertEqual(back["session_offer"]["changes"], 2)
+        snap = self.call(
+            "POST", "/api/restore", {"path": back["session_offer"]["path"]}
+        )
+        self.assertEqual(snap["restored"]["changes"], 2)
+        self.assertEqual(snap["injections"][0]["sample_name"], "second")
+
+    def test_leaving_after_save_asks_nothing(self) -> None:
+        other = build_sequence(os.path.join(self.tmp, "other"))
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.call("POST", "/api/peaks", {"definitions": [PEAK]})
+        out = self.call("GET", "/api/injections")["output_dir"]
+        self.call("POST", "/api/save", {"output_dir": out})
+        snap = self.call("POST", "/api/open", {"path": other})
+        self.assertEqual(snap["seq_dir"], other)
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(
+            snap["session_offer"]["path"], os.path.join(out, "chromafig.json")
+        )
+
+    def test_opening_a_save_of_the_open_sequence_says_it_replaces_the_changes(
+        self,
+    ) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.call("POST", "/api/peaks", {"definitions": [PEAK]})
+        out = self.call("GET", "/api/injections")["output_dir"]
+        self.call("POST", "/api/save", {"output_dir": out})
+        self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "sample_name", "value": "later"},
+        )
+        saved = os.path.join(out, "chromafig.json")
+        err = self.call("POST", "/api/open", {"path": saved}, expect=409)
+        self.assertEqual(
+            err["error"],
+            f"Open the session {saved}? It replaces your 1 change not saved and "
+            "removes their autosave.",
+        )
+        self.assertTrue(autosave_path(self.seq).exists())
+
+
+class FirstChangeTest(SessionFlowCase):
+    def test_first_change_is_kept_before_the_input_fingerprints_are_in(self) -> None:
+        # R3-06: fingerprinting every input takes seconds on a slow disk. It runs when the
+        # sequence opens; the first change is answered and autosaved without waiting.
+        real_scan = server_module.session.scan_inputs
+        started, release = threading.Event(), threading.Event()
+
+        def slow_scan(path):
+            started.set()
+            self.assertTrue(release.wait(30), "the test never released the scan")
+            return real_scan(path)
+
+        self.addCleanup(release.set)
+        with mock.patch.object(server_module.session, "scan_inputs", slow_scan):
+            self.call("POST", "/api/open", {"path": self.seq})
+            self.assertTrue(started.wait(30))
+            snap = self.call(
+                "POST",
+                "/api/edit",
+                {"injection_id": IDS[0], "field": "sample_name", "value": "early"},
+            )
+            self.assertEqual(snap["unsaved_changes"], 1)
+            self.assertTrue(snap["undo"].startswith(f"Sample name of {IDS[0]}"))
+            kept = json.loads(autosave_path(self.seq).read_text(encoding="utf-8"))
+            self.assertEqual(kept["injections"][IDS[0]]["sample_name"], "early")
+            self.assertEqual(kept["inputs"], [])
+            self.assertFalse(self.server.state.inputs_ready.is_set())
+            release.set()
+            self.assertTrue(self.server.state.inputs_ready.wait(30))
+        kept = json.loads(autosave_path(self.seq).read_text(encoding="utf-8"))
+        self.assertEqual(kept["inputs"], real_scan(self.seq))
+        self.assertEqual(kept["injections"][IDS[0]]["sample_name"], "early")
+        self.assertEqual(kept["unsaved_changes"], 1)
+
+    def test_a_scan_of_a_sequence_left_behind_writes_nothing(self) -> None:
+        other = build_sequence(os.path.join(self.tmp, "other"))
+        real_scan = server_module.session.scan_inputs
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def scan(path):
+            if path == self.seq:
+                self.assertTrue(release.wait(30))
+            return real_scan(path)
+
+        with mock.patch.object(server_module.session, "scan_inputs", scan):
+            self.call("POST", "/api/open", {"path": self.seq})
+            first = self.server.state.inputs_ready
+            self.call("POST", "/api/peaks", {"definitions": [PEAK]})
+            self.call("POST", "/api/open", {"path": other, "discard": True})
+            self.assertTrue(self.server.state.inputs_ready.wait(30))
+            release.set()
+            self.assertTrue(first.wait(30))
+        kept = json.loads(autosave_path(self.seq).read_text(encoding="utf-8"))
+        self.assertEqual(kept["inputs"], [])
+        self.assertEqual(self.server.state._inputs, real_scan(other))
 
 
 class OutputFolderTest(SessionFlowCase):
@@ -262,6 +391,7 @@ class RestoreTest(SessionFlowCase):
         self.assertIs(entry["session"], True)
         self.assertIs(entry["sequence"], False)
 
+
 class AutosaveTest(SessionFlowCase):
     def rows(self, snap: dict) -> dict:
         return {r["injection_id"]: r for r in snap["injections"]}
@@ -305,7 +435,9 @@ class AutosaveTest(SessionFlowCase):
         self.assertFalse(autosave_path(self.seq).exists())
         self.restart()
         snap = self.call("POST", "/api/open", {"path": self.seq})
-        self.assertEqual(snap["session_offer"]["path"], os.path.join(out, "chromafig.json"))
+        self.assertEqual(
+            snap["session_offer"]["path"], os.path.join(out, "chromafig.json")
+        )
         self.assertIs(snap["session_offer"]["autosave"], False)
 
     def test_table_work_before_any_peak_is_saved_as_the_session_alone(self) -> None:
@@ -411,13 +543,17 @@ class OpenFolderTest(SessionFlowCase):
 
     def test_file_manager_gets_the_folder_and_nothing_to_run(self) -> None:
         folder = self.tmp
-        with mock.patch.object(server_module.subprocess, "Popen") as popen, mock.patch.object(
-            server_module.sys, "platform", "linux"
-        ), mock.patch.object(server_module.os, "name", "posix"):
+        with (
+            mock.patch.object(server_module.subprocess, "Popen") as popen,
+            mock.patch.object(server_module.sys, "platform", "linux"),
+            mock.patch.object(server_module.os, "name", "posix"),
+        ):
             server_module._open_in_file_manager(folder)
         self.assertEqual(popen.call_args.args[0], ["xdg-open", folder])
-        with mock.patch.object(server_module.subprocess, "Popen") as popen, mock.patch.object(
-            server_module.sys, "platform", "darwin"
-        ), mock.patch.object(server_module.os, "name", "posix"):
+        with (
+            mock.patch.object(server_module.subprocess, "Popen") as popen,
+            mock.patch.object(server_module.sys, "platform", "darwin"),
+            mock.patch.object(server_module.os, "name", "posix"),
+        ):
             server_module._open_in_file_manager(folder)
         self.assertEqual(popen.call_args.args[0], ["open", folder])

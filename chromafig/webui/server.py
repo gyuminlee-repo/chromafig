@@ -229,8 +229,15 @@ class AppState:
         # The offered session as read at open: a restore applies it even after later edits
         # have replaced the autosave file it came from.
         self._offer_data: dict | None = None
-        # Input fingerprints of the loaded sequence for the autosave, taken once.
+        # Input fingerprints of the loaded sequence for the autosave. A thread takes them
+        # when the sequence opens (seconds for a large folder on a slow disk), so the first
+        # change is kept at once; the event is set once they are in.
         self._inputs: list[dict] | None = None
+        self.inputs_ready = threading.Event()
+        self.inputs_ready.set()
+        # The autosave file was written before the fingerprints were in: the scan thread
+        # writes it again with them.
+        self._autosave_needs_inputs = False
         # Folders written into in this run (normcase paths); Open folder opens only these.
         self.written_dirs: set[str] = set()
 
@@ -301,8 +308,8 @@ class AppState:
         self, path: object, discard: bool = False, as_session: bool = False
     ) -> None:
         """Open a sequence folder, or a saved session (its chromafig.json or the folder
-        that holds it). Replacing a sequence that has edits needs discard=True; without
-        it the reply is HTTP 409 with confirm='discard' and the edit count."""
+        that holds it). Leaving a sequence with changes not saved needs discard=True;
+        without it the reply is HTTP 409 with confirm='discard' and the change count."""
         if not isinstance(path, str) or not path.strip():
             raise ApiError("Enter the path of a ChemStation sequence folder.")
         target = _user_path(path)
@@ -315,23 +322,36 @@ class AppState:
                 )
             self.open_session(session_file, discard)
             return
-        if self.seq_dir and _same_path(target, self.seq_dir):
-            action = f"Reload {target} from disk"
-        else:
-            action = f"Open {target}"
-        self._confirm_discard(discard, action)
+        reload = bool(self.seq_dir) and _same_path(target, self.seq_dir)
+        action = f"Reload {target} from disk" if reload else f"Open {target}"
+        self._confirm_discard(discard, action, "reload" if reload else "leave")
         self._load(target)
         self.session_offer, self._offer_data = self._find_session(target)
 
-    def _confirm_discard(self, discard: bool, action: str) -> None:
-        count = self.edit_count()
-        if count and not discard:
-            raise ApiError(
-                f"{action} and discard {count} edit{'s' if count != 1 else ''}?",
-                HTTPStatus.CONFLICT,
-                confirm="discard",
-                edits=count,
+    def _confirm_discard(self, discard: bool, action: str, kind: str) -> None:
+        """Ask before leaving the open sequence with changes not saved yet. They stay in
+        its autosave and are offered when it is opened again (kind 'leave') or right after
+        a reload ('reload'); a Save of the same sequence replaces them and removes the
+        autosave ('replace'). Nothing is asked when every change is saved."""
+        count = self.unsaved_changes
+        if not count or not self.edit_count() or discard:
+            return
+        changes = f"{count} change{'s' if count != 1 else ''} not saved"
+        if kind == "replace":
+            question = (
+                f"{action}? It replaces your {changes} and removes their autosave."
             )
+        elif kind == "reload":
+            question = (
+                f"{action}? Your {changes} stay in the autosave and are offered "
+                "again right after the reload."
+            )
+        else:
+            question = (
+                f"{action}? Your {changes} stay in the autosave and are offered when "
+                f"you open {os.path.basename(self.seq_dir or '')} again."
+            )
+        raise ApiError(question, HTTPStatus.CONFLICT, confirm="discard", edits=count)
 
     def open_session(self, path: str, discard: bool = False) -> None:
         """Open the sequence a session file was saved from and re-apply its edits."""
@@ -344,7 +364,15 @@ class AppState:
                 f"The session {path} was saved from {source}, which is not found. "
                 "Open the moved sequence folder first, then restore the session."
             )
-        self._confirm_discard(discard, f"Open the session {path}")
+        # A Save of the open sequence replaces its autosave; any other keeps it.
+        replaces = (
+            not data.get("autosave")
+            and bool(self.seq_dir)
+            and _same_path(source, self.seq_dir)
+        )
+        self._confirm_discard(
+            discard, f"Open the session {path}", "replace" if replaces else "leave"
+        )
         self._load(source)
         self._apply_session(path, data)
 
@@ -585,6 +613,7 @@ class AppState:
             "stale_inputs": stale,
             "unknown_ids": unknown,
             "autosave": auto,
+            "changes": int(data.get("unsaved_changes") or 0) if auto else 0,
         }
         # An autosave brings back its count of changes not saved yet; a Save has none, and
         # an autosave that differs from it would be offered again on the next start.
@@ -670,6 +699,15 @@ class AppState:
             self.last_saved_at = None
             self._offer_data = None
             self._inputs = None
+            self._autosave_needs_inputs = False
+            ready = threading.Event()
+            self.inputs_ready = ready
+            threading.Thread(
+                target=self._scan_inputs,
+                args=(seq_dir, ready),
+                name="chromafig-inputs",
+                daemon=True,
+            ).start()
             # The table as read is the baseline: only a change from it is autosaved, so
             # opening a sequence never replaces an autosave that is offered for restore.
             self._autosaved = self._change_key(self._autosave_payload())
@@ -696,11 +734,33 @@ class AppState:
             return
         self._autosaved = key
         self.unsaved_changes += 1
-        target = autosave_path(self.seq_dir)
+        # Until the fingerprints are in, the change is kept without them and the scan
+        # thread writes the file again.
+        self._autosave_needs_inputs = self._inputs is None
+        self._write_autosave(payload)
+
+    def _scan_inputs(self, seq_dir: str, ready: threading.Event) -> None:
+        """Thread body: fingerprint the inputs of seq_dir as opened, then complete an
+        autosave that was written before they were in. A newer open wins."""
         try:
-            if self._inputs is None:
-                self._inputs = session.scan_inputs(self.seq_dir)
-            payload["inputs"] = self._inputs
+            try:
+                inputs = session.scan_inputs(seq_dir)
+            except OSError:
+                inputs = []
+            with self.lock:
+                if self.inputs_ready is not ready:
+                    return
+                self._inputs = inputs
+                if self._autosave_needs_inputs:
+                    self._autosave_needs_inputs = False
+                    self._write_autosave(self._autosave_payload())
+        finally:
+            ready.set()
+
+    def _write_autosave(self, payload: dict) -> None:
+        target = autosave_path(self.require_open())
+        try:
+            payload["inputs"] = self._inputs or []
             payload["autosave"] = True
             payload["unsaved_changes"] = self.unsaved_changes
             payload["last_saved_at"] = self.last_saved_at
@@ -717,6 +777,7 @@ class AppState:
     def _drop_autosave(self) -> None:
         """Remove the autosave once a Save or a restored Save holds the same edits."""
         target = autosave_path(self.require_open())
+        self._autosave_needs_inputs = False
         try:
             target.unlink(missing_ok=True)
         except OSError as exc:

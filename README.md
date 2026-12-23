@@ -156,9 +156,14 @@ Edits are stored in a session file. The original ChemStation files are only read
 never changed. Between Saves every accepted change is also kept in an autosave file
 of the per-user config folder (`autosave/` next to `output_folders.json`), so closing
 the app or restarting the PC loses nothing: the next start offers the changes not
-saved yet when they are newer than the last Save. A note next to Save and above the
-table counts them, and the browser asks before the page is closed while there are
-any.
+saved yet when they are newer than the last Save. A change is kept the moment the app
+accepts it, also right after a large sequence opens: the fingerprints of the input
+files are taken in the background meanwhile. A note next to Save and above the table
+counts the changes, says "Saving change ..." while one is still on its way, and the
+browser asks before the page is closed while any is not saved. Opening another
+sequence with changes not saved asks first and says they stay in the autosave and are
+offered when you open this sequence again; after a Save it asks nothing. Cancel keeps
+the open sequence in the path field.
 
 Each sequence saves into its own folder, `chromafig_out/<sequence name>` next to the
 sequence, so two sequences of one project never overwrite the files of the other. The
@@ -169,7 +174,9 @@ calibration choices, error bar choice, figure condition list, figure width and
 statistics settings; it warns when an input file changed since the save. Open session
 file (or Load on an output folder) does the same for a session saved elsewhere.
 Clicking the open sequence again only scrolls to its table, and Load on the same
-folder asks before it throws edits away.
+folder reloads it from disk after asking; the changes not saved are offered again right
+after the reload. Opening a saved session of the open sequence asks first, because it
+replaces the changes not saved and removes their autosave.
 
 ## Signal viewer
 

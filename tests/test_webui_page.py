@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from chromafig.webui import server as server_module
-from tests.test_webui import IDS, ServerCase
+from tests.test_webui import IDS, ServerCase, build_sequence
 
 ANSWER_TIMEOUT_S = 30.0
 
@@ -243,6 +243,7 @@ const nextFolder = () => new Promise((resolve) => {
   showFolder = (data) => { showFolder = original; original(data); resolve(); };
 });
 """
+
 
 @unittest.skipUnless(
     hasattr(os, "posix_spawn") and chrome_path(),
@@ -1044,7 +1045,12 @@ class PageTest(ServerCase):
         )
         self.assertEqual(
             state["signal"],
-            {"peaksFit": True, "minor": "none", "saveAfterPlot": True, "dadHidden": True},
+            {
+                "peaksFit": True,
+                "minor": "none",
+                "saveAfterPlot": True,
+                "dadHidden": True,
+            },
         )
         self.assertTrue(state["defsFit"])
         self.assertTrue(state["removeShown"])
@@ -1137,6 +1143,93 @@ class PageTest(ServerCase):
         for note in state["after"]["notes"]:
             self.assertTrue(note.startswith("Every change is saved ("), note)
 
+    def test_change_in_flight_says_saving_and_counts_as_not_saved(self) -> None:
+        # R3-06: until the server has kept a change, the note says so and leaving asks.
+        self.load()
+        out = os.path.join(os.path.dirname(self.seq), "saved")
+        self.call("POST", "/api/save", {"output_dir": out})
+        state = self.js(
+            f"""
+            render(await api("GET", "/api/injections"));
+            const asks = () => {{
+              const event = new Event("beforeunload", {{ cancelable: true }});
+              window.dispatchEvent(event);
+              return event.defaultPrevented;
+            }};
+            const note = () => document.querySelector("#unsaved-note");
+            const real = fetchApi;
+            let release;
+            const held = new Promise((resolve) => {{ release = resolve; }});
+            fetchApi = async (...args) => {{ await held; return real(...args); }};
+            let during;
+            try {{
+              const before = {{ text: note().textContent, asks: asks() }};
+              const change = api("POST", "/api/edit", {{ injection_id: {json.dumps(IDS[0])}, field: "condition", value: "held" }});
+              during = {{ text: note().textContent, table: document.querySelector("#table-unsaved").textContent,
+                         busy: note().getAttribute("aria-busy"), asks: asks(), before }};
+              release();
+              render(await change);
+            }} finally {{
+              fetchApi = real;
+            }}
+            return {{ during, after: {{ text: note().textContent, busy: note().getAttribute("aria-busy"), asks: asks() }} }};
+            """
+        )
+        self.assertTrue(
+            state["during"]["before"]["text"].startswith("Every change is saved (")
+        )
+        self.assertFalse(state["during"]["before"]["asks"])
+        self.assertEqual(state["during"]["text"], "Saving change ...")
+        self.assertEqual(state["during"]["table"], "Saving change ...")
+        self.assertEqual(state["during"]["busy"], "true")
+        self.assertTrue(state["during"]["asks"])
+        self.assertTrue(
+            state["after"]["text"].startswith("1 change since the last save (")
+        )
+        self.assertEqual(state["after"]["busy"], "false")
+        self.assertTrue(state["after"]["asks"])
+
+    def test_cancelled_open_keeps_the_path_and_the_offer_counts_changes(self) -> None:
+        # R3-07: the question names the autosave, Cancel puts the open sequence back in the
+        # path field, and coming back offers the same count of changes.
+        self.load()
+        other = build_sequence(os.path.join(self.tmp, "other"))
+        state = self.js(
+            f"""
+            const asked = [];
+            const original = window.confirm;
+            window.confirm = (message) => {{ asked.push(message); return false; }};
+            try {{
+              document.querySelector("#seq-path").value = {json.dumps(other)};
+              await openPath({{ path: {json.dumps(other)} }});
+            }} finally {{
+              window.confirm = original;
+            }}
+            return {{ asked, path: document.querySelector("#seq-path").value, open: app.snap.seq_dir }};
+            """
+        )
+        self.assertEqual(
+            state["asked"],
+            [
+                f"Open {other}? Your 1 change not saved stay in the autosave and are "
+                "offered when you open SEQ demo again."
+            ],
+        )
+        self.assertEqual(state["path"], self.seq)
+        self.assertEqual(state["open"], self.seq)
+        self.call("POST", "/api/open", {"path": other, "discard": True})
+        self.call("POST", "/api/open", {"path": self.seq})
+        text = self.js(
+            'render(await api("GET", "/api/injections"));'
+            ' return document.querySelector("#session-offer-text").textContent;'
+        )
+        self.assertTrue(
+            text.startswith(
+                "Restore 1 change from your last session? They were kept automatically up to "
+            ),
+            text,
+        )
+
     def test_save_before_any_peak_says_only_the_session_was_written(self) -> None:
         self.call("POST", "/api/open", {"path": self.seq})
         self.call(
@@ -1161,7 +1254,9 @@ class PageTest(ServerCase):
         )
         self.assertEqual(state["error"], "")
         self.assertEqual(state["files"], [os.path.join(out, "chromafig.json")])
-        self.assertTrue(state["count"].startswith("Only the session (chromafig.json) was written"))
+        self.assertTrue(
+            state["count"].startswith("Only the session (chromafig.json) was written")
+        )
 
     def test_untick_on_a_peaks_row_names_the_other_peaks_with_undo(self) -> None:
         # R3-04: Include is one switch for every peak; Peak B has no peak in the fixture.
@@ -1242,7 +1337,9 @@ class PageTest(ServerCase):
             },
         )
         self.assertTrue(state["onChromatogram"])
-        self.assertIn("Only pairs with p < 0.05 get a bracket;", state["onlySignificant"])
+        self.assertIn(
+            "Only pairs with p < 0.05 get a bracket;", state["onlySignificant"]
+        )
         self.assertIn("Every tested pair gets a bracket;", state["every"])
 
     def test_save_lists_fits_to_check_with_a_way_to_their_panel(self) -> None:
@@ -1298,10 +1395,13 @@ class PageTest(ServerCase):
                       spans: document.querySelectorAll("#saved-files .files__note").length }};
             """
         )
-        self.assertTrue(state["note"].startswith("Copied Peak A concentrations"), state["note"])
+        self.assertTrue(
+            state["note"].startswith("Copied Peak A concentrations"), state["note"]
+        )
         self.assertIn(flag, state["note"])
         self.assertEqual(
-            state["items"], ["/out/peaks.csv", f"/out/Peak A_concentration_prism.csv{flag}"]
+            state["items"],
+            ["/out/peaks.csv", f"/out/Peak A_concentration_prism.csv{flag}"],
         )
         self.assertEqual(state["spans"], 1)
 

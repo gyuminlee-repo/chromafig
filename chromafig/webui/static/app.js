@@ -25,6 +25,8 @@ const app = {
   outDirFor: null,
   outDirShown: null,
   ignoredOffer: null,
+  // Change requests sent and not answered yet: counted as not saved until the server keeps them.
+  changesInFlight: 0,
   // The Data folders panel picks the step 06 output folder instead of opening sequences.
   pickOutput: false,
   browsePath: "",
@@ -56,7 +58,32 @@ class ApiFailure extends Error {
   }
 }
 
+// Requests that change what a session holds; the server autosaves each one before it answers.
+const CHANGE_URLS = new Set([
+  "/api/edit",
+  "/api/undo",
+  "/api/peaks",
+  "/api/calibration",
+  "/api/figure-options",
+  "/api/statistics",
+  "/api/unit",
+  "/api/levels",
+  "/api/map-apply",
+]);
+
 async function api(method, url, body) {
+  if (method !== "POST" || !CHANGE_URLS.has(url.split("?")[0])) return fetchApi(method, url, body);
+  app.changesInFlight += 1;
+  renderUnsaved(app.snap || {});
+  try {
+    return await fetchApi(method, url, body);
+  } finally {
+    app.changesInFlight -= 1;
+    renderUnsaved(app.snap || {});
+  }
+}
+
+async function fetchApi(method, url, body) {
   let response;
   try {
     response = await fetch(url, {
@@ -849,8 +876,11 @@ function renderSession(snap) {
     const stale = offer.stale_inputs.length
       ? ` ${plural(offer.stale_inputs.length, "input file")} changed since then; peaks will come from the current files.`
       : "";
+    // An autosave counts its changes like the note next to Save; one from before that count
+    // names its edits.
+    const kept = offer.changes ? plural(offer.changes, "change") : plural(offer.edits, "edit");
     $("#session-offer-text").textContent = offer.autosave
-      ? `Restore ${plural(offer.edits, "edit")} from your last session? ${plural(offer.changes, "change")} up to ${formatWhen(offer.saved_at)} ${offer.changes === 1 ? "was" : "were"} kept automatically and not saved to an output folder yet.${stale}`
+      ? `Restore ${kept} from your last session? They were kept automatically up to ${formatWhen(offer.saved_at)} and not saved to an output folder yet.${stale}`
       : `Restore ${plural(offer.edits, "edit")} saved ${formatWhen(offer.saved_at)} in ${offer.path}?${stale}`;
     $("#session-offer-text").title = offer.path;
     $("#session-restore").onclick = (event) => restoreSession(offer.path, event.currentTarget);
@@ -863,7 +893,7 @@ function renderSession(snap) {
   $("#session-restored").hidden = !done;
   if (done) {
     $("#session-restored").textContent = done.autosave
-      ? `Restored ${plural(done.edits, "edit")} kept automatically up to ${formatWhen(done.saved_at)}. Save in step 06 writes them with the figures.`
+      ? `Restored ${done.changes ? plural(done.changes, "change") : plural(done.edits, "edit")} kept automatically up to ${formatWhen(done.saved_at)}. Save in step 06 writes them with the figures.`
       : `Restored ${plural(done.edits, "edit")} saved ${formatWhen(done.saved_at)} from ${done.path}.`;
   }
 }
@@ -872,9 +902,12 @@ function renderSession(snap) {
    autosave for the next start; Save writes them into the output folder with the figures. */
 function renderUnsaved(snap) {
   const count = snap.unsaved_changes || 0;
+  const pending = app.changesInFlight;
   const when = snap.last_saved_at ? formatWhen(snap.last_saved_at) : null;
   let text = "";
-  if (count) {
+  if (pending) {
+    text = pending === 1 ? "Saving change ..." : `Saving ${pending} changes ...`;
+  } else if (count) {
     text = when
       ? `${plural(count, "change")} since the last save (${when}), kept for the next start until you Save.`
       : `${plural(count, "change")} not saved to an output folder yet, kept for the next start until you Save.`;
@@ -884,14 +917,15 @@ function renderUnsaved(snap) {
   for (const id of ["#unsaved-note", "#table-unsaved"]) {
     $(id).textContent = text;
     $(id).hidden = !text;
-    $(id).classList.toggle("is-unsaved", count > 0);
+    $(id).classList.toggle("is-unsaved", count > 0 || pending > 0);
+    $(id).setAttribute("aria-busy", pending ? "true" : "false");
   }
 }
 
 // Closing or reloading the page keeps the edits (the server holds them and autosaves them),
 // but figures and CSVs of changes not saved yet are not written: the browser asks first.
 window.addEventListener("beforeunload", (event) => {
-  if (!app.snap?.unsaved_changes) return;
+  if (!app.snap?.unsaved_changes && !app.changesInFlight) return;
   event.preventDefault();
   event.returnValue = "";
 });
@@ -4352,7 +4386,11 @@ async function openPath(body, button) {
       snap = await api("POST", "/api/open", body);
     } catch (error) {
       if (error.status !== 409 || error.data.confirm !== "discard") throw error;
-      if (!window.confirm(error.message)) return;
+      if (!window.confirm(error.message)) {
+        // The open sequence stays: the path field names it again, so a later Load reads it.
+        if (app.snap?.open) $("#seq-path").value = app.snap.seq_dir;
+        return;
+      }
       snap = await api("POST", "/api/open", { ...body, discard: true });
     }
     app.tableShape = "";
