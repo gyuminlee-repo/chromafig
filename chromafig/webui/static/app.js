@@ -23,6 +23,8 @@ const app = {
   figureTicket: 0,
   figureTimer: null,
   outDirFor: null,
+  outDirShown: null,
+  ignoredOffer: null,
   results: {
     data: null,
     filter: "",
@@ -132,11 +134,17 @@ function render(snap) {
     browseTo("");
   }
   if (app.outDirFor !== snap.seq_dir) {
-    $("#out-dir").value = snap.default_output_dir;
     app.outDirFor = snap.seq_dir;
     $("#saved").hidden = true;
     resetSignal(snap);
   }
+  // The server's folder for this sequence changes on open, restore and save; typing in the
+  // field does not change it, so a render after an edit keeps what the user typed.
+  if (app.outDirShown !== snap.output_dir) {
+    $("#out-dir").value = snap.output_dir;
+    app.outDirShown = snap.output_dir;
+  }
+  renderSession(snap);
   renderAcquisition(snap);
   renderWarnings(snap.warnings);
   renderUnassigned(snap.unassigned);
@@ -482,6 +490,40 @@ function renderAcquisition(snap) {
     el("div", { className: "chip" }, el("dt", {}, "Injections"), el("dd", {}, String(snap.injections.length))),
   );
   box.hidden = false;
+}
+
+function formatWhen(iso) {
+  const when = new Date(iso);
+  return Number.isNaN(when.getTime()) ? iso : when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function plural(count, word) {
+  return `${count} ${word}${count === 1 ? "" : "s"}`;
+}
+
+/* A saved chromafig.json for this sequence: offer to restore it, or say what a restore applied. */
+function renderSession(snap) {
+  const offer = snap.session_offer;
+  const box = $("#session-offer");
+  box.hidden = !offer || app.ignoredOffer === offer.path;
+  if (offer) {
+    const stale = offer.stale_inputs.length
+      ? ` ${plural(offer.stale_inputs.length, "input file")} changed since then; peaks will come from the current files.`
+      : "";
+    $("#session-offer-text").textContent =
+      `Restore ${plural(offer.edits, "edit")} saved ${formatWhen(offer.saved_at)} in ${offer.path}?${stale}`;
+    $("#session-restore").onclick = (event) => restoreSession(offer.path, event.currentTarget);
+    $("#session-ignore").onclick = () => {
+      app.ignoredOffer = offer.path;
+      box.hidden = true;
+    };
+  }
+  const done = snap.restored;
+  $("#session-restored").hidden = !done;
+  if (done) {
+    $("#session-restored").textContent =
+      `Restored ${plural(done.edits, "edit")} saved ${formatWhen(done.saved_at)} from ${done.path}.`;
+  }
 }
 
 function renderWarnings(warnings) {
@@ -1916,19 +1958,52 @@ new ResizeObserver(() => {
   }
 }).observe($("#step-signal"));
 
-$("#open-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
+/* Re-opening the same folder may follow a re-export or re-integration, and a restore changes labels
+   and colours; drop cached traces and peaks and invalidate any request still in flight so it
+   cannot refill the cache with old peaks. */
+function dropSignalCache() {
+  clearTimeout(sig.timer);
+  sig.ticket += 1;
+  sig.peakCache = new Map();
+  sig.key = "";
+}
+
+/* POST /api/open. When it would throw away edits the server answers 409; ask, then resend. */
+async function openPath(body, button) {
   await run(async () => {
+    let snap;
+    try {
+      snap = await api("POST", "/api/open", body);
+    } catch (error) {
+      if (error.status !== 409 || error.data.confirm !== "discard") throw error;
+      if (!window.confirm(error.message)) return;
+      snap = await api("POST", "/api/open", { ...body, discard: true });
+    }
     app.tableShape = "";
-    const snap = await api("POST", "/api/open", { path: $("#seq-path").value });
-    // Re-opening the same folder may follow a re-export or re-integration; drop cached traces and peaks
-    // and invalidate any request still in flight so it cannot refill the cache with old peaks.
-    clearTimeout(sig.timer);
-    sig.ticket += 1;
-    sig.peakCache = new Map();
-    sig.key = "";
+    app.ignoredOffer = null;
+    dropSignalCache();
     render(snap);
-  }, event.submitter);
+  }, button);
+}
+
+async function restoreSession(path, button) {
+  const current = app.snap?.edit_count || 0;
+  if (current && !window.confirm(`Replace your ${plural(current, "current edit")} with the saved session?`)) return;
+  await run(async () => {
+    const snap = await api("POST", "/api/restore", { path });
+    app.tableShape = "";
+    dropSignalCache();
+    render(snap);
+  }, button);
+}
+
+$("#open-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  openPath({ path: $("#seq-path").value }, event.submitter);
+});
+
+$("#open-session").addEventListener("click", (event) => {
+  openPath({ path: $("#seq-path").value, session: true }, event.currentTarget);
 });
 
 /* Folder panel: walk the data folders the way the ChemStation navigation tree does and open a
@@ -1955,7 +2030,9 @@ async function browseTo(path) {
     $("#browse-root").replaceChildren(
       ...data.roots.map((r) => el("option", { value: r.path, selected: r === current }, r.name)),
     );
-    const item = (label, sequence, path, onclick) =>
+    // tag: "sequence" for a folder of .D injections, "session" for an output folder with a chromafig.json.
+    const tagOf = (e) => (e.sequence ? "sequence" : e.session ? "session" : "");
+    const item = (label, tag, path, onclick) =>
       el(
         "li",
         {},
@@ -1963,24 +2040,30 @@ async function browseTo(path) {
           "button",
           {
             type: "button",
-            title: path,
-            className: `browser__item${sequence ? " browser__item--seq" : ""}${path === app.seqDir ? " browser__item--current" : ""}`,
+            title: path === app.seqDir ? `${path} (open now)` : path,
+            className: `browser__item${tag ? " browser__item--seq" : ""}${path === app.seqDir ? " browser__item--current" : ""}`,
             onclick,
           },
           label,
-          sequence ? el("span", { className: "browser__tag" }, "sequence") : "",
+          tag ? el("span", { className: "browser__tag" }, tag) : "",
         ),
       );
     const items = data.entries.map((e) =>
-      item(e.name, e.sequence, e.path, () => (e.sequence ? openSequence(e.path) : browseTo(e.path))),
+      item(e.name, tagOf(e), e.path, () => (tagOf(e) ? openSequence(e.path) : browseTo(e.path))),
     );
-    if (data.sequence) items.unshift(item("Open this folder", true, data.path, () => openSequence(data.path)));
+    if (tagOf(data)) items.unshift(item("Open this folder", tagOf(data), data.path, () => openSequence(data.path)));
     if (items.length === 0) items.push(el("li", { className: "browser__empty" }, "No sub-folders here."));
     $("#browse-list").replaceChildren(...items);
   });
 }
 
+/* A click on the sequence that is already open only scrolls to its table: reloading would throw
+   away the edits. A reload from disk stays available through Load, which asks first. */
 function openSequence(path) {
+  if (app.snap?.open && path === app.seqDir) {
+    $("#step-table").scrollIntoView({ block: "start", behavior: "smooth" });
+    return;
+  }
   $("#seq-path").value = path;
   $("#open-form").requestSubmit();
 }

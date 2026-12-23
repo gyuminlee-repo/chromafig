@@ -5,7 +5,9 @@ are only read. Writing happens on save, into the output folder the user picks.
 
 Endpoints:
     GET  /                      the page
-    POST /api/open              {path}
+    POST /api/open              {path, discard?, session?}  a sequence folder, a saved
+                                chromafig.json or the output folder that holds one
+    POST /api/restore           {path}  re-apply a saved session to the open sequence
     GET  /api/injections
     GET  /api/results
     POST /api/edit              {injection_id, field, value}
@@ -31,6 +33,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import warnings
 from collections import Counter
@@ -77,6 +80,9 @@ FIGURE_KINDS = ("chromatogram", "quant")
 SOURCES = ("aia", "dad")
 VIEW_MODES = ("overlay", "stack")
 MAX_BODY_BYTES = 1_000_000
+SESSION_FILE = "chromafig.json"
+# Remembered output folder per sequence, in the per-user config folder.
+OUTPUT_FOLDERS_FILE = "output_folders.json"
 # Peak names become file names, so keep them portable across Windows and Linux.
 _BAD_NAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -117,6 +123,12 @@ class AppState:
         # 피크 정의 이름마다 고른 검량선 (모델, 가중치)
         self.calibrations: dict[str, tuple[str, str]] = {}
         self.concentration_unit = ""
+        # A saved session that matches the open sequence and has not been restored yet.
+        self.session_offer: dict | None = None
+        # What the last restore applied, shown once on the page.
+        self.restored: dict | None = None
+        # Output folder per sequence (normcase path), read from the config folder.
+        self.output_dirs: dict[str, str] = _read_output_dirs()
         # DAD cubes load lazily on first use; None marks a .D folder without .UV.
         self.cube_lock = threading.Lock()
         self.cubes: dict[str, spectra.DadCube | None] = {}
@@ -159,6 +171,7 @@ class AppState:
                     "name": entry.name,
                     "path": entry.path,
                     "sequence": _holds_injections(entry.path),
+                    "session": os.path.isfile(os.path.join(entry.path, SESSION_FILE)),
                 }
             )
         parent = os.path.dirname(where)
@@ -166,14 +179,223 @@ class AppState:
             "path": where,
             "parent": parent if parent != where else None,
             "sequence": _holds_injections(where),
+            "session": os.path.isfile(os.path.join(where, SESSION_FILE)),
             "entries": entries,
             "roots": _roots(),
         }
 
-    def open(self, path: object) -> None:
+    def open(
+        self, path: object, discard: bool = False, as_session: bool = False
+    ) -> None:
+        """Open a sequence folder, or a saved session (its chromafig.json or the folder
+        that holds it). Replacing a sequence that has edits needs discard=True; without
+        it the reply is HTTP 409 with confirm='discard' and the edit count."""
         if not isinstance(path, str) or not path.strip():
             raise ApiError("Enter the path of a ChemStation sequence folder.")
-        seq_dir = _user_path(path)
+        target = _user_path(path)
+        session_file = _session_file_at(target)
+        if as_session or session_file:
+            if not session_file:
+                raise ApiError(
+                    f"{target} is not a session file. Pick a saved {SESSION_FILE} "
+                    "or the output folder that holds one."
+                )
+            self.open_session(session_file, discard)
+            return
+        if self.seq_dir and _same_path(target, self.seq_dir):
+            action = f"Reload {target} from disk"
+        else:
+            action = f"Open {target}"
+        self._confirm_discard(discard, action)
+        self._load(target)
+        self.session_offer = self._find_session(target)
+
+    def _confirm_discard(self, discard: bool, action: str) -> None:
+        count = self.edit_count()
+        if count and not discard:
+            raise ApiError(
+                f"{action} and discard {count} edit{'s' if count != 1 else ''}?",
+                HTTPStatus.CONFLICT,
+                confirm="discard",
+                edits=count,
+            )
+
+    def open_session(self, path: str, discard: bool = False) -> None:
+        """Open the sequence a session file was saved from and re-apply its edits."""
+        data = _read_session(path)
+        source = data.get("source_path")
+        if not isinstance(source, str) or not source:
+            raise ApiError(f"{path} does not name the sequence it was saved from.")
+        if not os.path.isdir(source):
+            raise ApiError(
+                f"The session {path} was saved from {source}, which is not found. "
+                "Open the moved sequence folder first, then restore the session."
+            )
+        self._confirm_discard(discard, f"Open the session {path}")
+        self._load(source)
+        self._apply_session(path, data)
+
+    def restore(self, path: object) -> None:
+        """Re-apply a saved session to the open sequence, replacing current edits."""
+        seq_dir = self.require_open()
+        if not isinstance(path, str) or not path.strip():
+            raise ApiError("Enter the path of a saved session file.")
+        session_file = _session_file_at(_user_path(path))
+        if not session_file:
+            raise ApiError(f"No {SESSION_FILE} at {path}.")
+        data = _read_session(session_file)
+        if not _same_path(data.get("source_path"), seq_dir):
+            raise ApiError(
+                f"{session_file} was saved from {data.get('source_path')!r}, "
+                f"not from the open sequence {seq_dir}."
+            )
+        self._apply_session(session_file, data)
+
+    def edit_count(self) -> int:
+        """Edits that a reload would lose: changed fields, peaks, calibrations, unit."""
+        return _count_edits(
+            self.injections,
+            self.edits,
+            len(self.definitions),
+            len(self.calibrations),
+            self.concentration_unit,
+        )
+
+    def _find_session(self, seq_dir: str) -> dict | None:
+        """The newest saved session for seq_dir in its remembered or default output
+        folder, or in the shared folder older versions wrote to."""
+        parent = os.path.dirname(seq_dir)
+        folders = [
+            self.output_dir_for(seq_dir),
+            default_output_dir(seq_dir),
+            os.path.join(parent, "chromafig_out"),
+        ]
+        best: dict | None = None
+        for folder in dict.fromkeys(folders):
+            path = os.path.join(folder, SESSION_FILE)
+            if not os.path.isfile(path):
+                continue
+            try:
+                data = session.load(path)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if not _same_path(data.get("source_path"), seq_dir):
+                continue
+            offer = {
+                "path": path,
+                "saved_at": data["saved_at"],
+                "edits": self._session_edit_count(data),
+                "stale_inputs": data["stale_inputs"],
+            }
+            if best is None or offer["saved_at"] > best["saved_at"]:
+                best = offer
+        return best
+
+    def _session_edit_count(self, data: dict) -> int:
+        records = {}
+        saved = data.get("injections") or {}
+        for inj in self.injections:
+            rec = saved.get(inj.injection_id)
+            base = Edit(inj.sample_name, inj.condition)
+            if isinstance(rec, dict):
+                for field in dataclasses.fields(Edit):
+                    if field.name in rec:
+                        setattr(base, field.name, rec[field.name])
+            records[inj.injection_id] = base
+        return _count_edits(
+            self.injections,
+            records,
+            len(data.get("peak_definitions") or []),
+            len(data.get("calibration") or {}),
+            data.get("concentration_unit") or "",
+        )
+
+    def _apply_session(self, path: str, data: dict) -> None:
+        """Replace edits, peaks, calibrations, unit and colours with the saved ones.
+        A bad value leaves the current state as it was."""
+        before = (
+            {k: dataclasses.replace(v) for k, v in self.edits.items()},
+            list(self.definitions),
+            dict(self.calibrations),
+            self.concentration_unit,
+        )
+        unknown: list[str] = []
+        try:
+            self.edits = {
+                inj.injection_id: Edit(inj.sample_name, inj.condition)
+                for inj in self.injections
+            }
+            for injection_id, rec in (data.get("injections") or {}).items():
+                if injection_id not in self.edits:
+                    unknown.append(injection_id)
+                    continue
+                if not isinstance(rec, dict):
+                    raise ApiError(f"injection {injection_id} is not an object")
+                for field in (
+                    *TEXT_FIELDS,
+                    "role",
+                    "include",
+                    "concentration",
+                    "color",
+                ):
+                    if field in rec:
+                        self.edit(injection_id, field, rec[field])
+            self.set_definitions(data.get("peak_definitions") or [])
+            names = {d.name for d in self.definitions}
+            self.calibrations = {}
+            for name, choice in (data.get("calibration") or {}).items():
+                if name not in names or not isinstance(choice, dict):
+                    continue
+                model, weight = choice.get("model"), choice.get("weight")
+                if model in calibration.MODELS and weight in calibration.WEIGHTS:
+                    self.calibrations[name] = (str(model), str(weight))
+            self.set_unit(data.get("concentration_unit") or "")
+        except ApiError as exc:
+            self.edits, self.definitions, self.calibrations, self.concentration_unit = (
+                before
+            )
+            raise ApiError(f"Cannot restore {path}: {exc}") from exc
+        seq_dir = self.require_open()
+        saved_out = data.get("output_dir")
+        if isinstance(saved_out, str) and saved_out:
+            self.output_dirs[_path_key(seq_dir)] = saved_out
+        stale = [str(p) for p in data.get("stale_inputs", [])]
+        if stale:
+            names = ", ".join(os.path.basename(p) for p in stale[:5])
+            more = f" and {len(stale) - 5} more" if len(stale) > 5 else ""
+            self.warnings.append(
+                f"{len(stale)} input file(s) changed or went missing since the session "
+                f"was saved: {names}{more}. Peaks and areas now come from the current "
+                "files; check the restored peak windows."
+            )
+        if unknown:
+            self.warnings.append(
+                f"The session names {len(unknown)} injection(s) this sequence does not "
+                f"have: {', '.join(unknown[:5])}. Their edits were skipped."
+            )
+        self.session_offer = None
+        self.restored = {
+            "path": path,
+            "saved_at": data.get("saved_at"),
+            "edits": self.edit_count(),
+            "stale_inputs": stale,
+            "unknown_ids": unknown,
+        }
+
+    def output_dir_for(self, seq_dir: str) -> str:
+        """The folder the user last saved this sequence to, else its own default."""
+        return self.output_dirs.get(_path_key(seq_dir)) or default_output_dir(seq_dir)
+
+    def _remember_output_dir(self, seq_dir: str, out: str) -> None:
+        self.output_dirs[_path_key(seq_dir)] = out
+        try:
+            _write_output_dirs(self.output_dirs)
+        except OSError as exc:
+            note = f"Could not remember the output folder for next time: {exc}"
+            if note not in self.warnings:
+                self.warnings.append(note)
+
+    def _load(self, seq_dir: str) -> None:
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -222,6 +444,8 @@ class AppState:
             self.warnings = notes
             self.acquisition = acquisition
             self.error = None
+            self.session_offer = None
+            self.restored = None
 
     def require_open(self) -> str:
         if self.seq_dir is None:
@@ -770,9 +994,11 @@ class AppState:
         return {
             "open": True,
             "seq_dir": self.seq_dir,
-            "default_output_dir": os.path.join(
-                os.path.dirname(self.seq_dir), "chromafig_out"
-            ),
+            "default_output_dir": default_output_dir(self.seq_dir),
+            "output_dir": self.output_dir_for(self.seq_dir),
+            "edit_count": self.edit_count(),
+            "session_offer": self.session_offer,
+            "restored": self.restored,
             "acquisition": self.acquisition,
             "dad_default": self.dad_default,
             "warnings": self.warnings,
@@ -947,9 +1173,12 @@ class AppState:
                         str(out / f"{c['peak']}_concentrations.csv"), c
                     )
                 )
-            session_path = out / "chromafig.json"
+            session_path = out / SESSION_FILE
             session.save(session_path, self._session_payload(seq_dir, hits, str(out)))
             written.append(str(session_path))
+        self._remember_output_dir(seq_dir, str(out))
+        # The saved session is the edits on screen now, so there is nothing left to offer.
+        self.session_offer = None
         return written
 
     def _session_payload(
@@ -992,6 +1221,106 @@ class AppState:
             "statistics": {"enabled": False},
             "output_dir": output_dir,
         }
+
+
+def default_output_dir(seq_dir: str) -> str:
+    """<parent>/chromafig_out/<sequence name>: sequences of one project folder get their
+    own subfolder, so their peaks.csv, summary.csv and chromafig.json stay apart."""
+    name = os.path.basename(os.path.normpath(seq_dir))
+    return os.path.join(
+        os.path.dirname(os.path.normpath(seq_dir)), "chromafig_out", name
+    )
+
+
+def _config_dir() -> Path:
+    """Per-user config folder. CHROMAFIG_CONFIG_DIR overrides it (tests use this)."""
+    override = os.environ.get("CHROMAFIG_CONFIG_DIR")
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA") or Path.home()) / "chromafig"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "chromafig"
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "chromafig"
+
+
+def _read_output_dirs() -> dict[str, str]:
+    path = _config_dir() / OUTPUT_FOLDERS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        # A broken file only loses the remembered folders; the defaults still work.
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _write_output_dirs(dirs: dict[str, str]) -> None:
+    folder = _config_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / OUTPUT_FOLDERS_FILE
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(dirs, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _same_path(a: object, b: str) -> bool:
+    return isinstance(a, str) and bool(a) and _path_key(a) == _path_key(b)
+
+
+def _session_file_at(path: str) -> str | None:
+    """path itself if it is a .json file, or the chromafig.json inside a folder that
+    holds no .D injections (an output folder)."""
+    if os.path.isfile(path) and path.lower().endswith(".json"):
+        return path
+    inside = os.path.join(path, SESSION_FILE)
+    if os.path.isfile(inside) and not _holds_injections(path):
+        return inside
+    return None
+
+
+def _read_session(path: str) -> dict:
+    try:
+        return session.load(path)
+    except FileNotFoundError as exc:
+        raise ApiError(f"No session file at {path}.") from exc
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ApiError(f"{path} is not a chromafig session file: {exc}") from exc
+    except OSError as exc:
+        raise ApiError(f"Cannot read {path}: {exc}") from exc
+
+
+def _count_edits(
+    injections: list[Injection],
+    records: dict[str, Edit],
+    n_definitions: int,
+    n_calibrations: int,
+    unit: str,
+) -> int:
+    count = n_definitions + n_calibrations + (1 if unit else 0)
+    for inj in injections:
+        r = records.get(inj.injection_id)
+        if r is None:
+            continue
+        count += sum(
+            (
+                r.sample_name != inj.sample_name,
+                r.condition != inj.condition,
+                r.role != "sample",
+                not r.include,
+                r.concentration is not None,
+                r.color is not None,
+            )
+        )
+    return count
 
 
 def _flag(value: str) -> bool:
@@ -1348,7 +1677,14 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._body()
                 with state.lock:
                     if url.path == "/api/open":
-                        state.open(body.get("path"))
+                        state.open(
+                            body.get("path"),
+                            bool(body.get("discard")),
+                            bool(body.get("session")),
+                        )
+                        self._json(HTTPStatus.OK, state.snapshot())
+                    elif url.path == "/api/restore":
+                        state.restore(body.get("path"))
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/edit":
                         state.edit(

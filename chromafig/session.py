@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 from chromafig import __version__
@@ -49,10 +50,11 @@ def scan_inputs(source_path: str | os.PathLike) -> list[dict]:
 
 
 def save(path: str | os.PathLike, payload: dict) -> None:
-    """payload 를 path 에 쓴다. schema_version 과 tool_version 은 여기서 찍는다."""
+    """payload 를 path 에 쓴다. schema_version, tool_version, saved_at(UTC) 은 여기서 찍는다."""
     data = {k: v for k, v in payload.items() if k != "stale_inputs"}
     data["schema_version"] = SCHEMA_VERSION
     data["tool_version"] = __version__
+    data["saved_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     target = Path(path)
     tmp = target.with_name(target.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -62,9 +64,17 @@ def save(path: str | os.PathLike, payload: dict) -> None:
 def load(path: str | os.PathLike) -> dict:
     """세션을 읽고 stale_inputs 를 붙여 돌려준다.
 
-    schema_version 이 지원 버전보다 높으면 ValueError 를 낸다.
+    schema_version 이 지원 버전보다 높으면 ValueError 를 낸다. saved_at 이 없는 옛 파일은
+    파일 수정 시각을 saved_at 으로 채운다.
     """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("session file is not a JSON object")
+    if not isinstance(data.get("saved_at"), str):
+        mtime = Path(path).stat().st_mtime
+        data["saved_at"] = datetime.fromtimestamp(mtime, timezone.utc).isoformat(
+            timespec="seconds"
+        )
     version = data.get("schema_version")
     if not isinstance(version, int):
         raise ValueError(f"session file has no integer schema_version: {version!r}")

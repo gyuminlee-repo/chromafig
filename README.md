@@ -95,6 +95,16 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
 Edits are stored in a session file. The original ChemStation files are only read,
 never changed.
 
+Each sequence saves into its own folder, `chromafig_out/<sequence name>` next to the
+sequence, so two sequences of one project never overwrite the files of the other. The
+folder you last saved a sequence to is remembered for that sequence. When you open a
+sequence again, chromafig looks for its saved `chromafig.json` and offers to restore
+the names, conditions, roles, concentrations, include flags, colours, peak windows and
+calibration choices; it warns when an input file changed since the save. Open session
+file (or Load on an output folder) does the same for a session saved elsewhere.
+Clicking the open sequence again only scrolls to its table, and Load on the same
+folder asks before it throws edits away.
+
 ## Signal viewer
 
 The chromatogram panel works like the ChemStation signal view.

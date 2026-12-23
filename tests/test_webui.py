@@ -210,7 +210,7 @@ class WebUiApiTest(ServerCase):
         self.assertEqual(snap["acquisition"]["wavelength"], "280 nm")
         self.assertEqual(
             snap["default_output_dir"],
-            os.path.join(os.path.dirname(self.seq), "chromafig_out"),
+            os.path.join(os.path.dirname(self.seq), "chromafig_out", "SEQ demo"),
         )
 
     def test_edit_changes_returned_fields(self) -> None:

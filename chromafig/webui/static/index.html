@@ -40,13 +40,20 @@
         <h2 class="step__title" id="h-open">Open a sequence folder</h2>
         <form id="open-form" class="row">
           <label class="field field--grow">
-            <span class="field__label">Sequence folder</span>
+            <span class="field__label">Sequence folder or saved session</span>
             <input id="seq-path" class="input input--mono" type="text" autocomplete="off" spellcheck="false"
-                   placeholder="Path that contains the *.D folders and the *.aia export">
+                   placeholder="Folder with the *.D folders and the *.aia export, or a saved chromafig.json">
           </label>
           <button class="btn" type="button" id="browse-open" hidden>Show folders</button>
+          <button class="btn" type="button" id="open-session" title="Open a saved chromafig.json, or the output folder that holds one, and restore its edits">Open session file</button>
           <button class="btn btn--primary" type="submit">Load</button>
         </form>
+        <div id="session-offer" class="offer" role="status" hidden>
+          <p class="offer__text" id="session-offer-text"></p>
+          <button class="btn btn--primary" type="button" id="session-restore">Restore</button>
+          <button class="btn" type="button" id="session-ignore">Start fresh</button>
+        </div>
+        <p class="hint offer__done" id="session-restored" role="status" hidden></p>
         <dl id="acquisition" class="chips" hidden></dl>
         <ul id="warnings" class="notes" hidden></ul>
       </div>
@@ -328,6 +335,7 @@
           </label>
           <button class="btn btn--primary" type="submit">Save</button>
         </form>
+        <p class="hint">Each sequence saves into its own folder under chromafig_out. The folder you save to is remembered for this sequence, and its chromafig.json is offered for restore the next time you open the sequence.</p>
         <div id="saved" hidden>
           <p class="hint" id="saved-count"></p>
           <ol class="files" id="saved-files"></ol>
