@@ -104,6 +104,13 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    from condition reads the 1st, 2nd or last number of each condition (2.5 from
    `Trp2.5`), shows the new values before anything changes, and can set the role too;
    it works on the selected rows, or every row when none is selected.
+   A column copied from Excel together with its header cell is pasted without that
+   line when the header names the column (Condition, Conc., `sample_name`, ...); the
+   note above the table says so. A first line that only looks like a header (the name
+   of another column, or text a Conc., Role or Include column refuses while the next line
+   fits) is asked about first. In a narrow window (about half of a 1920 px screen) `#`
+   and Injection stay at the left edge while the table scrolls sideways, and Vial
+   gives way.
 3. Look at the signals in the Signal viewer (see below): overlay or stack injections,
    zoom, read the ChemStation peak table and check DAD spectra.
 4. Define one or more peaks: pick the Peak window tool in step 03 and drag across a
@@ -111,7 +118,8 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    end times, and give each peak a name. The window shows as a band on the plot until
    it is added, and every defined peak keeps a labelled band there. Name, From and To of a defined
    peak can be edited in its row; a renamed peak keeps its calibration settings.
-   A window that starts after the end of the run is refused. Under the peak table a
+   A window that starts after the end of the run is refused, with the reason under the
+   form so the page stays at step 04. Under the peak table a
    warning lists windows that run past the end of the run, find no peak in any
    included injection, or overlap another window, with the ChemStation peaks that the
    two windows would both count in `peaks.csv` and `summary.csv`.
@@ -127,10 +135,19 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    values) are highlighted with the reason, and the Peaks row of the outlier is highlighted
    too. These are suggestions only: nothing is excluded until you untick it. With
    Statistics on, a stats tab per peak lists every tested pair.
-6. Save the figures, CSV tables and session when the review is finished.
+6. Save the figures, CSV tables and session when the review is finished. Choose
+   folder walks the Data folders panel to the output folder; Open folder under the
+   written files (and under Save this view) shows that folder in Explorer, Finder or
+   the file manager. Before any peak is defined, Save keeps the table in
+   `chromafig.json` alone.
 
 Edits are stored in a session file. The original ChemStation files are only read,
-never changed.
+never changed. Between Saves every accepted change is also kept in an autosave file
+of the per-user config folder (`autosave/` next to `output_folders.json`), so closing
+the app or restarting the PC loses nothing: the next start offers the changes not
+saved yet when they are newer than the last Save. A note next to Save and above the
+table counts them, and the browser asks before the page is closed while there are
+any.
 
 Each sequence saves into its own folder, `chromafig_out/<sequence name>` next to the
 sequence, so two sequences of one project never overwrite the files of the other. The

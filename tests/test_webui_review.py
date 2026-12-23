@@ -278,35 +278,62 @@ class ReviewPageTest(ServerCase):
         state = self.js(
             """
             const form = document.querySelector("#peak-form");
-            const box = document.querySelector("#error");
+            const box = document.querySelector("#peak-form-error");
+            const banner = document.querySelector("#error");
             const fill = (name, lo, hi) => {
               document.querySelector("#peak-name").value = name;
               document.querySelector("#peak-lo").value = lo;
               document.querySelector("#peak-hi").value = hi;
             };
+            // The page is scrolled to step 04; an error there must not move it to the banner.
+            document.querySelector("#step-peaks").scrollIntoView({ block: "start" });
+            const top = scrollY;
             fill("X", "5", "4");
             form.requestSubmit();
-            const reversed = { shown: !box.hidden, text: box.textContent };
+            const reversed = { shown: !box.hidden, text: box.textContent, banner: !banner.hidden };
             fill("", "5", "6");
             form.requestSubmit();
             const afterInvalid = !box.hidden;
-            fill("X", "5", "4");
+            // A window the server refuses (wholly after the run) shows under the form as well.
+            const shownPeak = app.view.peak;
+            const refused = new Promise((resolve) => {
+              new MutationObserver((_, observer) => { observer.disconnect(); resolve(); })
+                .observe(box, { childList: true });
+            });
+            fill("Late", "900", "901");
             form.requestSubmit();
+            await refused;
+            const server = { shown: !box.hidden, text: box.textContent, banner: !banner.hidden,
+                             peak: app.view.peak, shownPeak, below: box.compareDocumentPosition(form) };
             const name = document.querySelector("#peak-name");
             name.value = "Y";
             name.dispatchEvent(new Event("input", { bubbles: true }));
             const afterInput = !box.hidden;
+            const moved = scrollY !== top;
             showError("Cannot reach the chromafig server.");
             name.dispatchEvent(new Event("input", { bubbles: true }));
-            return { reversed, afterInvalid, afterInput, otherKept: !box.hidden };
+            return { reversed, afterInvalid, server, afterInput, otherKept: !banner.hidden, moved };
             """
         )
         self.assertTrue(state["reversed"]["shown"])
         self.assertIn("To greater than From", state["reversed"]["text"])
+        self.assertFalse(state["reversed"]["banner"])
         self.assertFalse(state["afterInvalid"])
+        self.assertTrue(state["server"]["shown"])
+        self.assertIn("outside the run", state["server"]["text"])
+        self.assertFalse(state["server"]["banner"])
+        # The box sits after the form (DOCUMENT_POSITION_PRECEDING: the form comes first).
+        self.assertEqual(state["server"]["below"], 2)
+        # A refused peak leaves the figure on the peak shown before.
+        self.assertEqual(state["server"]["peak"], state["server"]["shownPeak"])
         self.assertFalse(state["afterInput"])
         # Typing in the peak form leaves an error from elsewhere alone.
         self.assertTrue(state["otherKept"])
+        self.assertFalse(state["moved"])
+        self.assertEqual(
+            [d["name"] for d in self.call("GET", "/api/injections")["definitions"]],
+            ["Peak A"],
+        )
 
     def test_calibration_without_standards_is_one_line(self) -> None:
         self.load()

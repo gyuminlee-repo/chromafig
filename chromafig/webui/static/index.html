@@ -31,7 +31,14 @@
       <button type="button" class="btn" id="browse-current" title="Back to the folder that holds the open sequence" disabled>Current</button>
     </div>
     <code class="browser__path" id="browse-path"></code>
-    <p class="signal__note">Folders with .D injections are sequences; click one to open it.</p>
+    <div class="browser__pick" id="browse-pick" role="group" aria-label="Choose the output folder" hidden>
+      <p class="browser__pick-text">Choose the output folder of step 06: walk to it, then use it. Save creates a folder you type below it.</p>
+      <div class="browser__pick-actions">
+        <button type="button" class="btn btn--primary" id="browse-pick-use">Use this folder</button>
+        <button type="button" class="btn" id="browse-pick-cancel">Cancel</button>
+      </div>
+    </div>
+    <p class="signal__note" id="browse-note">Folders with .D injections are sequences; click one to open it.</p>
     <ul class="browser__list" id="browse-list"></ul>
   </aside>
 
@@ -65,13 +72,14 @@
       <div class="step__index" aria-hidden="true">02</div>
       <div class="step__body">
         <h2 class="step__title" id="h-table">Check names, conditions and which injections go in</h2>
-        <p class="hint">Edits stay in this session; the source folder is not changed. Injections with an empty condition are left out of figures and summary.csv.</p>
+        <p class="hint">Edits stay in this session and are kept automatically until you Save, so closing the app loses nothing; the source folder is not changed. Injections with an empty condition are left out of figures and summary.csv.</p>
         <div class="map-bar">
           <label class="btn" for="map-file">Import sample map (CSV)</label>
           <input id="map-file" type="file" accept=".csv,text/csv" hidden>
           <button type="button" class="btn" id="map-export" title="Write this table (seq, .D name, vial, sample name, condition, role, concentration, include) to sample_map.csv in the output folder of step 06. Edit it in Excel and import it again.">Export sample map (CSV)</button>
           <button type="button" class="btn" id="table-undo" disabled>Undo last change</button>
           <span class="hint map-bar__undo" id="undo-note" aria-live="polite"></span>
+          <span class="hint map-bar__unsaved" id="table-unsaved" aria-live="polite" hidden></span>
           <p class="hint map-bar__report" id="map-report" aria-live="polite" hidden></p>
         </div>
         <div class="panel map" id="map-panel" hidden>
@@ -200,11 +208,11 @@
                   <option value="dad">DAD extract</option>
                 </select>
               </label>
-              <label class="field">
+              <label class="field" id="sig-center-field" hidden>
                 <span class="field__label">Center (nm)</span>
                 <input id="sig-center" class="input input--num signal__centers" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="280 or 220, 280" title="One wavelength, or up to four separated by commas: each draws its own trace per injection, in its own line style" disabled>
               </label>
-              <label class="field">
+              <label class="field" id="sig-bw-field" hidden>
                 <span class="field__label">Bandwidth (nm)</span>
                 <input id="sig-bw" class="input input--num" type="number" step="any" min="0" disabled>
               </label>
@@ -231,6 +239,15 @@
               <button type="button" class="btn" id="sig-reset" title="Whole run on the time axis, y follows the data again">Reset zoom</button>
             </div>
           </div>
+          <p class="signal__note signal__note--warn" id="sig-dad-hint" hidden></p>
+          <p class="signal__common" id="sig-common" hidden></p>
+          <ol class="signal__headers" id="sig-headers" aria-label="Shown signals"></ol>
+          <button type="button" class="btn btn--ghost signal__key-toggle" id="sig-key-toggle" aria-controls="sig-headers" hidden></button>
+          <p class="signal__note signal__note--warn" id="sig-color-note" hidden></p>
+          <p class="signal__readout" id="sig-readout" aria-live="off" hidden></p>
+          <div class="signal__plot" id="sig-plot" tabindex="0" aria-label="Signal plot. Left and Right pan, Backspace steps back one zoom."></div>
+          <p class="viewer__empty signal__empty" id="sig-empty">Click an injection name in the table to show its signal. Ctrl+click or Shift+click adds more to the overlay.</p>
+          <!-- Below the plot, so a change of Stack, Offset or RT labels shows without scrolling. -->
           <div class="signal__savebar" role="group" aria-label="Save this view">
             <label class="field">
               <span class="field__label">File name</span>
@@ -256,17 +273,13 @@
             <button type="button" class="btn btn--primary" id="sig-save" title="RT labels, baselines and drop lines are saved as shown; formats and font are those of steps 04 and 06">Save this view</button>
             <p class="hint signal__target" id="sig-save-target"></p>
           </div>
-          <p class="signal__note signal__note--warn" id="sig-dad-hint" hidden></p>
-          <p class="signal__common" id="sig-common" hidden></p>
-          <ol class="signal__headers" id="sig-headers" aria-label="Shown signals"></ol>
-          <button type="button" class="btn btn--ghost signal__key-toggle" id="sig-key-toggle" aria-controls="sig-headers" hidden></button>
-          <p class="signal__note signal__note--warn" id="sig-color-note" hidden></p>
-          <p class="signal__readout" id="sig-readout" aria-live="off" hidden></p>
-          <div class="signal__plot" id="sig-plot" tabindex="0" aria-label="Signal plot. Left and Right pan, Backspace steps back one zoom."></div>
-          <p class="viewer__empty signal__empty" id="sig-empty">Click an injection name in the table to show its signal. Ctrl+click or Shift+click adds more to the overlay.</p>
         </div>
         <div id="sig-saved" class="signal__saved" hidden>
-          <p class="hint" id="sig-saved-count"></p>
+          <div class="saved__head">
+            <p class="hint" id="sig-saved-count"></p>
+            <button type="button" class="btn" id="sig-saved-open" data-open-folder title="Show the views folder in Explorer, Finder or the file manager">Open folder</button>
+          </div>
+          <p class="hint" id="sig-saved-open-note" aria-live="polite" hidden></p>
           <ol class="files" id="sig-saved-files"></ol>
         </div>
 
@@ -283,7 +296,7 @@
             <div class="table-wrap table-wrap--panel table-wrap--peaks">
               <table class="grid grid--compact" id="sig-peaks">
                 <thead>
-                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num">Symmetry</th><th class="num">Area %</th><th class="num" title="cos² match ×1000 of the up-slope and down-slope spectra against the apex spectrum; 1000 means the same shape. Up / down.">Purity</th><th>Definition</th><th></th></tr>
+                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num col-minor">Symmetry</th><th class="num col-minor">Area %</th><th class="num" title="cos² match ×1000 of the up-slope and down-slope spectra against the apex spectrum; 1000 means the same shape. Up / down.">Purity</th><th>Definition</th><th></th></tr>
                 </thead>
                 <tbody></tbody>
               </table>
@@ -338,6 +351,7 @@
           </label>
           <button class="btn btn--primary" type="submit">Add peak</button>
         </form>
+        <p class="alert alert--error peak-form__error" id="peak-form-error" role="alert" hidden></p>
         <div class="table-wrap table-wrap--defs" id="definitions-wrap" hidden>
           <table class="grid grid--compact" id="definitions">
             <thead>
@@ -629,8 +643,10 @@
             <span class="field__label">Output folder</span>
             <input id="out-dir" class="input input--mono" type="text" autocomplete="off" spellcheck="false">
           </label>
+          <button class="btn" type="button" id="out-choose" title="Walk the Data folders panel to the output folder and pick it">Choose folder</button>
           <button class="btn btn--primary" type="submit">Save</button>
         </form>
+        <p class="hint save__changes" id="unsaved-note" aria-live="polite" hidden></p>
         <p class="hint signal__note--warn" id="save-unit-note" hidden></p>
         <fieldset class="formats" id="fig-formats">
           <legend class="field__label">Figure formats</legend>
@@ -639,9 +655,13 @@
           <label class="toggle"><input type="checkbox" data-format="png"> PNG 300 dpi</label>
           <label class="toggle"><input type="checkbox" data-format="tiff"> TIFF 600 dpi</label>
         </fieldset>
-        <p class="hint">The formats apply to every saved figure, Save this view and Save spectra included; those two write into the views subfolder. Each sequence saves into its own folder under chromafig_out. The folder you save to is remembered for this sequence, and its chromafig.json is offered for restore the next time you open the sequence.</p>
+        <p class="hint">The formats apply to every saved figure, Save this view and Save spectra included; those two write into the views subfolder. Each sequence saves into its own folder under chromafig_out. The folder you save to is remembered for this sequence, and its chromafig.json is offered for restore the next time you open the sequence. Before any peak is defined, Save keeps the table in chromafig.json alone.</p>
         <div id="saved" hidden>
-          <p class="hint" id="saved-count"></p>
+          <div class="saved__head">
+            <p class="hint" id="saved-count"></p>
+            <button type="button" class="btn" id="saved-open" data-open-folder title="Show the output folder in Explorer, Finder or the file manager">Open folder</button>
+          </div>
+          <p class="hint" id="saved-open-note" aria-live="polite" hidden></p>
           <ol class="files" id="saved-files"></ol>
         </div>
       </div>

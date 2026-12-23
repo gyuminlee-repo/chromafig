@@ -25,6 +25,12 @@ const app = {
   outDirFor: null,
   outDirShown: null,
   ignoredOffer: null,
+  // The Data folders panel picks the step 06 output folder instead of opening sequences.
+  pickOutput: false,
+  browsePath: "",
+  // Only the newest folder request fills the panel, so a click while Choose folder still looks
+  // for its start folder is not undone.
+  browseTicket: 0,
   // Step 02: the condition picked in the overview (null shows every row) and the column sort.
   table: { condition: null, sort: { column: null, direction: 1 } },
   results: {
@@ -86,8 +92,14 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
-/* source names the form that raised the error, so typing in that form can clear it again. */
+/* source names the form that raised the error, so typing in that form can clear it again. A
+   peak-form error shows under that form, so the page does not jump away from step 04. */
 function showError(message, source = "") {
+  if (source === "peak-form") {
+    $("#peak-form-error").textContent = message;
+    $("#peak-form-error").hidden = false;
+    return;
+  }
   const box = $("#error");
   box.textContent = message;
   box.dataset.source = source;
@@ -101,13 +113,13 @@ function clearError() {
   $("#error").dataset.source = "";
 }
 
-async function run(task, button) {
+async function run(task, button, source = "") {
   if (button) button.disabled = true;
   try {
     clearError();
     return await task();
   } catch (error) {
-    showError(error.message);
+    showError(error.message, source);
     return undefined;
   } finally {
     if (button) button.disabled = false;
@@ -155,6 +167,7 @@ function render(snap) {
     app.outDirShown = snap.output_dir;
   }
   renderSaveTarget();
+  renderUnsaved(snap);
   // The error bar is a figure option the server keeps, so a reload shows the choice made.
   app.view.error = snap.error_bar;
   if (document.activeElement !== $("#view-error")) $("#view-error").value = snap.error_bar;
@@ -776,8 +789,10 @@ function renderSession(snap) {
     const stale = offer.stale_inputs.length
       ? ` ${plural(offer.stale_inputs.length, "input file")} changed since then; peaks will come from the current files.`
       : "";
-    $("#session-offer-text").textContent =
-      `Restore ${plural(offer.edits, "edit")} saved ${formatWhen(offer.saved_at)} in ${offer.path}?${stale}`;
+    $("#session-offer-text").textContent = offer.autosave
+      ? `Restore ${plural(offer.edits, "edit")} from your last session? ${plural(offer.changes, "change")} up to ${formatWhen(offer.saved_at)} ${offer.changes === 1 ? "was" : "were"} kept automatically and not saved to an output folder yet.${stale}`
+      : `Restore ${plural(offer.edits, "edit")} saved ${formatWhen(offer.saved_at)} in ${offer.path}?${stale}`;
+    $("#session-offer-text").title = offer.path;
     $("#session-restore").onclick = (event) => restoreSession(offer.path, event.currentTarget);
     $("#session-ignore").onclick = () => {
       app.ignoredOffer = offer.path;
@@ -787,10 +802,39 @@ function renderSession(snap) {
   const done = snap.restored;
   $("#session-restored").hidden = !done;
   if (done) {
-    $("#session-restored").textContent =
-      `Restored ${plural(done.edits, "edit")} saved ${formatWhen(done.saved_at)} from ${done.path}.`;
+    $("#session-restored").textContent = done.autosave
+      ? `Restored ${plural(done.edits, "edit")} kept automatically up to ${formatWhen(done.saved_at)}. Save in step 06 writes them with the figures.`
+      : `Restored ${plural(done.edits, "edit")} saved ${formatWhen(done.saved_at)} from ${done.path}.`;
   }
 }
+
+/* Changes since the last Save, next to Save and above the table. The server keeps them in an
+   autosave for the next start; Save writes them into the output folder with the figures. */
+function renderUnsaved(snap) {
+  const count = snap.unsaved_changes || 0;
+  const when = snap.last_saved_at ? formatWhen(snap.last_saved_at) : null;
+  let text = "";
+  if (count) {
+    text = when
+      ? `${plural(count, "change")} since the last save (${when}), kept for the next start until you Save.`
+      : `${plural(count, "change")} not saved to an output folder yet, kept for the next start until you Save.`;
+  } else if (when) {
+    text = `Every change is saved (${when}).`;
+  }
+  for (const id of ["#unsaved-note", "#table-unsaved"]) {
+    $(id).textContent = text;
+    $(id).hidden = !text;
+    $(id).classList.toggle("is-unsaved", count > 0);
+  }
+}
+
+// Closing or reloading the page keeps the edits (the server holds them and autosaves them),
+// but figures and CSVs of changes not saved yet are not written: the browser asks first.
+window.addEventListener("beforeunload", (event) => {
+  if (!app.snap?.unsaved_changes) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
 
 function renderWarnings(warnings) {
   const list = $("#warnings");
@@ -857,6 +901,15 @@ const TABLE_SORT_FIELDS = {
   role: "Role",
   concentration: "Conc.",
   include: "Include",
+};
+
+/* # and Injection stay at the left edge while the table scrolls sideways, so the row of a Role,
+   Conc. or Include cell stays named; Vial gives way first in a narrow window. */
+const TABLE_CELL_CLASS = {
+  order: "num cell-order cell-sticky",
+  injection_id: "cell-name cell-sticky",
+  vial: "col-vial",
+  concentration: "num",
 };
 
 function tableSortValue(row, field) {
@@ -1005,11 +1058,12 @@ function buildTable(snap, names) {
           "aria-label": "Overlay every injection",
           onchange: (event) => setOverlayAll(event.target.checked),
         }),
-        "Overlay",
+        // A narrow window keeps the checkbox and drops the word; the title still says it.
+        el("span", { className: "overlay-head__text" }, "Overlay"),
       ),
     ),
     ...Object.keys(TABLE_SORT_FIELDS).map((field) =>
-      el("th", { className: field === "order" || field === "concentration" ? "num" : "" }, tableSortButton(field)),
+      el("th", { className: TABLE_CELL_CLASS[field] || "" }, tableSortButton(field)),
     ),
     ...names.map((name) => el("th", {}, name)),
   );
@@ -1070,10 +1124,10 @@ function buildTable(snap, names) {
     const tr = el(
       "tr",
       { dataset: { id } },
-      el("td", { className: "cell-overlay" }, overlay),
-      el("td", { className: "num" }, String(row.order)),
-      el("td", { className: "mono" }, name),
-      el("td", { className: "mono" }, row.vial),
+      el("td", { className: "cell-overlay", title: "Overlay: tick to compare this injection in step 03" }, overlay),
+      el("td", { className: `mono ${TABLE_CELL_CLASS.order}` }, String(row.order)),
+      el("td", { className: `mono ${TABLE_CELL_CLASS.injection_id}`, title: row.vial ? `Vial ${row.vial}` : "" }, name),
+      el("td", { className: `mono ${TABLE_CELL_CLASS.vial}` }, row.vial),
       textCell("sample_name", "Sample name"),
       textCell(
         "condition",
@@ -1939,11 +1993,15 @@ function currentDefinitions() {
   return (app.snap?.definitions || []).map(({ name, lo, hi }) => ({ name, lo, hi }));
 }
 
-async function postDefinitions(definitions, button) {
-  return run(async () => {
-    render(await api("POST", "/api/peaks", { definitions }));
-    return true;
-  }, button);
+async function postDefinitions(definitions, button, source = "") {
+  return run(
+    async () => {
+      render(await api("POST", "/api/peaks", { definitions }));
+      return true;
+    },
+    button,
+    source,
+  );
 }
 
 async function removeDefinition(name, button) {
@@ -2049,6 +2107,54 @@ function shownRows() {
   return [...$("#injections tbody").rows].filter((tr) => !tr.hidden);
 }
 
+/* A pasted cell reduced to letters and digits, to compare it with column names. */
+function headerKey(text) {
+  return text.trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+// Names a pasted header cell may carry for a column: its label and field name, then other
+// names Excel sheets often use, which only ask before the line is skipped.
+const PASTE_HEADER_NAMES = {
+  sample_name: { exact: ["Sample name", "sample_name"], likely: ["sample", "name", "samplename", "sample id"] },
+  condition: { exact: ["Condition", "condition"], likely: ["group", "treatment", "conditions", "cond"] },
+  role: { exact: ["Role", "role"], likely: ["type", "sample type"] },
+  concentration: { exact: ["Conc.", "concentration"], likely: ["conc", "level", "amount"] },
+  include: { exact: ["Include", "include"], likely: ["included", "use"] },
+};
+
+/* The first pasted line when it reads as the header Excel copies with a column: {line, exact}.
+   exact: every cell names its own column, so the line is skipped and reported. Otherwise the
+   line names another column, or a typed column (Conc., Include, Role) refuses it while the next
+   line fits; then the user is asked. null when the line is data. */
+function pastedHeader(text, field) {
+  const lines = text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+  const cells = lines[0].split("\t");
+  const first = PASTE_FIELDS.indexOf(field);
+  const targets = cells.map((_, j) => PASTE_FIELDS[first + j]);
+  if (targets.some((t) => !t) || cells.every((c) => !c.trim())) return null;
+  const keys = (names) => names.map(headerKey);
+  const named = cells.map((cell, j) => keys(PASTE_HEADER_NAMES[targets[j]].exact).includes(headerKey(cell)));
+  if (cells.every((cell, j) => named[j] || !cell.trim())) return { line: lines[0], exact: true };
+  const anyName = Object.values(PASTE_HEADER_NAMES).flatMap((n) => keys([...n.exact, ...n.likely]));
+  anyName.push(...keys(Object.values(TABLE_SORT_FIELDS)).filter(Boolean)); // "#" has no letters
+  const refused = (cell, target) =>
+    (target === "concentration" && Boolean(parseConcentration(cell).error)) ||
+    (target === "include" && Boolean(parseInclude(cell).error)) ||
+    (target === "role" && !app.snap.roles.includes(cell.trim().toLowerCase()));
+  const next = lines[1]?.split("\t") ?? [];
+  const looks = cells.some((cell, j) => {
+    if (!cell.trim()) return false;
+    const target = targets[j];
+    // A value a typed column takes (role sample, Conc. 2.5) is data, whatever it is called.
+    if (!["concentration", "include", "role"].includes(target)) return anyName.includes(headerKey(cell));
+    return (
+      refused(cell, target) &&
+      (anyName.includes(headerKey(cell)) || (next[j] !== undefined && !refused(next[j], target)))
+    );
+  });
+  return looks ? { line: lines[0], exact: false } : null;
+}
+
 /* Cells pasted from Excel: one line per row from the cell down, tabs to the next columns.
    Returns the edits, or {error} naming the line and the row; nothing is sent then. */
 function pastedEdits(text, id, field) {
@@ -2109,7 +2215,21 @@ async function pasteInTable(event) {
   if (!/[\t\n\r]/.test(text.replace(/\r?\n$/, ""))) return; // one value: the browser pastes it
   event.preventDefault();
   const id = control.closest("tr").dataset.id;
-  const planned = pastedEdits(text, id, control.dataset.field);
+  // Excel often copies the header cell with the column; pasted as a value it would become a
+  // condition of its own and move every value one row down.
+  const header = pastedHeader(text, control.dataset.field);
+  const skip =
+    header &&
+    (header.exact ||
+      window.confirm(`The first pasted line "${header.line.replace(/\t/g, " | ")}" looks like a column header. Skip it?\n\nOK skips it; Cancel pastes it as a value.`));
+  const values = skip ? text.replace(/\r\n?/g, "\n").split("\n").slice(1).join("\n") : text;
+  const skipped = skip ? `Header line "${header.line.replace(/\t/g, " | ")}" skipped` : "";
+  if (skip && !values.replace(/\n/g, "").trim()) {
+    $("#map-report").textContent = `${skipped}; nothing else was pasted.`;
+    $("#map-report").hidden = false;
+    return;
+  }
+  const planned = pastedEdits(values, id, control.dataset.field);
   if (planned.error) {
     showError(planned.error);
     return;
@@ -2118,7 +2238,12 @@ async function pasteInTable(event) {
   // paste puts the stored value back.
   const own = planned.edits.find((e) => e.injection_id === id && e.field === control.dataset.field);
   control.value = own.value ?? "";
-  await sendEdits(planned.edits);
+  const stored = await sendEdits(planned.edits);
+  if (stored && skipped) {
+    const rows = new Set(planned.edits.map((e) => e.injection_id)).size;
+    $("#map-report").textContent = `${skipped}; ${plural(rows, "row")} pasted from ${id} down.`;
+    $("#map-report").hidden = false;
+  }
 }
 
 $("#injections").addEventListener("keydown", moveInTable);
@@ -2536,6 +2661,9 @@ function updateSourceControls() {
     : "";
   $("#sig-center").disabled = sig.source !== "dad";
   $("#sig-bw").disabled = sig.source !== "dad";
+  // Center and Bandwidth take room above the plot only when they apply.
+  $("#sig-center-field").hidden = sig.source !== "dad";
+  $("#sig-bw-field").hidden = sig.source !== "dad";
   $("#sig-rt-labels").disabled = sig.source !== "aia";
   $("#sig-normalize").disabled = sig.layout !== "stack";
   $("#sig-offset").disabled = sig.layout !== "stack" || sig.normalizeLanes;
@@ -3472,8 +3600,8 @@ function renderPeaks() {
       el("td", { className: "num" }, formatArea(p.area)),
       el("td", { className: "num" }, formatArea(p.height)),
       el("td", { className: "num" }, formatNumber(p.width, 3)),
-      el("td", { className: "num" }, formatNumber(p.symmetry, 2)),
-      el("td", { className: "num" }, formatNumber(p.area_pct, 1)),
+      el("td", { className: "num col-minor" }, formatNumber(p.symmetry, 2)),
+      el("td", { className: "num col-minor" }, formatNumber(p.area_pct, 1)),
       purityCell(data, p),
       el("td", { className: "peak-defs" }, ...definitionTags(data.id, p)),
       el(
@@ -3833,9 +3961,10 @@ function renderSpectra() {
   );
 }
 
-function showSignalSaved(files) {
-  $("#sig-saved-count").textContent = `${files.length} files written.`;
-  $("#sig-saved-files").replaceChildren(...files.map((path) => el("li", {}, path)));
+function showSignalSaved(result) {
+  $("#sig-saved-count").textContent = `${result.files.length} files written.`;
+  $("#sig-saved-files").replaceChildren(...result.files.map((path) => el("li", {}, path)));
+  showOpenFolder("#sig-saved", result.folder);
   $("#sig-saved").hidden = false;
 }
 
@@ -3875,7 +4004,7 @@ async function saveView(button) {
   };
   await run(async () => {
     const result = await postWithOverwrite("/api/view-figure", body);
-    if (result) showSignalSaved(result.files);
+    if (result) showSignalSaved(result);
   }, button);
 }
 
@@ -3905,7 +4034,7 @@ async function saveSpectra(button) {
   };
   await run(async () => {
     const result = await postWithOverwrite("/api/spectra-figure", body);
-    if (result) showSignalSaved(result.files);
+    if (result) showSignalSaved(result);
   }, button);
 }
 
@@ -4137,60 +4266,126 @@ function setBrowserShown(shown) {
   $("#browse-open").hidden = shown;
 }
 
+function browseUrl(path) {
+  return `/api/browse?${new URLSearchParams({ path: path ?? "" })}`;
+}
+
 async function browseTo(path) {
+  const ticket = ++app.browseTicket;
   await run(async () => {
-    const data = await api("GET", `/api/browse?${new URLSearchParams({ path: path ?? "" })}`);
-    $("#browse-path").textContent = data.path;
-    $("#browse-up").disabled = !data.parent;
-    $("#browse-up").onclick = () => browseTo(data.parent);
-    // An empty path is the folder that holds the open sequence.
-    $("#browse-current").disabled = !app.snap?.open;
-    const lower = (p) => p.toLowerCase();
-    const under = (root) => {
-      const r = lower(root.path).replace(/[\\/]+$/, "");
-      const p = lower(data.path);
-      return p === r || p.startsWith(`${r}/`) || p.startsWith(`${r}\\`) || r === "";
-    };
-    const current = data.roots.filter(under).sort((a, b) => b.path.length - a.path.length)[0];
-    $("#browse-root").replaceChildren(
-      ...data.roots.map((r) => el("option", { value: r.path, selected: r === current }, r.name)),
-    );
-    // tag: "sequence" for a folder of .D injections, "session" for an output folder with a chromafig.json.
-    const tagOf = (e) => (e.sequence ? "sequence" : e.session ? "session" : "");
-    // A sequence shows what it holds before it is opened: injections, the AIA export and the date.
-    const detailsText = (d) =>
-      [plural(d.injections, "injection"), d.aia ? ".aia export" : "no .aia export", d.date].filter(Boolean).join(" · ");
-    const item = (label, tag, path, onclick, details) =>
-      el(
-        "li",
-        {},
-        el(
-          "button",
-          {
-            type: "button",
-            title: path === app.seqDir ? `${path} (open now)` : path,
-            className: `browser__item${tag ? " browser__item--seq" : ""}${path === app.seqDir ? " browser__item--current" : ""}`,
-            onclick,
-          },
-          el(
-            "span",
-            { className: "browser__name" },
-            label,
-            details ? el("span", { className: "browser__meta" }, detailsText(details)) : null,
-          ),
-          tag ? el("span", { className: "browser__tag" }, tag) : "",
-        ),
-      );
-    const items = data.entries.map((e) =>
-      item(e.name, tagOf(e), e.path, () => (tagOf(e) ? openSequence(e.path) : browseTo(e.path)), e.details),
-    );
-    if (tagOf(data)) {
-      items.unshift(item("Open this folder", tagOf(data), data.path, () => openSequence(data.path), data.details));
-    }
-    if (items.length === 0) items.push(el("li", { className: "browser__empty" }, "No sub-folders here."));
-    $("#browse-list").replaceChildren(...items);
+    const data = await api("GET", browseUrl(path));
+    if (ticket === app.browseTicket) showFolder(data);
   });
 }
+
+/* One folder of the panel. While it picks the step 06 output folder a click walks into any
+   folder, a sequence included, instead of opening it. */
+function showFolder(data) {
+  app.browsePath = data.path;
+  const pick = app.pickOutput;
+  $("#browse-path").textContent = data.path;
+  $("#browse-up").disabled = !data.parent;
+  $("#browse-up").onclick = () => browseTo(data.parent);
+  // An empty path is the folder that holds the open sequence.
+  $("#browse-current").disabled = !app.snap?.open;
+  const lower = (p) => p.toLowerCase();
+  const under = (root) => {
+    const r = lower(root.path).replace(/[\\/]+$/, "");
+    const p = lower(data.path);
+    return p === r || p.startsWith(`${r}/`) || p.startsWith(`${r}\\`) || r === "";
+  };
+  const current = data.roots.filter(under).sort((a, b) => b.path.length - a.path.length)[0];
+  $("#browse-root").replaceChildren(
+    ...data.roots.map((r) => el("option", { value: r.path, selected: r === current }, r.name)),
+  );
+  // tag: "sequence" for a folder of .D injections, "session" for an output folder with a chromafig.json.
+  const tagOf = (e) => (e.sequence ? "sequence" : e.session ? "session" : "");
+  // A sequence shows what it holds before it is opened: injections, the AIA export and the date.
+  const detailsText = (d) =>
+    [plural(d.injections, "injection"), d.aia ? ".aia export" : "no .aia export", d.date].filter(Boolean).join(" · ");
+  const item = (label, tag, path, onclick, details) =>
+    el(
+      "li",
+      {},
+      el(
+        "button",
+        {
+          type: "button",
+          title: path === app.seqDir ? `${path} (open now)` : path,
+          className: `browser__item${tag ? " browser__item--seq" : ""}${path === app.seqDir ? " browser__item--current" : ""}`,
+          onclick,
+        },
+        el(
+          "span",
+          { className: "browser__name" },
+          label,
+          details ? el("span", { className: "browser__meta" }, detailsText(details)) : null,
+        ),
+        tag ? el("span", { className: "browser__tag" }, tag) : "",
+      ),
+    );
+  const items = data.entries.map((e) =>
+    item(e.name, tagOf(e), e.path, () => (tagOf(e) && !pick ? openSequence(e.path) : browseTo(e.path)), e.details),
+  );
+  if (tagOf(data) && !pick) {
+    items.unshift(item("Open this folder", tagOf(data), data.path, () => openSequence(data.path), data.details));
+  }
+  if (items.length === 0) items.push(el("li", { className: "browser__empty" }, "No sub-folders here."));
+  $("#browse-list").replaceChildren(...items);
+}
+
+// Choose folder starts at the typed output folder or the nearest folder above it that exists:
+// the default folder under chromafig_out is made by the first Save.
+const PICK_PARENT_TRIES = 8;
+
+function parentFolder(path) {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (cut < 0) return "";
+  const parent = trimmed.slice(0, cut);
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
+  return parent || "/";
+}
+
+function setPicking(on) {
+  app.pickOutput = on;
+  $("#browse-pick").hidden = !on;
+  $("#browse-note").hidden = on;
+  $("#browser").classList.toggle("is-picking", on);
+}
+
+async function chooseOutputFolder() {
+  setPicking(true);
+  setBrowserShown(true);
+  $("#browser").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  const ticket = ++app.browseTicket;
+  let path = $("#out-dir").value.trim();
+  for (let i = 0; path && i < PICK_PARENT_TRIES; i += 1) {
+    try {
+      const data = await api("GET", browseUrl(path));
+      if (ticket === app.browseTicket) showFolder(data);
+      return;
+    } catch (error) {
+      if (error.status !== 400) throw error; // not there yet: try the folder above it
+      path = parentFolder(path);
+    }
+  }
+  if (ticket === app.browseTicket) await browseTo("");
+}
+
+function endPicking() {
+  setPicking(false);
+  browseTo(app.browsePath);
+}
+
+$("#browse-pick-use").addEventListener("click", () => {
+  $("#out-dir").value = app.browsePath;
+  renderSaveTarget();
+  endPicking();
+  $("#step-save").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  $("#out-dir").focus();
+});
+$("#browse-pick-cancel").addEventListener("click", endPicking);
 
 /* A click on the sequence that is already open only scrolls to its table: reloading would throw
    away the edits. A reload from disk stays available through Load, which asks first. */
@@ -4206,7 +4401,10 @@ function openSequence(path) {
 $("#browse-root").addEventListener("change", (event) => browseTo(event.target.value));
 $("#browse-current").addEventListener("click", () => browseTo(""));
 $("#browse-open").addEventListener("click", () => setBrowserShown(true));
-$("#browse-close").addEventListener("click", () => setBrowserShown(false));
+$("#browse-close").addEventListener("click", () => {
+  if (app.pickOutput) endPicking();
+  setBrowserShown(false);
+});
 browseTo("");
 
 /* Sample map: a CSV with one row per injection replaces names, conditions, roles,
@@ -4508,14 +4706,15 @@ $("#map-apply").addEventListener("click", async (event) => {
 /* An error from the last Add peak goes as soon as the user changes the form or tries again, also
    when the browser stops the attempt for an empty field before submit runs. */
 function clearPeakFormError() {
-  if ($("#error").dataset.source === "peak-form") clearError();
+  $("#peak-form-error").hidden = true;
+  $("#peak-form-error").textContent = "";
 }
 $("#peak-form").addEventListener("input", clearPeakFormError);
 $("#peak-form").addEventListener("invalid", clearPeakFormError, true);
 
 $("#peak-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  clearError();
+  clearPeakFormError();
   const name = $("#peak-name").value.trim();
   const lo = Number($("#peak-lo").value);
   const hi = Number($("#peak-hi").value);
@@ -4523,13 +4722,14 @@ $("#peak-form").addEventListener("submit", async (event) => {
     showError(`The window must have To greater than From (got ${lo} and ${hi}).`, "peak-form");
     return;
   }
-  app.view.peak = name;
-  const ok = await postDefinitions([...currentDefinitions(), { name, lo, hi }], event.submitter);
+  const ok = await postDefinitions([...currentDefinitions(), { name, lo, hi }], event.submitter, "peak-form");
   if (ok) {
+    // The figure turns to the new peak once the server holds it; a refused peak leaves the
+    // figure where it was, so no figure request asks for a peak that does not exist.
+    app.view.peak = name;
+    renderViewer(app.snap.definitions);
     event.target.reset();
     sig.plot?.redraw(false);
-  } else if (!$("#error").hidden) {
-    $("#error").dataset.source = "peak-form";
   }
 });
 
@@ -4597,10 +4797,32 @@ $("#save-form").addEventListener("submit", async (event) => {
   await run(async () => {
     const result = await postWithOverwrite("/api/save", { output_dir: outputDir, error_bar: app.view.error });
     if (!result) return;
-    $("#saved-count").textContent = `${result.files.length} files written.`;
+    $("#saved-count").textContent = app.snap.definitions.length
+      ? `${plural(result.files.length, "file")} written.`
+      : "Only the session (chromafig.json) was written, as no peak is defined yet; it keeps the table for the next start. Add a peak in step 04 for figures and CSVs.";
     $("#saved-files").replaceChildren(...result.files.map((path) => el("li", {}, path)));
+    showOpenFolder("#saved", result.folder);
     $("#saved").hidden = false;
+    // Save resets the count of changes not saved yet.
+    render(await api("GET", "/api/injections"));
   }, button);
 });
+
+/* Open folder under a list of written files: the server shows the folder in Explorer, Finder or
+   the file manager; it opens only folders this run wrote into. */
+function showOpenFolder(box, folder) {
+  const button = $(`${box}-open`);
+  const note = $(`${box}-open-note`);
+  button.hidden = !folder;
+  note.hidden = true;
+  button.onclick = () =>
+    run(async () => {
+      const res = await api("POST", "/api/reveal", { path: folder });
+      note.textContent = `Opened ${res.opened} in the file manager.`;
+      note.hidden = false;
+    }, button);
+}
+
+$("#out-choose").addEventListener("click", () => chooseOutputFolder());
 
 run(async () => render(await api("GET", "/api/injections")));

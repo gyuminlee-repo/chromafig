@@ -251,6 +251,82 @@ class TableEditPageTest(ServerCase):
         self.assertIn('"nope" is not a role', state["roleError"])
         self.assertTrue(state["roleMarked"])
 
+    def test_pasted_header_line_is_skipped_or_asked_about(self) -> None:
+        self.load()
+        state = self.js(
+            f"""
+            const ids = {json.dumps(list(IDS))};
+            const cell = (i, field) => app.rows.get(ids[i]).querySelector(`[data-field="${{field}}"]`);
+            const asked = [];
+            let answer = true;
+            window.confirm = (text) => {{ asked.push(text); return answer; }};
+            const report = document.querySelector("#map-report");
+            // Resolves on the report line a skipped header writes, or on the render of a paste
+            // that skips nothing.
+            const paste = async (target, text, reports = true) => {{
+              const rendered = new Promise((resolve) => {{
+                if (reports) {{
+                  new MutationObserver((_, observer) => {{ observer.disconnect(); resolve(); }})
+                    .observe(report, {{ childList: true, characterData: true, subtree: true }});
+                  return;
+                }}
+                const original = render;
+                render = (snap) => {{ render = original; original(snap); resolve(); }};
+              }});
+              const data = new DataTransfer();
+              data.setData("text/plain", text);
+              target.focus();
+              target.dispatchEvent(new ClipboardEvent("paste",
+                {{ clipboardData: data, bubbles: true, cancelable: true }}));
+              await rendered;
+              return document.querySelector("#map-report").textContent;
+            }};
+            // Excel copied the header cell with the column: skipped without a question.
+            const exact = await paste(cell(0, "condition"), "Condition\\r\\nc1\\r\\nc2\\r\\n");
+            const exactAsked = asked.length;
+            // A header of another sheet: asked; OK skips it.
+            const concReport = await paste(cell(0, "concentration"), "Conc (uM)\\n1\\n2");
+            // Cancel pastes the line as a value.
+            answer = false;
+            await paste(cell(2, "condition"), "group\\nz", false);
+            return {{ exact, exactAsked, concReport, asked }};
+            """
+        )
+        rows = self.rows()
+        self.assertEqual(
+            [rows[i]["condition"] for i in IDS], ["c1", "c2", "group", "z"]
+        )
+        self.assertEqual([rows[i]["concentration"] for i in IDS[:3]], [1.0, 2.0, None])
+        self.assertEqual(
+            state["exact"],
+            f'Header line "Condition" skipped; 2 rows pasted from {IDS[0]} down.',
+        )
+        self.assertEqual(state["exactAsked"], 0)
+        self.assertEqual(len(state["asked"]), 2)
+        self.assertIn('"Conc (uM)" looks like a column header', state["asked"][0])
+        self.assertIn('"group" looks like a column header', state["asked"][1])
+        self.assertEqual(
+            state["concReport"],
+            f'Header line "Conc (uM)" skipped; 2 rows pasted from {IDS[0]} down.',
+        )
+
+    def test_data_lines_are_not_taken_for_a_header(self) -> None:
+        self.load()
+        asked = self.js(
+            """
+            window.confirm = () => { throw new Error("asked"); };
+            return [
+              pastedHeader("T1\\nT2", "condition"),
+              pastedHeader("-\\nT2", "condition"),
+              pastedHeader("2.5\\n5", "concentration"),
+              pastedHeader("x\\tT1\\tsample", "sample_name"),
+              pastedHeader("Sample name\\tCondition\\nA\\tc", "sample_name"),
+            ];
+            """
+        )
+        self.assertEqual(asked[:4], [None, None, None, None])
+        self.assertEqual(asked[4], {"line": "Sample name\tCondition", "exact": True})
+
     def test_undo_button_puts_a_sample_map_back(self) -> None:
         self.load()
         preview = self.call("POST", "/api/map-preview", {"text": MAP_TEXT})

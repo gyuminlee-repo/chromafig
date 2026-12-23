@@ -64,6 +64,8 @@
   --content-max: 76rem;
   --measure-lede: 34rem;
   --width-num-input: 7rem;
+  --width-num-input-narrow: 4.5rem;
+  --width-order-cell: 3rem;
   --width-text-cell: 9rem;
   --width-figure: 52rem;
   --height-table: 32rem;
@@ -414,8 +416,8 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
   flex-wrap: wrap;
   align-items: end;
   gap: var(--space-3);
-  padding: var(--space-2) var(--space-4) var(--space-3);
-  border-bottom: var(--border-hair) solid var(--color-rule);
+  padding: var(--space-3) var(--space-4);
+  border-top: var(--border-hair) solid var(--color-rule);
 }
 .signal__name { width: 18rem; }
 .signal__target { margin: 0; align-self: center; font-family: var(--font-mono); overflow-wrap: anywhere; }
@@ -578,6 +580,23 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 .map-bar__undo { margin: 0; }
 #injections select.input--cell { min-width: 7rem; }
 #injections .input--num { width: 6rem; }
+/* # and Injection stay at the left edge while Role, Conc. and Include scroll in, so every cell
+   keeps the name of its injection in view. Opaque like the row they sit on. */
+#injections .cell-order { width: var(--width-order-cell); min-width: var(--width-order-cell); max-width: var(--width-order-cell); box-sizing: border-box; }
+#injections .cell-sticky { position: sticky; z-index: 1; background: var(--color-surface); }
+#injections .cell-order { left: 0; }
+#injections .cell-name { left: var(--width-order-cell); box-shadow: inset calc(var(--border-hair) * -1) 0 0 var(--color-rule); }
+#injections th.cell-sticky { z-index: 2; }
+#injections tbody tr:hover .cell-sticky { background: var(--color-paper); }
+#injections tbody tr.is-focused .cell-sticky { background: var(--color-accent-soft); }
+@media (max-width: 64rem) {
+  /* About half of a 1920 px screen, next to ChemStation: the checkbox alone heads Overlay
+     and Vial gives way (the injection name shows it on hover). */
+  .overlay-head__text { display: none; }
+  #injections .col-vial { display: none; }
+  /* The peak table keeps Definition and Use as peak; Symmetry and Area % give way. */
+  #sig-peaks .col-minor { display: none; }
+}
 .map { margin-bottom: var(--space-4); }
 .bulk { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-bottom: var(--space-2); }
 .bulk__count { min-width: 8rem; font-weight: var(--weight-semibold); }
@@ -591,6 +610,11 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 .fill__actions { justify-content: flex-end; margin: var(--space-3) 0 0; }
 .grid tbody tr.fill__changed td:last-child { color: var(--color-accent); font-weight: var(--weight-bold); }
 #definitions .input--cell.input--num { width: 6rem; }
+/* At about half a 1920 px screen the definitions table keeps Remove in view. */
+@media (max-width: 64rem) {
+  #definitions .input--cell.input--num { width: var(--width-num-input-narrow); }
+  #definitions th { white-space: normal; }
+}
 .defs__hint { margin: var(--space-2) var(--space-3); }
 .defs__warnings { margin: var(--space-2) var(--space-3); padding-left: var(--space-6); font-size: var(--text-sm); }
 /* The Standards table has eight columns and level rows; it takes the full width, Samples go below. */
@@ -639,6 +663,24 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 }
 .signal__saved { margin-top: var(--space-4); }
 .signal__saved .hint { margin-bottom: var(--space-2); }
+/* "N files written." with Open folder beside it. */
+.saved__head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-bottom: var(--space-2); }
+.saved__head .hint { margin: 0; }
+.save__changes { margin: 0 0 var(--space-3); }
+.save__changes.is-unsaved, .map-bar__unsaved.is-unsaved { color: var(--color-warn); }
+.map-bar__unsaved { margin: 0; }
+.peak-form__error { margin: calc(var(--space-2) * -1) 0 var(--space-4); }
+/* The Data folders panel while it picks the output folder of step 06. */
+.browser__pick {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-left: var(--border-rule) solid var(--color-accent);
+  background: var(--color-accent-soft);
+  font-size: var(--text-sm);
+}
+.browser__pick-text { margin: 0; }
+.browser__pick-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .signal__panels {
   display: grid;
   grid-template-columns: minmax(0, 6fr) minmax(0, 5fr);

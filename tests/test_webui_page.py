@@ -17,7 +17,9 @@ import signal
 import tempfile
 import time
 import unittest
+from unittest import mock
 
+from chromafig.webui import server as server_module
 from tests.test_webui import IDS, ServerCase
 
 ANSWER_TIMEOUT_S = 30.0
@@ -110,21 +112,37 @@ class Chrome:
                 raise ChromeGone("Chrome closed the DevTools pipe")
             self._buffer += chunk
         raw, _, self._buffer = self._buffer.partition(b"\0")
-        return json.loads(raw)
+        message = json.loads(raw)
+        if (
+            message.get("method") == "Page.javascriptDialogOpening"
+            and message["params"].get("type") == "beforeunload"
+        ):
+            # The page asks before it goes while changes are not saved; a test that loads the
+            # page again leaves. The reply to this command is read like any other message.
+            self._post(
+                "Page.handleJavaScriptDialog",
+                {"accept": True},
+                message.get("sessionId"),
+            )
+        return message
 
-    def send(
-        self, method: str, params: dict | None = None, session: str | None = None
-    ) -> dict:
+    def _post(self, method: str, params: dict, session: str | None) -> int:
         self._id += 1
-        message = {"id": self._id, "method": method, "params": params or {}}
+        message = {"id": self._id, "method": method, "params": params}
         if session:
             message["sessionId"] = session
         data = json.dumps(message).encode("utf-8") + b"\0"
         while data:
             data = data[os.write(self._to_chrome, data) :]
+        return self._id
+
+    def send(
+        self, method: str, params: dict | None = None, session: str | None = None
+    ) -> dict:
+        sent = self._post(method, params or {}, session)
         while True:
             reply = self._read()
-            if reply.get("id") == self._id:
+            if reply.get("id") == sent:
                 if "error" in reply:
                     raise AssertionError(f"{method}: {reply['error']}")
                 return reply["result"]
@@ -209,6 +227,22 @@ const labelsIn = async (mode) => {
 # uPlot applies setScale in a microtask; this resolves after it.
 SETTLE = "const settle = () => new Promise((resolve) => queueMicrotask(resolve));"
 
+
+# Resolves after the next render(), which every change to the page's data goes through.
+NEXT_RENDER = """
+const nextRender = () => new Promise((resolve) => {
+  const original = render;
+  render = (snap) => { render = original; original(snap); resolve(); };
+});
+"""
+
+# Resolves after the folder panel shows its next folder.
+NEXT_FOLDER = """
+const nextFolder = () => new Promise((resolve) => {
+  const original = showFolder;
+  showFolder = (data) => { showFolder = original; original(data); resolve(); };
+});
+"""
 
 @unittest.skipUnless(
     hasattr(os, "posix_spawn") and chrome_path(),
@@ -934,6 +968,200 @@ class PageTest(ServerCase):
         self.assertEqual(sent["width_mm"], 85)
         self.assertEqual(sent["legend"], "inside")
 
+    def narrow(self) -> None:
+        """A window at about half of a 1920 px screen, next to ChemStation."""
+        self.chrome.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 900, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+            self.page,
+        )
+        self.addCleanup(
+            self.chrome.send, "Emulation.clearDeviceMetricsOverride", {}, self.page
+        )
+
+    def test_key_columns_and_actions_stay_in_view_at_900_px(self) -> None:
+        self.load()
+        wide = self.js(
+            """
+            const shown = (s) => getComputedStyle(document.querySelector(s)).display !== "none";
+            return { vial: shown("#injections td.col-vial"), word: shown(".overlay-head__text"),
+                     minor: shown("#sig-peaks th.col-minor") };
+            """
+        )
+        self.assertEqual(wide, {"vial": True, "word": True, "minor": True})
+        self.narrow()
+        state = self.js(
+            f"""
+            const id = {json.dumps(IDS[0])};
+            const box = (el) => el.getBoundingClientRect();
+            const wrap = document.querySelector("#injections").closest(".table-wrap");
+            // Narrower than the test table, so it scrolls sideways as a long sequence does.
+            wrap.style.width = "420px";
+            const row = app.rows.get(id);
+            wrap.scrollLeft = wrap.scrollWidth;
+            const w = box(wrap);
+            const name = box(row.querySelector(".cell-name"));
+            const include = box(row.querySelector('[data-field="include"]'));
+            const table = {{
+              scrolled: wrap.scrollLeft > 0,
+              orderAtEdge: Math.abs(box(row.querySelector(".cell-order")).left - w.left) <= 2,
+              nameShown: name.left >= w.left && name.right <= w.right,
+              includeShown: include.left >= name.right && include.right <= w.right,
+              vial: getComputedStyle(row.querySelector(".col-vial")).display,
+              word: getComputedStyle(document.querySelector(".overlay-head__text")).display,
+            }};
+            wrap.style.width = "";
+            focusInjection(id);
+            clearTimeout(sig.timer);
+            await loadSignal();
+            renderPeaks();
+            const peaks = document.querySelector("#sig-peaks").closest(".table-wrap");
+            const save = document.querySelector(".signal__savebar");
+            const signal = {{
+              peaksFit: peaks.scrollWidth <= peaks.clientWidth,
+              minor: getComputedStyle(document.querySelector("#sig-peaks th.col-minor")).display,
+              saveAfterPlot: Boolean(document.querySelector("#sig-plot").compareDocumentPosition(save)
+                & Node.DOCUMENT_POSITION_FOLLOWING),
+              dadHidden: document.querySelector("#sig-center-field").hidden
+                && document.querySelector("#sig-bw-field").hidden,
+            }};
+            const defs = document.querySelector("#definitions-wrap");
+            const remove = [...defs.querySelectorAll("button")].find((b) => b.textContent.trim() === "Remove");
+            return {{ table, signal, defsFit: defs.scrollWidth <= defs.clientWidth,
+                      removeShown: box(remove).right <= box(defs).right }};
+            """
+        )
+        self.assertEqual(
+            state["table"],
+            {
+                "scrolled": True,
+                "orderAtEdge": True,
+                "nameShown": True,
+                "includeShown": True,
+                "vial": "none",
+                "word": "none",
+            },
+        )
+        self.assertEqual(
+            state["signal"],
+            {"peaksFit": True, "minor": "none", "saveAfterPlot": True, "dadHidden": True},
+        )
+        self.assertTrue(state["defsFit"])
+        self.assertTrue(state["removeShown"])
+
+    def test_choose_folder_walks_the_folder_panel_and_open_folder_follows_save(
+        self,
+    ) -> None:
+        self.load()
+        parent = os.path.dirname(self.seq)
+        picked = self.js(
+            NEXT_FOLDER
+            + """
+            // The default output folder is made by the first Save: the panel starts above it.
+            await chooseOutputFolder();
+            const items = () => [...document.querySelectorAll("#browse-list .browser__item")];
+            const start = { path: app.browsePath, bar: !document.querySelector("#browse-pick").hidden,
+                            panel: !document.querySelector("#browser").hidden,
+                            openItem: items().some((b) => b.textContent.includes("Open this folder")) };
+            const seqDir = app.seqDir;
+            // A sequence in the list is walked into while picking, never opened.
+            let shown = nextFolder();
+            items().find((b) => b.textContent.includes("SEQ demo")).click();
+            await shown;
+            const intoSequence = { path: app.browsePath, open: app.snap.seq_dir === seqDir };
+            shown = nextFolder();
+            document.querySelector("#browse-up").click();
+            await shown;
+            document.querySelector("#browse-pick-use").click();
+            return { start, intoSequence, out: document.querySelector("#out-dir").value,
+                     picking: app.pickOutput, bar: !document.querySelector("#browse-pick").hidden };
+            """
+        )
+        self.assertEqual(
+            picked["start"],
+            {"path": parent, "bar": True, "panel": True, "openItem": False},
+        )
+        self.assertEqual(picked["intoSequence"], {"path": self.seq, "open": True})
+        self.assertEqual(picked["out"], parent)
+        self.assertFalse(picked["picking"])
+        self.assertFalse(picked["bar"])
+
+        out = os.path.join(parent, "figures")
+        with mock.patch.object(server_module, "_open_in_file_manager") as opener:
+            state = self.js(
+                NEXT_RENDER
+                + f"""
+                document.querySelector("#out-dir").value = {json.dumps(out)};
+                const rendered = nextRender();
+                document.querySelector("#save-form").requestSubmit();
+                await rendered;
+                const button = document.querySelector("#saved-open");
+                const before = {{ shown: !button.hidden, note: !document.querySelector("#saved-open-note").hidden }};
+                await button.onclick();
+                return {{ before, note: document.querySelector("#saved-open-note").textContent,
+                          error: document.querySelector("#error").hidden ? "" : document.querySelector("#error").textContent }};
+                """
+            )
+        opener.assert_called_once_with(out)
+        self.assertEqual(state["before"], {"shown": True, "note": False})
+        self.assertEqual(state["note"], f"Opened {out} in the file manager.")
+        self.assertEqual(state["error"], "")
+
+    def test_changes_not_saved_are_shown_and_the_page_asks_before_it_goes(
+        self,
+    ) -> None:
+        self.load()
+        out = os.path.join(os.path.dirname(self.seq), "saved")
+        state = self.js(
+            NEXT_RENDER
+            + f"""
+            const asks = () => {{
+              const event = new Event("beforeunload", {{ cancelable: true }});
+              window.dispatchEvent(event);
+              return event.defaultPrevented;
+            }};
+            const notes = () => [document.querySelector("#unsaved-note").textContent,
+                                 document.querySelector("#table-unsaved").textContent];
+            const before = {{ notes: notes(), asks: asks() }};
+            document.querySelector("#out-dir").value = {json.dumps(out)};
+            const rendered = nextRender();
+            document.querySelector("#save-form").requestSubmit();
+            await rendered;
+            return {{ before, after: {{ notes: notes(), asks: asks() }} }};
+            """
+        )
+        # Opening the sequence and adding Peak A is one change.
+        text = "1 change not saved to an output folder yet, kept for the next start until you Save."
+        self.assertEqual(state["before"], {"notes": [text, text], "asks": True})
+        self.assertFalse(state["after"]["asks"])
+        for note in state["after"]["notes"]:
+            self.assertTrue(note.startswith("Every change is saved ("), note)
+
+    def test_save_before_any_peak_says_only_the_session_was_written(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "condition", "value": "kept"},
+        )
+        self.chrome.navigate(self.page, self.server.url)
+        self.js("render(await api('GET', '/api/injections'));")
+        out = os.path.join(os.path.dirname(self.seq), "table only")
+        state = self.js(
+            NEXT_RENDER
+            + f"""
+            document.querySelector("#out-dir").value = {json.dumps(out)};
+            const rendered = nextRender();
+            document.querySelector("#save-form").requestSubmit();
+            await rendered;
+            return {{ count: document.querySelector("#saved-count").textContent,
+                      files: [...document.querySelectorAll("#saved-files li")].map((li) => li.textContent),
+                      error: document.querySelector("#error").hidden ? "" : document.querySelector("#error").textContent }};
+            """
+        )
+        self.assertEqual(state["error"], "")
+        self.assertEqual(state["files"], [os.path.join(out, "chromafig.json")])
+        self.assertTrue(state["count"].startswith("Only the session (chromafig.json) was written"))
 
 if __name__ == "__main__":
     unittest.main()

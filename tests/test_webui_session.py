@@ -1,5 +1,6 @@
-"""Reopening a sequence (CF-02), restoring a saved session (CF-13) and the output
-folder of each sequence (CF-07)."""
+"""Reopening a sequence (CF-02), restoring a saved session (CF-13), the output folder of
+each sequence (CF-07), the autosave of changes not saved yet with a session-only Save before
+any peak (RA-09) and Open folder after a save (RA-23)."""
 
 from __future__ import annotations
 
@@ -11,7 +12,8 @@ import threading
 from unittest import mock
 
 from chromafig import calibration
-from chromafig.webui.server import ChromafigServer, create_server
+from chromafig.webui import server as server_module
+from chromafig.webui.server import ChromafigServer, autosave_path, create_server
 from tests.test_webui import IDS, _Client, _start, _stop, build_sequence
 
 PEAK = {"name": "Peak A", "lo": 1.9, "hi": 2.1}
@@ -259,3 +261,163 @@ class RestoreTest(SessionFlowCase):
         entry = next(e for e in listing["entries"] if e["path"] == out)
         self.assertIs(entry["session"], True)
         self.assertIs(entry["sequence"], False)
+
+class AutosaveTest(SessionFlowCase):
+    def rows(self, snap: dict) -> dict:
+        return {r["injection_id"]: r for r in snap["injections"]}
+
+    def edit(self, injection_id: str, field: str, value) -> dict:
+        return self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": injection_id, "field": field, "value": value},
+        )
+
+    def test_edits_after_the_last_save_come_back_after_a_restart(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.edit_everything()
+        out = self.call("GET", "/api/injections")["output_dir"]
+        self.call("POST", "/api/save", {"output_dir": out})
+        snap = self.call("GET", "/api/injections")
+        self.assertEqual(snap["unsaved_changes"], 0)
+        self.assertTrue(snap["last_saved_at"])
+        self.assertFalse(autosave_path(self.seq).exists())
+
+        snap = self.edit(IDS[2], "sample_name", "after save")
+        self.assertEqual(snap["unsaved_changes"], 1)
+        self.assertTrue(autosave_path(self.seq).exists())
+
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        offer = snap["session_offer"]
+        self.assertEqual(offer["path"], str(autosave_path(self.seq)))
+        self.assertIs(offer["autosave"], True)
+        self.assertEqual(offer["changes"], 1)
+        self.assertEqual(offer["edits"], 9)
+        snap = self.call("POST", "/api/restore", {"path": offer["path"]})
+        self.assert_everything_restored(snap)
+        self.assertEqual(self.rows(snap)[IDS[2]]["sample_name"], "after save")
+        self.assertIs(snap["restored"]["autosave"], True)
+        self.assertEqual(snap["unsaved_changes"], 1)
+        self.assertTrue(snap["last_saved_at"])
+
+        self.call("POST", "/api/save", {"output_dir": out, "overwrite": True})
+        self.assertFalse(autosave_path(self.seq).exists())
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(snap["session_offer"]["path"], os.path.join(out, "chromafig.json"))
+        self.assertIs(snap["session_offer"]["autosave"], False)
+
+    def test_table_work_before_any_peak_is_saved_as_the_session_alone(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.edit(IDS[0], "condition", "kept")
+        out = os.path.join(self.tmp, "table only")
+        res = self.call("POST", "/api/save", {"output_dir": out})
+        session_file = os.path.join(out, "chromafig.json")
+        self.assertEqual(res["files"], [session_file])
+        self.assertEqual(res["folder"], out)
+        self.assertEqual(sorted(os.listdir(out)), ["chromafig.json"])
+        with open(session_file, encoding="utf-8") as handle:
+            data = json.load(handle)
+        self.assertEqual(data["injections"][IDS[0]]["condition"], "kept")
+        self.assertEqual(data["peak_definitions"], [])
+        # A second Save asks before it replaces the session, like every other file.
+        self.call("POST", "/api/save", {"output_dir": out}, expect=409)
+
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(snap["session_offer"]["path"], session_file)
+        snap = self.call("POST", "/api/restore", {"path": session_file})
+        self.assertEqual(self.rows(snap)[IDS[0]]["condition"], "kept")
+        self.assertEqual(snap["unsaved_changes"], 0)
+
+    def test_only_changes_are_counted_and_an_undone_table_is_not_offered(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(self.call("GET", "/api/injections")["unsaved_changes"], 0)
+        self.assertFalse(autosave_path(self.seq).exists())
+        self.edit(IDS[0], "condition", "x")
+        # The same value again, and figure options sent unchanged, change nothing.
+        self.edit(IDS[0], "condition", "x")
+        self.call("POST", "/api/figure-options", {})
+        self.assertEqual(self.call("GET", "/api/injections")["unsaved_changes"], 1)
+        snap = self.call("POST", "/api/undo", {})["snapshot"]
+        self.assertEqual(snap["unsaved_changes"], 2)
+        self.assertEqual(snap["edit_count"], 0)
+
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertIsNone(snap["session_offer"])
+
+    def test_edits_before_restore_do_not_replace_the_offered_autosave(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.edit(IDS[0], "condition", "from before")
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        offer = snap["session_offer"]
+        self.assertIs(offer["autosave"], True)
+        # Editing first writes the new state over the autosave file; Restore still brings
+        # back what was offered.
+        self.edit(IDS[1], "condition", "typed now")
+        snap = self.call("POST", "/api/restore", {"path": offer["path"]})
+        rows = self.rows(snap)
+        self.assertEqual(rows[IDS[0]]["condition"], "from before")
+        self.assertEqual(rows[IDS[1]]["condition"], "trp 0")
+
+
+class OpenFolderTest(SessionFlowCase):
+    def test_open_folder_opens_only_folders_saved_into_in_this_run(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.call("POST", "/api/peaks", {"definitions": [PEAK]})
+        out = os.path.join(self.tmp, "figures")
+        with mock.patch.object(server_module, "_open_in_file_manager") as opener:
+            err = self.call("POST", "/api/reveal", {"path": out}, expect=403)
+            self.assertIn("not a folder chromafig saved into", err["error"])
+            res = self.call("POST", "/api/save", {"output_dir": out})
+            self.assertEqual(res["folder"], out)
+            res = self.call("POST", "/api/reveal", {"path": out})
+            self.assertEqual(res["opened"], out)
+            opener.assert_called_once_with(out)
+
+            for other in (self.seq, os.path.join(out, "chromafig.json")):
+                self.call("POST", "/api/reveal", {"path": other}, expect=403)
+            self.call("POST", "/api/reveal", {"path": ""}, expect=400)
+            self.assertEqual(opener.call_count, 1)
+
+            shutil.rmtree(out)
+            err = self.call("POST", "/api/reveal", {"path": out}, expect=400)
+            self.assertIn("moved or deleted", err["error"])
+            self.assertEqual(opener.call_count, 1)
+
+    def test_views_folder_can_be_opened_after_save_this_view(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        out = os.path.join(self.tmp, "figures")
+        res = self.call(
+            "POST",
+            "/api/view-figure",
+            {
+                "ids": [IDS[0]],
+                "source": "aia",
+                "x_range": [0.0, 4.0],
+                "mode": "overlay",
+                "offset": 0,
+                "output_dir": out,
+            },
+        )
+        views = os.path.join(out, "views")
+        self.assertEqual(res["folder"], views)
+        with mock.patch.object(server_module, "_open_in_file_manager") as opener:
+            self.call("POST", "/api/reveal", {"path": views})
+        opener.assert_called_once_with(views)
+
+    def test_file_manager_gets_the_folder_and_nothing_to_run(self) -> None:
+        folder = self.tmp
+        with mock.patch.object(server_module.subprocess, "Popen") as popen, mock.patch.object(
+            server_module.sys, "platform", "linux"
+        ), mock.patch.object(server_module.os, "name", "posix"):
+            server_module._open_in_file_manager(folder)
+        self.assertEqual(popen.call_args.args[0], ["xdg-open", folder])
+        with mock.patch.object(server_module.subprocess, "Popen") as popen, mock.patch.object(
+            server_module.sys, "platform", "darwin"
+        ), mock.patch.object(server_module.os, "name", "posix"):
+            server_module._open_in_file_manager(folder)
+        self.assertEqual(popen.call_args.args[0], ["open", folder])

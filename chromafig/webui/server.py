@@ -1,7 +1,9 @@
 """Local browser app: a standard library HTTP server, one page, a small JSON API.
 
-The server binds to 127.0.0.1 only and keeps every edit in memory. Source files
-are only read. Writing happens on save, into the output folder the user picks.
+The server binds to 127.0.0.1 only and keeps every edit in memory, with a copy of the
+session after each accepted change in a per-sequence autosave file of the per-user config
+folder, so a closed app or a restarted PC keeps the work not saved yet. Source files are
+only read. Figures and CSVs are written on save, into the output folder the user picks.
 
 Endpoints:
     GET  /                      the page
@@ -26,7 +28,10 @@ Endpoints:
                                 overlay, axis labels of the figures, what a not
                                 detected injection counts as (omit, zero, lod_half) and
                                 the error bar of the bar figures (sd, sem, ci95)
-    POST /api/save              {output_dir, overwrite?}
+    POST /api/save              {output_dir, overwrite?}  without peak definitions only the
+                                session (chromafig.json) is written
+    POST /api/reveal            {path}  open a folder this run wrote into in Explorer, Finder
+                                or the desktop file manager
     GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm[,nm...]>&bw=<nm>
                                 a DAD extract draws one trace per injection and wavelength
     GET  /api/peaks-of?id=<injection>
@@ -56,6 +61,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import threading
 import warnings
@@ -140,6 +146,8 @@ SESSION_FILE = "chromafig.json"
 SAMPLE_MAP_FILE = "sample_map.csv"
 # Remembered output folder per sequence, in the per-user config folder.
 OUTPUT_FOLDERS_FILE = "output_folders.json"
+# Subfolder of the per-user config folder with one autosave file per sequence.
+AUTOSAVE_DIR = "autosave"
 # Peak names become file names, so keep them portable across Windows and Linux.
 _BAD_NAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -211,6 +219,20 @@ class AppState:
         # Purity per (injection, peak index). It depends only on the cube and ChemStation's
         # peak, so it lasts until a sequence is loaded again.
         self.purities: dict[tuple[str, int], dict] = {}
+        # Accepted changes since the last Save or the restore of a saved session.
+        self.unsaved_changes = 0
+        # When the open sequence was last saved to an output folder (UTC ISO), if known.
+        self.last_saved_at: str | None = None
+        # What the autosave file holds, as JSON text, so a request that changes nothing
+        # is not counted and writes nothing.
+        self._autosaved: str | None = None
+        # The offered session as read at open: a restore applies it even after later edits
+        # have replaced the autosave file it came from.
+        self._offer_data: dict | None = None
+        # Input fingerprints of the loaded sequence for the autosave, taken once.
+        self._inputs: list[dict] | None = None
+        # Folders written into in this run (normcase paths); Open folder opens only these.
+        self.written_dirs: set[str] = set()
 
     def browse(self, path: object) -> dict:
         """폴더 하나의 하위 폴더 목록. .D 폴더를 담은 폴더는 시퀀스로 표시한다.
@@ -299,7 +321,7 @@ class AppState:
             action = f"Open {target}"
         self._confirm_discard(discard, action)
         self._load(target)
-        self.session_offer = self._find_session(target)
+        self.session_offer, self._offer_data = self._find_session(target)
 
     def _confirm_discard(self, discard: bool, action: str) -> None:
         count = self.edit_count()
@@ -331,10 +353,15 @@ class AppState:
         seq_dir = self.require_open()
         if not isinstance(path, str) or not path.strip():
             raise ApiError("Enter the path of a saved session file.")
-        session_file = _session_file_at(_user_path(path))
-        if not session_file:
-            raise ApiError(f"No {SESSION_FILE} at {path}.")
-        data = _read_session(session_file)
+        offer = self.session_offer
+        if offer and self._offer_data is not None and path == offer["path"]:
+            # The offer as read at open: edits since then may have replaced its autosave file.
+            session_file, data = path, self._offer_data
+        else:
+            session_file = _session_file_at(_user_path(path))
+            if not session_file:
+                raise ApiError(f"No {SESSION_FILE} at {path}.")
+            data = _read_session(session_file)
         if not _same_path(data.get("source_path"), seq_dir):
             raise ApiError(
                 f"{session_file} was saved from {data.get('source_path')!r}, "
@@ -358,18 +385,23 @@ class AppState:
             + _statistics_edits(self.statistics)
         )
 
-    def _find_session(self, seq_dir: str) -> dict | None:
-        """The newest saved session for seq_dir in its remembered or default output
-        folder, or in the shared folder older versions wrote to."""
+    def _find_session(self, seq_dir: str) -> tuple[dict | None, dict | None]:
+        """The newest session for seq_dir and its data: the autosave of changes not saved
+        yet, or the last Save in its remembered or default output folder, or in the shared
+        folder older versions wrote to."""
         parent = os.path.dirname(seq_dir)
         folders = [
             self.output_dir_for(seq_dir),
             default_output_dir(seq_dir),
             os.path.join(parent, "chromafig_out"),
         ]
+        candidates = [
+            (os.path.join(folder, SESSION_FILE), False)
+            for folder in dict.fromkeys(folders)
+        ] + [(str(autosave_path(seq_dir)), True)]
         best: dict | None = None
-        for folder in dict.fromkeys(folders):
-            path = os.path.join(folder, SESSION_FILE)
+        best_data: dict | None = None
+        for path, auto in candidates:
             if not os.path.isfile(path):
                 continue
             try:
@@ -383,10 +415,19 @@ class AppState:
                 "saved_at": data["saved_at"],
                 "edits": self._session_edit_count(data),
                 "stale_inputs": data["stale_inputs"],
+                "autosave": auto,
+                "changes": int(data.get("unsaved_changes") or 0) if auto else 0,
             }
-            if best is None or offer["saved_at"] > best["saved_at"]:
-                best = offer
-        return best
+            # An autosave written in the second of a Save is still the later state.
+            if best is None or (offer["saved_at"], auto) > (
+                best["saved_at"],
+                best["autosave"],
+            ):
+                best, best_data = offer, data
+        # Changes undone back to the untouched table leave nothing to restore.
+        if best is not None and best["autosave"] and best["edits"] == 0:
+            return None, None
+        return best, best_data
 
     def _session_edit_count(self, data: dict) -> int:
         records = {}
@@ -533,15 +574,26 @@ class AppState:
                 f"have: {', '.join(unknown[:5])}. Their edits were skipped."
             )
         self.session_offer = None
+        self._offer_data = None
         # The restored session replaces the table, so earlier changes are no longer undone.
         self.undo_stack = []
+        auto = bool(data.get("autosave"))
         self.restored = {
             "path": path,
             "saved_at": data.get("saved_at"),
             "edits": self.edit_count(),
             "stale_inputs": stale,
             "unknown_ids": unknown,
+            "autosave": auto,
         }
+        # An autosave brings back its count of changes not saved yet; a Save has none, and
+        # an autosave that differs from it would be offered again on the next start.
+        self.unsaved_changes = int(data.get("unsaved_changes") or 0) if auto else 0
+        saved = data.get("last_saved_at") if auto else data.get("saved_at")
+        self.last_saved_at = saved if isinstance(saved, str) else None
+        self._autosaved = self._change_key(self._autosave_payload())
+        if not auto:
+            self._drop_autosave()
 
     def output_dir_for(self, seq_dir: str) -> str:
         """The folder the user last saved this sequence to, else its own default."""
@@ -614,6 +666,63 @@ class AppState:
             self.session_offer = None
             self.restored = None
             self.undo_stack = []
+            self.unsaved_changes = 0
+            self.last_saved_at = None
+            self._offer_data = None
+            self._inputs = None
+            # The table as read is the baseline: only a change from it is autosaved, so
+            # opening a sequence never replaces an autosave that is offered for restore.
+            self._autosaved = self._change_key(self._autosave_payload())
+
+    def _autosave_payload(self) -> dict:
+        """The session as Save would write it, without the chosen peaks and inputs."""
+        seq_dir = self.require_open()
+        return self._session_payload(
+            seq_dir, [], self.output_dir_for(seq_dir), self.error_bar, inputs=[]
+        )
+
+    @staticmethod
+    def _change_key(payload: dict) -> str:
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+
+    def note_change(self) -> None:
+        """After an accepted request: if it changed what a session holds, count it as a
+        change not saved yet and write the session to the sequence's autosave file."""
+        if self.seq_dir is None:
+            return
+        payload = self._autosave_payload()
+        key = self._change_key(payload)
+        if key == self._autosaved:
+            return
+        self._autosaved = key
+        self.unsaved_changes += 1
+        target = autosave_path(self.seq_dir)
+        try:
+            if self._inputs is None:
+                self._inputs = session.scan_inputs(self.seq_dir)
+            payload["inputs"] = self._inputs
+            payload["autosave"] = True
+            payload["unsaved_changes"] = self.unsaved_changes
+            payload["last_saved_at"] = self.last_saved_at
+            target.parent.mkdir(parents=True, exist_ok=True)
+            session.save(target, payload)
+        except OSError as exc:
+            note = (
+                f"Could not keep the changes not saved yet in {target}: {exc}. "
+                "Save in step 06 to keep them."
+            )
+            if note not in self.warnings:
+                self.warnings.append(note)
+
+    def _drop_autosave(self) -> None:
+        """Remove the autosave once a Save or a restored Save holds the same edits."""
+        target = autosave_path(self.require_open())
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            note = f"Could not remove the autosave {target}: {exc}"
+            if note not in self.warnings:
+                self.warnings.append(note)
 
     def fit_choice_names(self) -> set[str]:
         """Peaks with a calibration choice of their own: model, zero levels or left-out standards."""
@@ -1575,6 +1684,7 @@ class AppState:
             path.write_text(
                 samplemap.export_csv(rows, peak_names), encoding="utf-8", newline=""
             )
+        self.written_dirs.add(_path_key(str(out)))
         return str(path)
 
     @staticmethod
@@ -2187,6 +2297,7 @@ class AppState:
         with _writing(out), self.styled():
             files = figure.save(build(), out, stem, formats)
             files.append(export.write_rows_csv(str(planned[-1]), *table))
+        self.written_dirs.add(_path_key(str(out)))
         return files
 
     def views(self) -> list[Injection]:
@@ -2268,6 +2379,8 @@ class AppState:
             "default_output_dir": default_output_dir(self.seq_dir),
             "output_dir": self.output_dir_for(self.seq_dir),
             "edit_count": self.edit_count(),
+            "unsaved_changes": self.unsaved_changes,
+            "last_saved_at": self.last_saved_at,
             "session_offer": self.session_offer,
             "restored": self.restored,
             "undo": self.undo_stack[-1][0] if self.undo_stack else None,
@@ -2579,7 +2692,15 @@ class AppState:
         bar = self.error_bar_of(error_bar)
         annotate = annotate or self.figure_options["annotate"]
         if not self.definitions:
-            raise ApiError("Add at least one peak definition before saving.")
+            # Table work comes before any peak: keep names, conditions, roles and levels in
+            # the session alone; figures and CSVs need a peak definition.
+            target = out / SESSION_FILE
+            _check_overwrite([target], out, overwrite)
+            with _writing(out):
+                out.mkdir(parents=True, exist_ok=True)
+                session.save(target, self._session_payload(seq_dir, [], str(out), bar))
+            self._saved(seq_dir, out, bar)
+            return [str(target)]
 
         formats = self.figure_options["formats"]
         planned = [
@@ -2705,14 +2826,51 @@ class AppState:
                 session_path, self._session_payload(seq_dir, hits, str(out), bar)
             )
             written.append(str(session_path))
-        self._remember_output_dir(seq_dir, str(out))
-        self.error_bar = bar
-        # The saved session is the edits on screen now, so there is nothing left to offer.
-        self.session_offer = None
+        self._saved(seq_dir, out, bar)
         return written
 
+    def _saved(self, seq_dir: str, out: Path, bar: str) -> None:
+        self._remember_output_dir(seq_dir, str(out))
+        self.error_bar = bar
+        # The saved session is the edits on screen now, so there is nothing left to offer
+        # and the autosave of changes not saved yet goes.
+        self.session_offer = None
+        self._offer_data = None
+        self.unsaved_changes = 0
+        self.last_saved_at = datetime.datetime.now(datetime.timezone.utc).isoformat(
+            timespec="seconds"
+        )
+        self._autosaved = self._change_key(self._autosave_payload())
+        self._drop_autosave()
+        self.written_dirs.add(_path_key(str(out)))
+
+    def reveal(self, path: object) -> str:
+        """Open a folder this run wrote into in Explorer, Finder or the file manager."""
+        if not isinstance(path, str) or not path.strip():
+            raise ApiError("Name the folder to open.")
+        folder = _user_path(path)
+        if _path_key(folder) not in self.written_dirs:
+            raise ApiError(
+                f"{folder} is not a folder chromafig saved into in this run.",
+                HTTPStatus.FORBIDDEN,
+            )
+        if not os.path.isdir(folder):
+            raise ApiError(f"{folder} is not there any more; it was moved or deleted.")
+        try:
+            _open_in_file_manager(folder)
+        except OSError as exc:
+            raise ApiError(
+                f"Could not open {folder} in the file manager ({exc}). Open it by hand."
+            ) from exc
+        return folder
+
     def _session_payload(
-        self, seq_dir: str, hits: list[PeakHit], output_dir: str, error_bar: str
+        self,
+        seq_dir: str,
+        hits: list[PeakHit],
+        output_dir: str,
+        error_bar: str,
+        inputs: list[dict] | None = None,
     ) -> dict:
         chosen: dict[str, dict] = {}
         for hit in hits:
@@ -2725,7 +2883,7 @@ class AppState:
                 }
         return {
             "source_path": seq_dir,
-            "inputs": session.scan_inputs(seq_dir),
+            "inputs": session.scan_inputs(seq_dir) if inputs is None else inputs,
             "peak_definitions": [
                 {"name": d.name, "lo": d.lo, "hi": d.hi} for d in self.definitions
             ],
@@ -2766,6 +2924,30 @@ def default_output_dir(seq_dir: str) -> str:
     name = os.path.basename(os.path.normpath(seq_dir))
     return os.path.join(
         os.path.dirname(os.path.normpath(seq_dir)), "chromafig_out", name
+    )
+
+
+def autosave_path(seq_dir: str) -> Path:
+    """The autosave file of one sequence in the per-user config folder, never next to
+    the data: the sequence folder is only read."""
+    key = hashlib.sha256(_path_key(seq_dir).encode("utf-8")).hexdigest()[:16]
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(os.path.normpath(seq_dir)))
+    return _config_dir() / AUTOSAVE_DIR / f"{name[:40]}_{key}.json"
+
+
+def _open_in_file_manager(folder: str) -> None:
+    """Show a folder in Explorer, Finder or the desktop's file manager. Only folders are
+    passed in, so nothing is run: Windows opens a folder in Explorer."""
+    if os.name == "nt":
+        getattr(os, "startfile")(folder)
+        return
+    command = "open" if sys.platform == "darwin" else "xdg-open"
+    subprocess.Popen(
+        [command, folder],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
 
 
@@ -3117,6 +3299,11 @@ def _map_level(levels: dict, peak: str) -> str:
         return ""
     value = levels[peak]
     return samplemap.NO_LEVEL if value is None else _map_text(float(value))
+
+
+def _written(files: list[str]) -> dict:
+    """Reply of a save: the files and the folder that holds them, for Open folder."""
+    return {"files": files, "folder": os.path.dirname(files[0]) if files else None}
 
 
 def _check_overwrite(planned: list[Path], out: Path, overwrite: bool) -> None:
@@ -3650,15 +3837,18 @@ class Handler(BaseHTTPRequestHandler):
                             state.remember(
                                 f"{label} of {body.get('injection_id')}", before
                             )
+                        state.note_change()
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/undo":
                         undone = state.undo()
+                        state.note_change()
                         self._json(
                             HTTPStatus.OK,
                             {"undone": undone, "snapshot": state.snapshot()},
                         )
                     elif url.path == "/api/peaks":
                         state.set_definitions(body.get("definitions"))
+                        state.note_change()
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/calibration":
                         payload = state.calibration_of(
@@ -3668,20 +3858,25 @@ class Handler(BaseHTTPRequestHandler):
                             body.get("skip_zero"),
                             body.get("use_in_fit"),
                         )
+                        state.note_change()
                         self._json(HTTPStatus.OK, payload)
                     elif url.path == "/api/figure-options":
                         state.set_figure_options(body)
+                        state.note_change()
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/statistics":
                         state.set_statistics(body)
+                        state.note_change()
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/unit":
                         state.set_unit(body.get("unit"), body.get("peak"))
+                        state.note_change()
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/levels":
                         before = state.copy_edits()
                         state.set_peak_levels(body.get("peak"), body.get("levels"))
                         state.remember(f"Levels of {body.get('peak')}", before)
+                        state.note_change()
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/map-preview":
                         self._json(HTTPStatus.OK, state.map_preview(body.get("text")))
@@ -3698,6 +3893,7 @@ class Handler(BaseHTTPRequestHandler):
                             bool(body.get("anyway")),
                         )
                         state.remember("Sample map", before)
+                        state.note_change()
                         self._json(
                             HTTPStatus.OK,
                             {"report": report, "snapshot": state.snapshot()},
@@ -3715,13 +3911,22 @@ class Handler(BaseHTTPRequestHandler):
                             bool(body.get("annotate")),
                             body.get("error_bar"),
                         )
-                        self._json(HTTPStatus.OK, {"files": files})
+                        self._json(HTTPStatus.OK, _written(files))
                     elif url.path == "/api/view-figure":
-                        self._json(HTTPStatus.OK, {"files": state.view_figure(body)})
+                        self._json(HTTPStatus.OK, _written(state.view_figure(body)))
                     elif url.path == "/api/purity-defined":
                         self._json(HTTPStatus.OK, state.purity_defined())
                     elif url.path == "/api/spectra-figure":
-                        self._json(HTTPStatus.OK, {"files": state.spectra_figure(body)})
+                        self._json(HTTPStatus.OK, _written(state.spectra_figure(body)))
+                    elif url.path == "/api/reveal":
+                        # The server binds to loopback; a request from elsewhere is refused.
+                        if self.client_address[0] not in ("127.0.0.1", "::1"):
+                            raise ApiError(
+                                "Open folder works from this computer only.",
+                                HTTPStatus.FORBIDDEN,
+                            )
+                        folder = state.reveal(body.get("path"))
+                        self._json(HTTPStatus.OK, {"opened": folder})
                     else:
                         raise ApiError(
                             f"Unknown endpoint {url.path}", HTTPStatus.NOT_FOUND
