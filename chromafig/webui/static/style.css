@@ -73,6 +73,7 @@
   --height-panel-table: 18rem;
   --width-peaks-panel: 46rem;
   --width-spectra-panel: 22rem;
+  --width-dialog: 40rem;
 
   /* Plot traces. JS reads these at draw time; widths are CSS pixels. Trace colours live in app.js. */
   --trace-width: 1.25;
@@ -692,7 +693,8 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
   gap: var(--space-1);
   padding: 0 0 0 var(--space-2);
   border: var(--border-hair) solid var(--color-rule);
-  border-left: var(--border-rule) solid var(--swatch, var(--color-ink));
+  /* Colour of the trace, line style of the spectrum (solid, dashed, dotted). */
+  border-left: var(--space-1) var(--swatch-style, solid) var(--swatch, var(--color-ink));
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
@@ -734,6 +736,75 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
   overflow-wrap: anywhere;
 }
 .files li + li { margin-top: var(--space-1); }
+.files__more { list-style: none; color: var(--color-ink-muted); }
+
+.badge--tiny { padding: 0 var(--space-1); font-size: var(--text-xs); white-space: nowrap; }
+
+/* Step 02: condition overview, rows without a condition, and a cell with a mark beside its input. */
+.overview { margin: 0 0 var(--space-4); }
+.overview__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
+.overview__hint { margin: var(--space-2) 0 0; }
+#overview-table .inj-link { margin-right: var(--space-2); text-align: left; }
+#overview-table tr.is-unassigned .inj-link { font-style: italic; }
+#unassigned .inj-link { font-family: var(--font-mono); }
+.cell-line { display: flex; align-items: center; gap: var(--space-1); }
+.cell-line .input--cell { flex: 1 1 auto; min-width: var(--width-num-input); }
+#injections tr.is-unassigned td:first-child { box-shadow: inset var(--space-1) 0 0 var(--color-warn); }
+#injections tr.is-unassigned [data-field="condition"] { background: var(--color-warn-soft); }
+
+/* Step 05: peak picker, column menus, row count and column chooser. */
+.results__peaks { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
+.results__filters { display: contents; }
+.results__meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
+.results__count { margin: 0; font-size: var(--text-sm); color: var(--color-ink-muted); }
+.results__columns { position: relative; }
+.results__columns > summary { list-style: none; }
+.results__columns > summary::-webkit-details-marker { display: none; }
+.results__columns-list {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  z-index: 4;
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: var(--space-1) var(--space-4);
+  padding: var(--space-3);
+  background: var(--color-surface);
+  border: var(--border-hair) solid var(--color-rule);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-raise);
+}
+/* Units are case sensitive (mAU·s), so result headers keep their case. */
+.results__table-wrap .grid th { text-transform: none; letter-spacing: normal; font-family: var(--font-sans); }
+.results__table-wrap .grid th:first-child,
+.results__table-wrap .grid td:first-child { position: sticky; left: 0; }
+.results__table-wrap .grid th:first-child { z-index: 3; }
+.results__table-wrap .grid td:first-child {
+  z-index: 1;
+  background: var(--color-surface);
+  box-shadow: inset calc(var(--border-hair) * -1) 0 0 var(--color-rule);
+}
+.results__table-wrap .grid tr.is-flagged td:first-child { background: var(--color-warn-soft); box-shadow: inset 3px 0 0 var(--color-warn); }
+
+/* Calibration with no standard: the one-line note replaces the panel body. */
+.calib__none { margin: 0; }
+
+/* In-page question before files are overwritten. */
+.dialog {
+  width: min(var(--width-dialog), calc(100vw - var(--space-6)));
+  padding: 0;
+  border: var(--border-hair) solid var(--color-ink);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  box-shadow: var(--shadow-raise);
+}
+.dialog::backdrop { background: var(--color-shadow); }
+.dialog__body { display: grid; gap: var(--space-3); padding: var(--space-5); }
+.dialog__title { margin: 0; font-size: var(--text-lg); line-height: var(--leading-tight); }
+.dialog__text { margin: 0; font-size: var(--text-sm); overflow-wrap: anywhere; }
+.dialog__files { max-height: var(--height-figure); overflow: auto; }
+.dialog__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
 
 [hidden] { display: none !important; }
 

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>chromafig</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/vendor/uplot/uPlot.min.css">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -137,6 +138,19 @@
             <button type="button" class="btn" id="fill-cancel">Cancel</button>
             <button type="button" class="btn btn--primary" id="fill-apply">Apply</button>
           </div>
+        </div>
+        <div class="overview" id="overview" hidden>
+          <div class="overview__head">
+            <h3 class="panel__title">Conditions <span class="panel__sub" id="overview-sub"></span></h3>
+            <button type="button" class="btn btn--ghost" id="overview-all" hidden>Show all rows</button>
+          </div>
+          <div class="table-wrap table-wrap--panel">
+            <table class="grid grid--compact" id="overview-table">
+              <thead><tr><th>Condition</th><th class="num">Included</th><th class="num">Excluded</th><th>Roles</th><th class="num" title="Standards with Include ticked and no Conc.; they are left out of the calibration">Standards without Conc.</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p class="hint overview__hint">Click a condition to show only its rows; click a column header of the table below to sort it.</p>
         </div>
         <div class="table-wrap">
           <table class="grid" id="injections">
@@ -374,6 +388,8 @@
           <div class="panel__head">
             <h3 class="panel__title">Calibration <span class="panel__sub" id="calib-peak"></span></h3>
           </div>
+          <p class="hint calib__none" id="calib-none" hidden>No standards. Set role to standard and a concentration in step 02 to calibrate.</p>
+          <div id="calib-body">
           <p class="signal__note">Standards are injections with role standard, a concentration and Include ticked. The table's Conc. is the level of every peak; a level typed or pasted below applies to this peak only, so a mixed standard can hold a different level per analyte. Pick the model whose back-calculated errors are smallest across the range you report; samples outside the standard range are flagged. LOD and LOQ come from the residuals of an unweighted straight line (ICH Q2), not from blanks.</p>
           <div class="row calib__bar">
             <label class="field">
@@ -438,6 +454,7 @@
               </table>
             </div>
           </div>
+          </div>
         </div>
       </div>
     </section>
@@ -448,6 +465,10 @@
         <h2 class="step__title" id="h-results">Results</h2>
         <p class="hint">Review the same peak, summary and calibrated concentration tables that Save will write. Changes update here without writing files.</p>
         <div class="panel results" id="results-panel">
+          <div class="results__peaks" id="results-peaks-field" hidden>
+            <span class="field__label">Peak in Peaks and Summary</span>
+            <div class="seg" role="radiogroup" aria-label="Peak shown in the Peaks and Summary tables" id="results-peaks"></div>
+          </div>
           <div class="panel__head">
             <div class="results__tabs" id="results-tabs" role="tablist" aria-label="Result table"></div>
             <button type="button" class="btn" id="results-copy">Copy table</button>
@@ -457,6 +478,9 @@
               <span class="field__label">Filter rows</span>
               <input id="results-filter" class="input" type="search" autocomplete="off" placeholder="Search every cell">
             </label>
+            <div class="results__filters" id="results-filters" role="group" aria-label="Filter by column"></div>
+          </div>
+          <div class="results__tools">
             <label class="field">
               <span class="field__label">Prism peak</span>
               <select id="prism-peak" class="input" disabled></select>
@@ -473,6 +497,13 @@
           </div>
           <p class="hint results__note" id="prism-note" aria-live="polite" hidden></p>
           <p class="results__flags" id="results-flags" aria-live="polite" hidden></p>
+          <div class="results__meta" id="results-meta" hidden>
+            <p class="results__count" id="results-count" aria-live="polite"></p>
+            <details class="results__columns" id="results-columns">
+              <summary class="btn" id="results-columns-label">Columns</summary>
+              <div class="results__columns-list" id="results-columns-list" role="group" aria-label="Columns shown"></div>
+            </details>
+          </div>
           <div class="table-wrap table-wrap--panel results__table-wrap" id="results-table-wrap">
             <table class="grid grid--compact" id="results-table">
               <thead></thead>
@@ -504,6 +535,19 @@
     </section>
   </main>
   </div>
+
+  <dialog class="dialog" id="overwrite" aria-labelledby="overwrite-title">
+    <form method="dialog" class="dialog__body">
+      <h2 class="dialog__title" id="overwrite-title">Files already exist</h2>
+      <p class="dialog__text" id="overwrite-text"></p>
+      <ol class="files dialog__files" id="overwrite-files"></ol>
+      <div class="dialog__actions">
+        <button type="submit" class="btn" value="cancel" id="overwrite-cancel" autofocus>Cancel</button>
+        <button type="submit" class="btn" value="new" id="overwrite-new">Save to a new folder</button>
+        <button type="submit" class="btn btn--primary" value="overwrite" id="overwrite-yes">Overwrite</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/vendor/uplot/uPlot.iife.min.js"></script>
   <script src="/app.js"></script>

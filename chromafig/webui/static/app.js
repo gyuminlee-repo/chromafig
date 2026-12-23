@@ -25,9 +25,16 @@ const app = {
   outDirFor: null,
   outDirShown: null,
   ignoredOffer: null,
+  // Step 02: the condition picked in the overview (null shows every row) and the column sort.
+  table: { condition: null, sort: { column: null, direction: 1 } },
   results: {
     data: null,
     filter: "",
+    // Exact column filters (column -> choice key) and the peak shown in Peaks and Summary.
+    filters: {},
+    peak: "",
+    hidden: new Set(["vial", "wavelength", "window_lo_min", "window_hi_min", "n_candidates"]),
+    filterShape: "",
     tab: "peaks",
     sort: { column: null, direction: 1 },
     ticket: 0,
@@ -79,9 +86,11 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
-function showError(message) {
+/* source names the form that raised the error, so typing in that form can clear it again. */
+function showError(message, source = "") {
   const box = $("#error");
   box.textContent = message;
+  box.dataset.source = source;
   box.hidden = false;
   box.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
@@ -89,6 +98,7 @@ function showError(message) {
 function clearError() {
   $("#error").hidden = true;
   $("#error").textContent = "";
+  $("#error").dataset.source = "";
 }
 
 async function run(task, button) {
@@ -154,7 +164,8 @@ function render(snap) {
   renderSession(snap);
   renderAcquisition(snap);
   renderWarnings(snap.warnings);
-  renderUnassigned(snap.unassigned);
+  renderUnassigned(snap);
+  renderOverview(snap);
   renderTable(snap);
   renderDefinitions(snap.definitions);
   renderFigureOptions(snap);
@@ -170,7 +181,7 @@ function resultRaw(value) {
 
 function resultNumericColumn(column) {
   return (
-    /^(n_|.*_area$|.*_percent$|.*_min$|.*concentration|.*error|.*back_calculated|^p_value$|^statistic$|^mean_|^anova_|^r2$|^lod$|^loq$|^slope$|^intercept$|^a$|^b$|^n$|^replicate$|^wavelength$|^height$|^width$|^symmetry$)/i.test(
+    /^(n_|^area$|.*_area$|.*_percent$|.*_min$|.*concentration|.*error|.*back_calculated|^p_value$|^statistic$|^mean_|^anova_|^r2$|^lod$|^loq$|^slope$|^intercept$|^a$|^b$|^n$|^replicate$|^wavelength$|^height$|^width$|^symmetry$)/i.test(
       column,
     )
   );
@@ -231,12 +242,82 @@ function renderResultFlags(data) {
     : "";
 }
 
-function resultTableView(table) {
+/* Header text of a result column: words and units instead of the CSV name, which stays in the
+   files, in the tooltip and in Copy table. */
+const RESULT_LABELS = {
+  injection_id: "Injection",
+  sample_name: "Sample name",
+  replicate: "Rep.",
+  peak_name: "Peak",
+  rt_min: "RT (min)",
+  area: "Area (mAU·s)",
+  height: "Height (mAU)",
+  width_min: "Width (min)",
+  window_lo_min: "Window from (min)",
+  window_hi_min: "Window to (min)",
+  n_candidates: "Peaks in window",
+  missing_reason: "Why not detected",
+  n_total: "n",
+  cv_percent: "CV (%)",
+  p_value: "p",
+  anova_f: "ANOVA F",
+  anova_p: "ANOVA p",
+  group_a: "Group A",
+  group_b: "Group B",
+  n_a: "n A",
+  n_b: "n B",
+  mean_a: "Mean A",
+  mean_b: "Mean B",
+};
+
+function resultLabel(column) {
+  if (RESULT_LABELS[column]) return RESULT_LABELS[column];
+  let text = column
+    .replace(/_percent$/, " (%)")
+    .replace(/_min$/, " (min)")
+    .replace(/_/g, " ")
+    .replace(/^(sd|sem|cv|lod|loq) /, (abbreviation) => abbreviation.toUpperCase());
+  if (/(^|_)area$/.test(column)) text += " (mAU·s)";
+  return /^n /.test(text) ? text : text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/* Columns with an exact-match filter. A choice key is the cell text; an empty cell has its own key
+   so it does not read as "All". */
+const RESULT_CHOICE_FILTERS = [
+  ["condition", "Condition"],
+  ["role", "Role"],
+  ["include", "Include"],
+  ["detected", "Detected"],
+];
+const EMPTY_CHOICE = "(empty)";
+
+function choiceKey(value) {
+  const raw = resultRaw(value);
+  return raw === "" ? EMPTY_CHOICE : raw;
+}
+
+function choiceText(key) {
+  return key === "true" ? "Yes" : key === "false" ? "No" : key;
+}
+
+function resultFiltered() {
+  return Boolean(app.results.filter.trim() || app.results.peak || Object.values(app.results.filters).some(Boolean));
+}
+
+/* The peak picked above the tabs narrows Peaks and Summary only; the other tables are already per peak. */
+function resultTableView(table, id) {
   if (!table) return { rows: [], column: null };
-  let rows = table.rows.filter((row) => {
-    const query = app.results.filter.trim().toLocaleLowerCase();
-    return !query || row.some((value) => resultRaw(value).toLocaleLowerCase().includes(query));
-  });
+  const query = app.results.filter.trim().toLocaleLowerCase();
+  const peakAt = id === "peaks" || id === "summary" ? table.columns.indexOf("peak_name") : -1;
+  const exact = RESULT_CHOICE_FILTERS.map(([column]) => [table.columns.indexOf(column), app.results.filters[column]]).filter(
+    ([index, key]) => index >= 0 && key,
+  );
+  let rows = table.rows.filter(
+    (row) =>
+      (!app.results.peak || peakAt < 0 || row[peakAt] === app.results.peak) &&
+      exact.every(([index, key]) => choiceKey(row[index]) === key) &&
+      (!query || row.some((value) => resultRaw(value).toLocaleLowerCase().includes(query))),
+  );
   const column = app.results.sort.column;
   if (column && table.columns.includes(column)) {
     const index = table.columns.indexOf(column);
@@ -269,6 +350,98 @@ function currentResultTable() {
   return tables.find((entry) => entry.id === app.results.tab) || tables[0] || null;
 }
 
+/* Columns shown in the table and in Copy table; at least one always stays. */
+function resultColumns(table) {
+  const shown = table.columns.map((_, index) => index).filter((index) => !app.results.hidden.has(table.columns[index]));
+  return shown.length ? shown : [0];
+}
+
+function renderResultPeaks() {
+  const names = (app.snap?.definitions ?? []).map((d) => d.name);
+  if (!names.includes(app.results.peak)) app.results.peak = "";
+  const field = $("#results-peaks-field");
+  field.hidden = names.length < 2;
+  $("#results-peaks").replaceChildren(
+    ...["", ...names].map((name) =>
+      el(
+        "button",
+        {
+          type: "button",
+          className: "seg__item",
+          "aria-pressed": String(app.results.peak === name),
+          onclick: () => {
+            app.results.peak = name;
+            // Copy for Prism follows the peak in view.
+            if (name) $("#prism-peak").value = name;
+            renderResults(app.results.data);
+          },
+        },
+        name || "All peaks",
+      ),
+    ),
+  );
+}
+
+/* Rebuilt only when the table or its choices change, so a menu keeps focus across live updates. */
+function renderResultFilters(entry) {
+  const { columns, rows } = entry.table;
+  const menus = RESULT_CHOICE_FILTERS.filter(([column]) => columns.includes(column)).map(([column, label]) => {
+    const index = columns.indexOf(column);
+    const current = app.results.filters[column] || "";
+    const keys = [...new Set(rows.map((row) => choiceKey(row[index])))];
+    if (current && !keys.includes(current)) keys.push(current);
+    keys.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+    return { column, label, current, keys };
+  });
+  const shape = JSON.stringify([entry.id, menus]);
+  if (shape === app.results.filterShape) return;
+  app.results.filterShape = shape;
+  $("#results-filters").replaceChildren(
+    ...menus.map(({ column, label, current, keys }) => {
+      const select = el(
+        "select",
+        {
+          className: "input",
+          dataset: { filter: column },
+          onchange: (event) => {
+            app.results.filters[column] = event.target.value;
+            renderResults(app.results.data);
+          },
+        },
+        el("option", { value: "" }, "All"),
+        ...keys.map((key) => el("option", { value: key }, choiceText(key))),
+      );
+      select.value = current;
+      return el("label", { className: "field" }, el("span", { className: "field__label" }, label), select);
+    }),
+  );
+}
+
+function renderResultColumns(entry) {
+  const { columns } = entry.table;
+  const hidden = columns.filter((column) => app.results.hidden.has(column)).length;
+  $("#results-columns-label").textContent = hidden ? `Columns (${hidden} hidden)` : "Columns";
+  $("#results-columns-list").replaceChildren(
+    ...columns.map((column) =>
+      el(
+        "label",
+        { className: "toggle", title: `${column} in the CSV` },
+        el("input", {
+          type: "checkbox",
+          checked: !app.results.hidden.has(column),
+          dataset: { column },
+          onchange: (event) => {
+            if (event.target.checked) app.results.hidden.delete(column);
+            else app.results.hidden.add(column);
+            renderResults(app.results.data);
+          },
+        }),
+        resultLabel(column),
+      ),
+    ),
+  );
+}
+
 function renderResults(data) {
   const hasDefinitions = Boolean(app.snap?.definitions?.length);
   const empty = $("#results-empty");
@@ -277,8 +450,13 @@ function renderResults(data) {
   const copy = $("#results-copy");
   renderPrismControls(hasDefinitions && Boolean(data));
   renderResultFlags(hasDefinitions ? data : null);
+  renderResultPeaks();
   if (!hasDefinitions || !data) {
     $("#results-tabs").replaceChildren();
+    $("#results-filters").replaceChildren();
+    app.results.filterShape = "";
+    $("#results-meta").hidden = true;
+    $("#results-peaks-field").hidden = true;
     wrap.hidden = true;
     filter.disabled = true;
     copy.disabled = true;
@@ -290,7 +468,7 @@ function renderResults(data) {
   const tables = resultTables(data);
   if (!tables.some((entry) => entry.id === app.results.tab)) app.results.tab = tables[0].id;
   const active = currentResultTable();
-  const view = resultTableView(active.table);
+  const view = resultTableView(active.table, active.id);
   if (view.column && !active.table.columns.includes(view.column)) {
     app.results.sort = { column: null, direction: 1 };
   }
@@ -315,24 +493,33 @@ function renderResults(data) {
     ),
   );
   const table = active.table;
-  const rows = resultTableView(table).rows;
+  const rows = view.rows;
+  const shown = resultColumns(table);
+  renderResultFilters(active);
+  renderResultColumns(active);
   const outliers = new Set((data.outliers || []).map((o) => `${o.injection_id}|${o.peak_name}`));
   const injectionAt = table.columns.indexOf("injection_id");
   const header = el(
     "tr",
     {},
-    ...table.columns.map((column) => {
+    ...shown.map((index) => {
+      const column = table.columns[index];
       const activeSort = app.results.sort.column === column;
       const direction = activeSort && app.results.sort.direction < 0 ? "descending" : "ascending";
       return el(
         "th",
-        { className: resultNumericColumn(column) ? "num" : "", "aria-sort": activeSort ? direction : "none" },
+        {
+          className: resultNumericColumn(column) ? "num" : "",
+          "aria-sort": activeSort ? direction : "none",
+          title: `${column} in the CSV`,
+          dataset: { column },
+        },
         el(
           "button",
           {
             type: "button",
             className: "result-sort",
-            "aria-label": `Sort by ${column}`,
+            "aria-label": `Sort by ${resultLabel(column)}`,
             onclick: () => {
               app.results.sort = {
                 column,
@@ -341,7 +528,7 @@ function renderResults(data) {
               renderResults(app.results.data);
             },
           },
-          column,
+          resultLabel(column),
           activeSort ? (app.results.sort.direction > 0 ? " ↑" : " ↓") : "",
         ),
       );
@@ -357,7 +544,8 @@ function renderResults(data) {
           className: [resultRowExcluded(table, row) ? "is-excluded" : "", flag ? "is-flagged" : ""].join(" ").trim(),
           title: flag,
         },
-        ...row.map((value, index) => {
+        ...shown.map((index) => {
+          const value = row[index];
           const column = table.columns[index];
           // Include on the Peaks tab is the same switch as Include in step 02.
           if (active.id === "peaks" && column === "include" && injectionAt >= 0) {
@@ -386,8 +574,11 @@ function renderResults(data) {
   wrap.hidden = false;
   filter.disabled = false;
   copy.disabled = false;
+  $("#results-meta").hidden = false;
+  $("#results-count").textContent =
+    rows.length === table.rows.length ? plural(table.rows.length, "row") : `${plural(table.rows.length, "row")} (${rows.length} shown)`;
   empty.hidden = rows.length !== 0;
-  empty.textContent = app.results.filter ? "No rows match this filter." : "No rows are available for this table.";
+  empty.textContent = resultFiltered() ? "No rows match this filter." : "No rows are available for this table.";
   if (document.activeElement !== filter) filter.value = app.results.filter;
   copy.textContent = "Copy table";
 }
@@ -417,8 +608,12 @@ async function loadResults() {
    0.001 min); peaks.csv and the other saved CSVs keep full precision. */
 function resultsTableText(entry) {
   const { columns } = entry.table;
-  const rows = resultTableView(entry.table).rows;
-  return [columns, ...rows.map((row) => row.map((value, index) => formatResultValue(columns[index], value)))]
+  const shown = resultColumns(entry.table);
+  const rows = resultTableView(entry.table, entry.id).rows;
+  return [
+    shown.map((index) => columns[index]),
+    ...rows.map((row) => shown.map((index) => formatResultValue(columns[index], row[index]))),
+  ]
     .map((row) => row.join("\t"))
     .join("\n");
 }
@@ -592,10 +787,42 @@ function renderWarnings(warnings) {
   list.hidden = warnings.length === 0;
 }
 
-function renderUnassigned(count) {
+// The banner names this many injections without a condition and counts the rest.
+const UNASSIGNED_LISTED = 20;
+
+/* Same rule as the server's count: an empty condition keeps an injection out of figures and summary.csv. */
+function renderUnassigned(snap) {
   const box = $("#unassigned");
-  box.hidden = count === 0;
-  box.textContent = count === 0 ? "" : `${count} injection(s) have no condition. Fill in a condition to put them in figures and summary.csv.`;
+  const ids = snap.injections.filter((row) => !row.condition).map((row) => row.injection_id);
+  box.hidden = ids.length === 0;
+  if (!ids.length) {
+    box.replaceChildren();
+    return;
+  }
+  const one = ids.length === 1;
+  const listed = ids.slice(0, UNASSIGNED_LISTED);
+  const more = ids.length - listed.length;
+  box.replaceChildren(
+    `${plural(ids.length, "injection")} ${one ? "has" : "have"} no condition, so ${one ? "it is" : "they are"} left out of figures and summary.csv: `,
+    ...listed.flatMap((id, i) => [
+      i ? ", " : "",
+      el("button", { type: "button", className: "inj-link", title: "Go to this row and type its condition", onclick: () => goToRow(id) }, id),
+    ]),
+    more ? `, and ${more} more.` : ".",
+  );
+}
+
+/* Scroll to a row and put the cursor in its condition, showing every row first if the overview hides it. */
+function goToRow(id) {
+  const tr = app.rows.get(id);
+  if (!tr) return;
+  if (tr.hidden) {
+    app.table.condition = null;
+    renderOverview(app.snap);
+    applyTableView(app.snap);
+  }
+  tr.scrollIntoView({ block: "center" });
+  tr.querySelector('[data-field="condition"]').focus({ preventScroll: true });
 }
 
 function renderTable(snap) {
@@ -606,6 +833,149 @@ function renderTable(snap) {
     app.tableShape = shape;
   }
   for (const row of snap.injections) fillRow(app.rows.get(row.injection_id), row, names);
+  applyTableView(snap);
+}
+
+/* Step 02 columns that sort on a header click, and the injection field each one reads. */
+const TABLE_SORT_FIELDS = {
+  order: "#",
+  injection_id: "Injection",
+  vial: "Vial",
+  sample_name: "Sample name",
+  condition: "Condition",
+  role: "Role",
+  concentration: "Conc.",
+  include: "Include",
+};
+
+function tableSortValue(row, field) {
+  const value = row[field];
+  return typeof value === "boolean" ? Number(value) : value;
+}
+
+/* Rows in the order the table shows them: run order, or the header sort. Empty cells go last. */
+function tableOrder(snap) {
+  const { column, direction } = app.table.sort;
+  const rows = [...snap.injections];
+  if (!column) return rows;
+  const empty = (v) => v === null || v === undefined || v === "";
+  return rows.sort((left, right) => {
+    const [a, b] = [tableSortValue(left, column), tableSortValue(right, column)];
+    if (empty(a)) return empty(b) ? left.order - right.order : 1;
+    if (empty(b)) return -1;
+    const compared =
+      typeof a === "number" && typeof b === "number"
+        ? a - b
+        : String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+    return compared * direction || left.order - right.order;
+  });
+}
+
+/* Sort and the overview's condition filter. Rows move only while no cell of the table has the
+   cursor, so a row being typed in does not jump away. */
+function applyTableView(snap) {
+  const ordered = tableOrder(snap);
+  const body = $("#injections tbody");
+  const current = [...body.rows].map((tr) => tr.dataset.id);
+  if (!body.contains(document.activeElement) && ordered.some((row, i) => row.injection_id !== current[i])) {
+    body.append(...ordered.map((row) => app.rows.get(row.injection_id)));
+  }
+  for (const row of snap.injections) {
+    app.rows.get(row.injection_id).hidden = app.table.condition !== null && (row.condition || "") !== app.table.condition;
+  }
+  for (const button of $("#injections thead").querySelectorAll("[data-sort]")) {
+    const on = app.table.sort.column === button.dataset.sort;
+    button.closest("th").setAttribute("aria-sort", on ? (app.table.sort.direction > 0 ? "ascending" : "descending") : "none");
+    button.querySelector(".sort-mark").textContent = on ? (app.table.sort.direction > 0 ? " ↑" : " ↓") : "";
+  }
+}
+
+function tableSortButton(field) {
+  return el(
+    "button",
+    {
+      type: "button",
+      className: "result-sort",
+      dataset: { sort: field },
+      "aria-label": `Sort by ${TABLE_SORT_FIELDS[field]}`,
+      title: "Sort by this column; click again to reverse, a third time for run order",
+      onclick: () => {
+        const { column, direction } = app.table.sort;
+        app.table.sort =
+          column !== field ? { column: field, direction: 1 } : direction > 0 ? { column, direction: -1 } : { column: null, direction: 1 };
+        applyTableView(app.snap);
+      },
+    },
+    TABLE_SORT_FIELDS[field],
+    el("span", { className: "sort-mark" }),
+  );
+}
+
+function standardWithoutLevel(row) {
+  const own = Object.values(row.peak_concentrations || {}).some((value) => value !== null);
+  return row.role === "standard" && row.include && (row.concentration === null || row.concentration === undefined) && !own;
+}
+
+/* One line per condition: included and excluded counts, roles, and standards that have no Conc.
+   Clicking a condition shows only its rows. */
+function renderOverview(snap) {
+  const groups = new Map();
+  for (const row of snap.injections) {
+    const key = row.condition || "";
+    const group = groups.get(key) ?? { included: 0, excluded: 0, roles: new Map(), missing: 0 };
+    group[row.include ? "included" : "excluded"] += 1;
+    group.roles.set(row.role, (group.roles.get(row.role) ?? 0) + 1);
+    if (standardWithoutLevel(row)) group.missing += 1;
+    groups.set(key, group);
+  }
+  if (app.table.condition !== null && !groups.has(app.table.condition)) app.table.condition = null;
+  const keys = [...groups.keys()].sort((a, b) =>
+    !a ? 1 : !b ? -1 : a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
+  );
+  $("#overview").hidden = snap.injections.length === 0;
+  $("#overview-sub").textContent = `${plural(keys.filter(Boolean).length, "condition")}, ${plural(snap.injections.length, "injection")}`;
+  $("#overview-all").hidden = app.table.condition === null;
+  $("#overview-table tbody").replaceChildren(
+    ...keys.map((key) => {
+      const group = groups.get(key);
+      const picked = app.table.condition === key;
+      return el(
+        "tr",
+        { className: [picked ? "is-focused" : "", key ? "" : "is-unassigned"].join(" ").trim(), dataset: { condition: key } },
+        el(
+          "td",
+          {},
+          el(
+            "button",
+            {
+              type: "button",
+              className: "inj-link",
+              "aria-pressed": String(picked),
+              title: picked ? "Show every row again" : "Show only the rows of this condition",
+              onclick: () => {
+                app.table.condition = picked ? null : key;
+                renderOverview(app.snap);
+                applyTableView(app.snap);
+              },
+            },
+            key || "(no condition)",
+          ),
+          key ? "" : el("span", { className: "badge badge--warn badge--tiny" }, "not in figures"),
+        ),
+        el("td", { className: "num" }, String(group.included)),
+        el("td", { className: `num${group.excluded ? " count--miss" : ""}` }, String(group.excluded)),
+        el(
+          "td",
+          {},
+          snap.roles
+            .filter((role) => group.roles.has(role))
+            .map((role) => `${role} ${group.roles.get(role)}`)
+            .join(", "),
+        ),
+        el("td", { className: `num${group.missing ? " count--miss" : ""}` }, String(group.missing)),
+      );
+    }),
+  );
 }
 
 function buildTable(snap, names) {
@@ -627,32 +997,32 @@ function buildTable(snap, names) {
         "Overlay",
       ),
     ),
-    el("th", { className: "num" }, "#"),
-    el("th", {}, "Injection"),
-    el("th", {}, "Vial"),
-    el("th", {}, "Sample name"),
-    el("th", {}, "Condition"),
-    el("th", {}, "Role"),
-    el("th", { className: "num" }, "Conc."),
-    el("th", {}, "Include"),
+    ...Object.keys(TABLE_SORT_FIELDS).map((field) =>
+      el("th", { className: field === "order" || field === "concentration" ? "num" : "" }, tableSortButton(field)),
+    ),
     ...names.map((name) => el("th", {}, name)),
   );
   $("#injections thead").replaceChildren(head);
   app.rows.clear();
   const body = snap.injections.map((row) => {
     const id = row.injection_id;
-    const textCell = (field, label) =>
+    const textCell = (field, label, ...extra) =>
       el(
         "td",
         { className: "col-text" },
-        el("input", {
-          className: "input input--cell",
-          type: "text",
-          value: row[field],
-          dataset: { field },
-          "aria-label": `${label} of ${id}`,
-          onchange: (event) => sendEdit(id, field, event.target.value.trim()),
-        }),
+        el(
+          "div",
+          { className: "cell-line" },
+          el("input", {
+            className: "input input--cell",
+            type: "text",
+            value: row[field],
+            dataset: { field },
+            "aria-label": `${label} of ${id}`,
+            onchange: (event) => sendEdit(id, field, event.target.value.trim()),
+          }),
+          ...extra,
+        ),
       );
     const role = el(
       "select",
@@ -688,13 +1058,21 @@ function buildTable(snap, names) {
     );
     const tr = el(
       "tr",
-      {},
+      { dataset: { id } },
       el("td", { className: "cell-overlay" }, overlay),
       el("td", { className: "num" }, String(row.order)),
       el("td", { className: "mono" }, name),
       el("td", { className: "mono" }, row.vial),
       textCell("sample_name", "Sample name"),
-      textCell("condition", "Condition"),
+      textCell(
+        "condition",
+        "Condition",
+        el(
+          "span",
+          { className: "badge badge--warn badge--tiny unassigned-mark", title: "No condition: left out of figures and summary.csv", hidden: true },
+          "not in figures",
+        ),
+      ),
       el("td", {}, role),
       el(
         "td",
@@ -722,6 +1100,8 @@ function buildTable(snap, names) {
 
 function fillRow(tr, row, names) {
   tr.classList.toggle("is-excluded", !row.include);
+  tr.classList.toggle("is-unassigned", !row.condition);
+  tr.querySelector(".unassigned-mark").hidden = Boolean(row.condition);
   for (const control of tr.querySelectorAll("[data-field]")) {
     if (control === document.activeElement) continue;
     const field = control.dataset.field;
@@ -1084,11 +1464,18 @@ function renderCalibration(d) {
   $("#calib-model").value = d.model;
   $("#calib-weight").value = d.weight;
   $("#calib-weight").disabled = d.model === "power";
-  $("#calib-error").hidden = !d.error;
+  // No standard at all is the usual run, not a fault: one line, and the rest of the panel stays closed.
+  const none = d.standards.length === 0;
+  $("#calib-none").hidden = !none;
+  $("#calib-body").hidden = none;
+  $("#calib-error").hidden = none || !d.error;
   $("#calib-error").textContent = d.error ?? "";
   const unit = d.unit ? ` ${d.unit}` : "";
+  // A model row that only repeats the error above says nothing new.
+  const compare = none ? [] : d.compare.filter((c) => !(c.error && c.error === d.error));
+  $("#calib-compare").hidden = compare.length === 0;
   $("#calib-compare tbody").replaceChildren(
-    ...d.compare.map((c) =>
+    ...compare.map((c) =>
       el(
         "tr",
         { className: c.model === d.model ? "is-focused" : "" },
@@ -1469,15 +1856,61 @@ async function applyFill(button) {
   if (await sendEdits(edits, button)) $("#fill-panel").hidden = true;
 }
 
-/* POST that asks before overwriting: on HTTP 409 show the file list, confirm, resend. */
+// The overwrite dialog lists this many existing files and counts the rest.
+const OVERWRITE_LISTED = 12;
+// Save to a new folder tries <folder>_2, <folder>_3 and so on up to this suffix.
+const NEW_FOLDER_TRIES = 99;
+
+function withSuffix(folder, n) {
+  return `${folder.replace(/[\\/]+$/, "")}_${n}`;
+}
+
+function folderName(path) {
+  return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+}
+
+/* The in-page question on HTTP 409: Overwrite, Save to a new folder or Cancel (also Escape). */
+function askOverwrite(message, existing, folder) {
+  const dialog = $("#overwrite");
+  $("#overwrite-text").textContent = message;
+  const listed = existing.slice(0, OVERWRITE_LISTED);
+  const more = existing.length - listed.length;
+  $("#overwrite-files").replaceChildren(
+    ...listed.map((path) => el("li", {}, path)),
+    more ? el("li", { className: "files__more" }, `and ${more} more`) : null,
+  );
+  const next = $("#overwrite-new");
+  next.textContent = `Save to ${folderName(withSuffix(folder, 2))}`;
+  next.title = `Keep these files and save into ${withSuffix(folder, 2)} (or the next free number)`;
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue || "cancel"), { once: true });
+  });
+}
+
+/* POST that asks before overwriting: on HTTP 409 show the file list, then overwrite, save into the
+   first free <folder>_N (which becomes the output folder), or stop with null. */
 async function postWithOverwrite(url, body) {
   try {
     return await api("POST", url, body);
   } catch (error) {
     if (error.status !== 409) throw error;
-    const existing = (error.data.existing || []).join("\n");
-    if (!window.confirm(`${error.message}\n\n${existing}`)) return null;
-    return api("POST", url, { ...body, overwrite: true });
+    const folder = body.output_dir || app.snap.output_dir;
+    const choice = await askOverwrite(error.message, error.data.existing || [], folder);
+    if (choice === "overwrite") return api("POST", url, { ...body, overwrite: true });
+    if (choice !== "new") return null;
+    for (let n = 2; n <= NEW_FOLDER_TRIES; n += 1) {
+      const output = withSuffix(folder, n);
+      try {
+        const result = await api("POST", url, { ...body, output_dir: output });
+        $("#out-dir").value = output;
+        return result;
+      } catch (again) {
+        if (again.status !== 409) throw again;
+      }
+    }
+    throw new Error(`${withSuffix(folder, 2)} to ${withSuffix(folder, NEW_FOLDER_TRIES)} all hold these files already. Type a new output folder in step 06.`);
   }
 }
 
@@ -1787,7 +2220,8 @@ function focusInjection(id) {
 /* ChemStation-style row selection: a plain click focuses one injection,
    Ctrl/Cmd+click toggles it in the overlay, Shift+click adds the run from the last clicked row. */
 function selectRow(id, event) {
-  const ids = app.snap.injections.map((row) => row.injection_id);
+  // Shift+click takes the rows between the two clicks as the table shows them (sorted, filtered).
+  const ids = [...$("#injections tbody").rows].filter((tr) => !tr.hidden).map((tr) => tr.dataset.id);
   const anchor = ids.indexOf(sig.anchor);
   if (event.shiftKey && anchor >= 0) {
     const [a, b] = [anchor, ids.indexOf(id)].sort((x, y) => x - y);
@@ -2329,7 +2763,7 @@ function drawWindowBands(u) {
    entry in the spectra list. */
 function drawSpectrumMarks(u) {
   const shown = new Set(sig.series.map((s) => s.id));
-  const marks = sig.spectra.map((s, i) => ({ t: s.t, id: s.id, color: paletteColor(i) })).filter((s) => shown.has(s.id));
+  const marks = sig.spectra.map((s) => ({ t: s.t, id: s.id, color: colorOf(s.id) })).filter((s) => shown.has(s.id));
   if (marks.length === 0) return;
   const { ctx } = u;
   const { top, height } = u.bbox;
@@ -2678,14 +3112,16 @@ function usePeakWindow(p) {
   fillPeakWindow(lo, hi, "center");
 }
 
-async function fetchSpectrum(id, t) {
+/* role is up, apex or down for the three purity spectra and empty for a spectrum the user added. */
+async function fetchSpectrum(id, t, role = "") {
   const res = await api("GET", `/api/spectrum?${new URLSearchParams({ id, t })}`);
   sig.spectrumKey += 1;
   return {
     key: sig.spectrumKey,
     id,
     t: res.t,
-    label: `${seriesLabel(id)} @ ${res.t.toFixed(3)} min`,
+    role,
+    label: `${seriesLabel(id)}${role ? ` ${role}` : ""} @ ${res.t.toFixed(3)} min`,
     wl: res.wl,
     a: res.a,
   };
@@ -2721,8 +3157,12 @@ async function runPurity(id, peak, button) {
     box.textContent =
       `Peak at ${formatNumber(peak.rt, 3)} min: up ${formatNumber(res.up_match, 1)}, down ${formatNumber(res.down_match, 1)} ` +
       `(cos^2 match x1000 against the apex at half-height up and down slopes, ${(res.wl_used || res.wl_range)[0]} to ${(res.wl_used || res.wl_range)[1]} nm${res.wl_used && res.wl_used[0] > res.wl_range[0] || res.wl_used && res.wl_used[1] < res.wl_range[1] ? ", noisy channels dropped" : ""})`;
-    const times = [res.up_time, res.apex_time, res.down_time];
-    addSpectra(await Promise.all(times.map((t) => fetchSpectrum(id, t))));
+    const times = [
+      ["up", res.up_time],
+      ["apex", res.apex_time],
+      ["down", res.down_time],
+    ];
+    addSpectra(await Promise.all(times.map(([role, t]) => fetchSpectrum(id, t, role))));
   }, button);
 }
 
@@ -2732,9 +3172,36 @@ function normalized(values) {
   return top > 0 ? values.map((v) => (v === null ? null : v / top)) : values;
 }
 
+/* Line styles of spectra: purity roles have fixed ones (apex solid, up dashed, down dotted), and
+   further spectra of one injection take the next style, so spectra of a trace share its colour. */
+const SPECTRUM_STYLES = { apex: "solid", up: "dashed", down: "dotted" };
+const SPECTRUM_STYLE_CYCLE = ["solid", "dashed", "dotted"];
+
+function spectrumStyles(spectra) {
+  const seen = new Map();
+  return spectra.map((s) => {
+    let style = SPECTRUM_STYLES[s.role];
+    if (!style) {
+      const n = seen.get(s.id) ?? 0;
+      seen.set(s.id, n + 1);
+      style = SPECTRUM_STYLE_CYCLE[n % SPECTRUM_STYLE_CYCLE.length];
+    }
+    return { color: colorOf(s.id), style };
+  });
+}
+
+/* Canvas dash pattern of a line style, in device pixels. */
+function spectrumDash(style) {
+  const unit = remPx("--space-1") * uPlot.pxRatio;
+  if (style === "dashed") return [unit * 2, unit];
+  if (style === "dotted") return [unit / 2, unit / 2];
+  return [];
+}
+
 function renderSpectra() {
   // The chromatogram marks the time of each spectrum.
   sig.plot?.redraw(false);
+  const styles = spectrumStyles(sig.spectra);
   const list = $("#spec-list");
   list.replaceChildren(
     ...sig.spectra.map((s, i) => {
@@ -2756,7 +3223,9 @@ function renderSpectra() {
           "Remove",
         ),
       );
-      item.style.setProperty("--swatch", paletteColor(i));
+      item.style.setProperty("--swatch", styles[i].color);
+      item.style.setProperty("--swatch-style", styles[i].style);
+      item.dataset.style = styles[i].style;
       return item;
     }),
   );
@@ -2778,7 +3247,8 @@ function renderSpectra() {
         { label: "Wavelength (nm)", value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(0)) },
         ...sig.spectra.map((s, i) => ({
           label: s.label,
-          stroke: paletteColor(i),
+          stroke: styles[i].color,
+          dash: spectrumDash(styles[i].style),
           width: cssNumber("--trace-width"),
           spanGaps: true,
           points: { show: false },
@@ -2786,6 +3256,7 @@ function renderSpectra() {
         })),
       ],
       scales: { x: { time: false } },
+      legend: { markers: { dash: (u, i) => (i > 0 ? styles[i - 1].style : "solid") } },
       axes: [axis("Wavelength (nm)"), axis(sig.normalize ? "Normalized" : "mAU")],
       cursor: { drag: { x: true, y: true, dist: PLOT_CLICK_SLOP_PX } },
     },
@@ -2824,7 +3295,7 @@ async function saveView(button) {
 
 async function saveSpectra(button) {
   const body = {
-    items: sig.spectra.map(({ id, t, label }, i) => ({ id, t, label, color: paletteColor(i) })),
+    items: sig.spectra.map(({ id, t, label }) => ({ id, t, label, color: colorOf(id) })),
     normalize: sig.normalize,
     output_dir: $("#out-dir").value,
   };
@@ -3184,13 +3655,22 @@ $("#map-apply").addEventListener("click", async (event) => {
   }, event.currentTarget);
 });
 
+/* An error from the last Add peak goes as soon as the user changes the form or tries again, also
+   when the browser stops the attempt for an empty field before submit runs. */
+function clearPeakFormError() {
+  if ($("#error").dataset.source === "peak-form") clearError();
+}
+$("#peak-form").addEventListener("input", clearPeakFormError);
+$("#peak-form").addEventListener("invalid", clearPeakFormError, true);
+
 $("#peak-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  clearError();
   const name = $("#peak-name").value.trim();
   const lo = Number($("#peak-lo").value);
   const hi = Number($("#peak-hi").value);
   if (!(hi > lo)) {
-    showError(`The window must have To greater than From (got ${lo} and ${hi}).`);
+    showError(`The window must have To greater than From (got ${lo} and ${hi}).`, "peak-form");
     return;
   }
   app.view.peak = name;
@@ -3198,6 +3678,8 @@ $("#peak-form").addEventListener("submit", async (event) => {
   if (ok) {
     event.target.reset();
     sig.plot?.redraw(false);
+  } else if (!$("#error").hidden) {
+    $("#error").dataset.source = "peak-form";
   }
 });
 
