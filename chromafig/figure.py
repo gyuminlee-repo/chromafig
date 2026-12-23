@@ -548,6 +548,7 @@ def view_signals(
     labelled: Sequence[bool] | None = None,
     legend: str = "outside",
     width_mm: float | None = None,
+    styles: Sequence[str] | None = None,
 ) -> Figure:
     """Zoomed view of signals; only data inside x_range is drawn.
 
@@ -561,7 +562,8 @@ def view_signals(
     pitch apart, offset unused; a scale bar at the right end of each lane reads in that
     lane's mAU and the y axis has no ticks. y_range None autoscales on the visible
     (offset) data. Repeated labels are drawn as given. colors, one per series, match the
-    on-screen traces; None uses the style cycle.
+    on-screen traces; None uses the style cycle. styles, one matplotlib line style per
+    series, tells apart the extract wavelengths of one injection; None draws solid lines.
     """
     if mode not in ("overlay", "stack"):
         raise ValueError(f"mode must be 'overlay' or 'stack', got {mode!r}")
@@ -592,7 +594,11 @@ def view_signals(
             lift = i * offset
         drawn = values * scale + lift
         (line,) = ax.plot(
-            time[mask], drawn[mask], label=label, color=colors[i] if colors else None
+            time[mask],
+            drawn[mask],
+            label=label,
+            color=colors[i] if colors else None,
+            linestyle=styles[i] if styles else "solid",
         )
         if mask.any():
             y_in_view.append(drawn[mask])
@@ -700,8 +706,12 @@ def view_spectra(
     series: Sequence[tuple[str, np.ndarray, np.ndarray]],
     normalize: bool = False,
     colors: Sequence[str] | None = None,
+    y_label: str = ABSORBANCE_LABEL,
 ) -> Figure:
-    """Overlay of spectra; normalize scales each series to max |value| = 1."""
+    """Overlay of spectra; normalize scales each series to max |value| = 1.
+
+    y_label names the unnormalized axis, for example a background-subtracted absorbance.
+    """
     fig, ax, columns = _series_figure([label for label, _, _ in series])
     for i, (label, wavelengths, absorbance) in enumerate(series):
         absorbance = np.asarray(absorbance, dtype=float)
@@ -716,7 +726,7 @@ def view_spectra(
             color=colors[i] if colors else None,
         )
     ax.set_xlabel("Wavelength (nm)")
-    ax.set_ylabel("Normalized absorbance" if normalize else "Absorbance (mAU)")
+    ax.set_ylabel("Normalized absorbance" if normalize else y_label)
     if series:
         ax.legend(
             loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns

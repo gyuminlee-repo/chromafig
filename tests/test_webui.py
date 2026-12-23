@@ -623,7 +623,12 @@ class SignalApiTest(ServerCase):
         for query, status, needle in (
             (_query(ids="nope.D", source="aia"), 400, "Unknown injection_id"),
             (_query(ids=IDS[0], source="xyz"), 400, "source must be one of"),
-            (_query(ids=IDS[0], source="dad"), 400, "center must be a number"),
+            (_query(ids=IDS[0], source="dad"), 400, "at least one wavelength"),
+            (
+                _query(ids=IDS[0], source="dad", center="x", bw=4),
+                400,
+                "center must be a number",
+            ),
             (
                 _query(ids=IDS[0], source="dad", center=280, bw=0),
                 400,
@@ -816,7 +821,13 @@ class ReferenceDadApiTest(_Client):
             f"/api/signal?{_query(ids=ref_id, source='dad', center=600, bw=4)}",
             expect=400,
         )
-        self.assertIn("no wavelength within", err["error"])
+        self.assertIn("600 nm is outside the DAD range", err["error"])
+        self.assertEqual(err["wl_range"], [190.0, 400.0])
+        both = self.call(
+            "GET",
+            f"/api/signal?{_query(ids=ref_id, source='dad', center='220,280', bw=4)}",
+        )["series"]
+        self.assertEqual([s["wl"] for s in both], [220.0, 280.0])
 
     def test_spectrum_at_time(self) -> None:
         ref_id = _reference_id(self.server)

@@ -4,7 +4,7 @@ import csv
 import math
 import os
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -31,6 +31,8 @@ PEAKS_COLUMNS = [
     "n_candidates",
     "missing_reason",
 ]
+# Appended to PEAKS_COLUMNS once peak purity has been computed for any peak.
+PURITY_COLUMNS = ["purity_up", "purity_down", "purity_note"]
 
 SUMMARY_COLUMNS = [
     "condition",
@@ -75,9 +77,10 @@ def write_peaks_csv(
     include: Iterable[str],
     wavelength_nm: float | None,
     definitions: Sequence[PeakDefinition] | None = None,
+    purity: Mapping[tuple[str, str], dict] | None = None,
 ) -> str:
     columns, rows = build_peaks_rows(
-        injections, hits, include, wavelength_nm, definitions
+        injections, hits, include, wavelength_nm, definitions, purity
     )
     return _write(path, columns, rows)
 
@@ -88,10 +91,13 @@ def build_peaks_rows(
     include: Iterable[str],
     wavelength_nm: float | None,
     definitions: Sequence[PeakDefinition] | None = None,
+    purity: Mapping[tuple[str, str], dict] | None = None,
 ) -> tuple[list[str], list[list]]:
     """(injection_id, peak_name) 쌍마다 1 행을 쓴다. 행은 주입 순서, 그 안에서 hits 순서다.
 
     definitions 를 주면 window_lo_min, window_hi_min 을 채운다. 주지 않으면 빈칸이다.
+    purity 를 주면 PURITY_COLUMNS 를 덧붙인다. 값은 (injection_id, peak_name) 마다
+    {up_match, down_match, reason} 이고, 검출됐는데 항목이 없는 피크는 "not computed" 다.
     """
     included = set(include)
     windows = {d.name: (d.lo, d.hi) for d in definitions or ()}
@@ -131,7 +137,19 @@ def build_peaks_rows(
                     hit.missing_reason,
                 ]
             )
-    return PEAKS_COLUMNS.copy(), rows
+            if purity is not None:
+                rows[-1] += _purity_cells(purity, hit)
+    columns = PEAKS_COLUMNS + (PURITY_COLUMNS if purity is not None else [])
+    return columns, rows
+
+
+def _purity_cells(purity: Mapping[tuple[str, str], dict], hit: PeakHit) -> list:
+    if not hit.detected:
+        return [None, None, None]
+    result = purity.get((hit.injection_id, hit.peak_name))
+    if result is None:
+        return [None, None, "not computed"]
+    return [result.get("up_match"), result.get("down_match"), result.get("reason")]
 
 
 def write_calibration_csv(path: str, payload: dict) -> str:

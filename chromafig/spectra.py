@@ -86,6 +86,25 @@ def spectrum_at(cube: DadCube, t_min: float) -> tuple[float, np.ndarray]:
     return float(cube.time[idx]), cube.absorbance[idx].copy()
 
 
+def background_at(
+    cube: DadCube, t_min: float, start: float, end: float | None = None
+) -> np.ndarray:
+    """t_min 스펙트럼에서 뺄 배경. end 가 없으면 start 시점 스펙트럼이다.
+
+    end 가 있으면 start 와 end 스펙트럼 사이를 시간으로 선형 보간한다. purity 가 기준선으로
+    빼는 것과 같은 식이라서 상승부, 정점, 하강부 스펙트럼을 비교한 그대로 보여 줄 수 있다.
+    """
+    t0, s0 = spectrum_at(cube, start)
+    if end is None:
+        return s0
+    t1, s1 = spectrum_at(cube, end)
+    if not t1 > t0:
+        return s0
+    actual, _ = spectrum_at(cube, t_min)
+    frac = (actual - t0) / (t1 - t0)
+    return (1.0 - frac) * s0 + frac * s1
+
+
 def purity(
     cube: DadCube,
     start: float,

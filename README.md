@@ -74,7 +74,10 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    the left, as in the ChemStation navigation tree. Folders that hold .D injections are
    marked as sequences and open with one click; the open one stays highlighted. The
    drive menu at the top of the panel switches drives (C:, D:, network drives on
-   Windows; home, / and mounted volumes on macOS and Linux). Hide closes the panel and
+   Windows; home, / and mounted volumes on macOS and Linux), and Current goes back to
+   the folder that holds the open sequence. Under each sequence the panel shows its
+   number of injections, whether the `.aia` export is there and the date of its newest
+   `.D` folder, so you can check it before opening it. Hide closes the panel and
    Show folders brings it back. The injection table appears.
 2. Edit sample names and conditions in the table, and tick the injections to include
    in the figures. Import sample map (CSV) replaces names, conditions, roles, standard
@@ -195,11 +198,27 @@ The chromatogram panel works like the ChemStation signal view.
 - Alt+click a time point (Option+click on a Mac), or click it with the Spectrum tool,
   to see the DAD spectrum there; a plain click does nothing, so focusing the plot
   adds no stray spectra. A dashed line in the colour of the spectrum marks its time on the
-  chromatogram. Several spectra can be overlaid, optionally normalized. You can also
-  re-extract the chromatogram at another wavelength and check peak purity.
+  chromatogram. Several spectra can be overlaid, optionally normalized. Subtract takes
+  a background off the spectra you add: the spectrum at the start of the peak that
+  holds the time, the straight baseline from the start to the end of that peak (the one
+  purity uses), or the spectrum at a time you enter. A spectrum outside every peak
+  stays raw and its label says so. Save spectra writes the spectra as shown.
+- DAD extract re-extracts the chromatogram at another wavelength. Center takes one
+  wavelength or up to four separated by commas (`220, 280`): each injection gets one
+  trace per wavelength in its own colour, and the wavelengths differ in line style
+  (solid, dashed, dotted, dash-dot) on screen, in the chip and in the saved view. A
+  wavelength outside the DAD range of the file, or a bandwidth of 0 or wider than that
+  range, is refused and the inputs go back to the extract still drawn.
+- The Purity column of the peak table compares the spectra of one peak (click Purity
+  in its row) or of every peak of the listed injection (Purity for all peaks). A click
+  on a value adds the up-slope, apex and down-slope spectra with the peak baseline
+  subtracted, which are the spectra that were compared. Purity for defined peaks in
+  step 05 does the same for every detected defined peak; the Peaks table and
+  `peaks.csv` then carry `purity_up`, `purity_down` and `purity_note`.
 
-Peak areas and every number in `peaks.csv` and `summary.csv` still come from the
-ChemStation peak table in the AIA export. Signals re-extracted from the DAD file are
+Peak areas, RTs and every other peak value in `peaks.csv` and `summary.csv` still come
+from the ChemStation peak table in the AIA export; only the purity columns come from
+the DAD file. Signals re-extracted from the DAD file are
 for viewing and figures only. Peak purity is a match factor (cosine squared of two
 spectra times 1000). The up-slope and down-slope spectra are taken where the
 baseline-corrected total absorbance falls to half of the apex, and each is compared

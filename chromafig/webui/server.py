@@ -24,14 +24,20 @@ Endpoints:
                                 condition list, width, file formats, font, chromatogram
                                 overlay and axis labels of the figures
     POST /api/save              {output_dir, overwrite?}
-    GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm>&bw=<nm>
+    GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm[,nm...]>&bw=<nm>
+                                a DAD extract draws one trace per injection and wavelength
     GET  /api/peaks-of?id=<injection>
-    GET  /api/spectrum?id=<injection>&t=<min>
+    GET  /api/spectrum?id=<injection>&t=<min>&ref=none|start|baseline|<min>&index=<peak>
+                                ref subtracts the spectrum at the start of the peak that
+                                holds t (or peak index), the start-to-end baseline purity
+                                uses, or the spectrum at a time
     GET  /api/purity?id=<injection>&index=<peak index>
+    GET  /api/purity-all?id=<injection>  purity of every peak of one injection
+    POST /api/purity-defined    {}  purity of every detected defined peak (step 05 column)
     POST /api/view-figure       {ids, source, center?, bw?, x_range, y_range?, mode,
                                  offset, output_dir, overwrite?, name?, rt_labels?,
                                  focus?, legend?, width_mm?}  into <output_dir>/views
-    POST /api/spectra-figure    {items: [{id, t, label}], normalize, output_dir,
+    POST /api/spectra-figure    {items: [{id, t, label, ref?, index?}], normalize, output_dir,
                                  overwrite?, name?}  into <output_dir>/views
 """
 
@@ -40,6 +46,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import datetime
 import hashlib
 import io
 import json
@@ -70,7 +77,7 @@ from chromafig import (
     spectra,
     stats,
 )
-from chromafig.models import Injection, PeakDefinition, PeakHit
+from chromafig.models import Injection, Peak, PeakDefinition, PeakHit
 
 HOST = "127.0.0.1"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -120,6 +127,9 @@ RT_LABEL_CHOICES = ("focused", "all", "none")
 # Characters of the content key in a saved view's default file name.
 _VIEW_KEY_CHARS = 6
 SOURCES = ("aia", "dad")
+# Extract wavelengths drawn at once; the wavelengths of one injection differ in line style.
+MAX_WAVELENGTHS = 4
+WAVELENGTH_STYLES = ("solid", "dashed", "dotted", "dashdot")
 VIEW_MODES = ("overlay", "stack")
 LABEL_SOURCES = ("condition", "sample", "both")
 MAX_BODY_BYTES = 1_000_000
@@ -195,6 +205,9 @@ class AppState:
         # DAD cubes load lazily on first use; None marks a .D folder without .UV.
         self.cube_lock = threading.Lock()
         self.cubes: dict[str, spectra.DadCube | None] = {}
+        # Purity per (injection, peak index). It depends only on the cube and ChemStation's
+        # peak, so it lasts until a sequence is loaded again.
+        self.purities: dict[tuple[str, int], dict] = {}
 
     def browse(self, path: object) -> dict:
         """폴더 하나의 하위 폴더 목록. .D 폴더를 담은 폴더는 시퀀스로 표시한다.
@@ -236,11 +249,13 @@ class AppState:
         for entry in children:
             if entry.name.upper().endswith(".D"):
                 continue
+            details = _sequence_details(entry.path)
             entries.append(
                 {
                     "name": entry.name,
                     "path": entry.path,
-                    "sequence": _holds_injections(entry.path),
+                    "sequence": details is not None,
+                    "details": details,
                     "session": os.path.isfile(os.path.join(entry.path, SESSION_FILE)),
                 }
             )
@@ -251,6 +266,7 @@ class AppState:
             "path": where,
             "parent": None if at_top else parent,
             "sequence": _holds_injections(where),
+            "details": _sequence_details(where),
             "session": os.path.isfile(os.path.join(where, SESSION_FILE)),
             "entries": entries,
             "roots": [{"name": r["name"], "path": r["path"]} for r in roots],
@@ -576,6 +592,7 @@ class AppState:
             self.dad_default = dad_default
             with self.cube_lock:
                 self.cubes = {}
+                self.purities = {}
             self.edits = {
                 inj.injection_id: Edit(inj.sample_name, inj.condition)
                 for inj in injections
@@ -1563,39 +1580,63 @@ class AppState:
             raise ApiError(f"source must be one of {', '.join(SOURCES)}.")
         injections = [self.injection(i) for i in ids]
         labels = self.labels(ids, label_source)
-        band = None
+        centers: list[float] = []
+        width = 0.0
         if source == "dad":
-            band = (_number(center, "center"), _number(bandwidth, "bw"))
-            if band[1] <= 0:
+            centers = _wavelengths(center)
+            width = _number(bandwidth, "bw")
+            if width <= 0:
                 raise ApiError("bw must be greater than 0 nm.")
         seq_name = os.path.basename(os.path.normpath(self.require_open()))
         series = []
         for inj in injections:
             # ChemStation 신호 머리줄: DAD1 A, Sig=280,4 Ref=off (시퀀스\001-INJ-1.D)
             where = f"({seq_name}\\{inj.injection_id})"
-            header = (
-                f"{inj.detector or 'Signal'} {where}"
-                if band is None
-                else f"DAD extract, Sig={band[0]:g},{band[1]:g} {where}"
-            )
-            if band is None:
-                t, y = inj.time, inj.signal
-            else:
-                cube = self.cube(inj.injection_id)
+            label = labels[inj.injection_id]
+            if not centers:
+                series.append(
+                    {
+                        "id": inj.injection_id,
+                        "label": label,
+                        "header": f"{inj.detector or 'Signal'} {where}",
+                        "t": _floats(inj.time),
+                        "y": _floats(inj.signal),
+                    }
+                )
+                continue
+            cube = self.cube(inj.injection_id)
+            lo, hi = float(cube.wavelengths.min()), float(cube.wavelengths.max())
+            # 큐브 범위 밖 값은 화면이 마지막 정상값으로 되돌릴 수 있도록 범위를 함께 알린다.
+            if width > hi - lo:
+                raise ApiError(
+                    f"bw {width:g} nm is wider than the DAD range of "
+                    f"{inj.injection_id}, {lo:g} to {hi:g} nm.",
+                    wl_range=[lo, hi],
+                )
+            for c in centers:
+                if not lo <= c <= hi:
+                    raise ApiError(
+                        f"{c:g} nm is outside the DAD range of {inj.injection_id}, "
+                        f"{lo:g} to {hi:g} nm.",
+                        wl_range=[lo, hi],
+                    )
                 try:
-                    y = spectra.extract(cube, *band)
+                    y = spectra.extract(cube, c, width)
                 except ValueError as exc:
                     raise ApiError(f"{inj.injection_id}: {exc}") from exc
-                t = cube.time
-            series.append(
-                {
-                    "id": inj.injection_id,
-                    "label": labels[inj.injection_id],
-                    "header": header,
-                    "t": _floats(t),
-                    "y": _floats(y),
-                }
-            )
+                series.append(
+                    {
+                        "id": inj.injection_id,
+                        "label": label if len(centers) == 1 else f"{label} {c:g} nm",
+                        # The injection's label without the wavelength, for spectra and menus.
+                        "name": label,
+                        "header": f"DAD extract, Sig={c:g},{width:g} {where}",
+                        "wl": c,
+                        "wl_range": [lo, hi],
+                        "t": _floats(cube.time),
+                        "y": _floats(y),
+                    }
+                )
         return series
 
     def peaks_of(self, injection_id: object) -> dict:
@@ -1613,44 +1654,132 @@ class AppState:
             "peaks": rows,
         }
 
-    def spectrum(self, injection_id: object, t: object) -> dict:
+    def spectrum(
+        self,
+        injection_id: object,
+        t: object,
+        ref: object = None,
+        index: object = None,
+    ) -> dict:
+        """Spectrum at t. ref 'start' or 'baseline' subtracts the spectrum at the start of
+        the peak that holds t (index picks the peak), or the start-to-end baseline that
+        purity subtracts; a number subtracts the spectrum at that time. A spectrum outside
+        every peak stays raw and says so in ref_note."""
         inj = self.injection(injection_id)
         cube = self.cube(inj.injection_id)
         actual, absorbance = spectra.spectrum_at(cube, _number(t, "t"))
-        return {
+        out = {
             "id": inj.injection_id,
             "t": actual,
             "wl": _floats(cube.wavelengths),
-            "a": _floats(absorbance),
+            "ref": None,
+            "ref_note": None,
         }
+        if ref in (None, "", "none"):
+            out["a"] = _floats(absorbance)
+            return out
+        if ref in ("start", "baseline"):
+            peak = _peak_holding(inj, actual, index)
+            if peak is None:
+                out["ref_note"] = f"no ChemStation peak holds {actual:.3f} min"
+                out["a"] = _floats(absorbance)
+                return out
+            end = peak.end if ref == "baseline" else None
+            background = spectra.background_at(cube, actual, peak.start, end)
+            text = (
+                f"minus baseline {peak.start:.3f} to {peak.end:.3f} min"
+                if end is not None
+                else f"minus peak start {peak.start:.3f} min"
+            )
+            out["ref"] = {"kind": ref, "start": peak.start, "end": end, "text": text}
+        else:
+            at, background = spectra.spectrum_at(cube, _number(ref, "ref"))
+            out["ref"] = {
+                "kind": "time",
+                "start": at,
+                "end": None,
+                "text": f"minus {at:.3f} min",
+            }
+        out["a"] = _floats(absorbance - background)
+        return out
+
+    def _peak_purity(self, inj: Injection, peak: Peak) -> dict:
+        key = (inj.injection_id, peak.index)
+        if key not in self.purities:
+            result = spectra.purity(
+                self.cube(inj.injection_id), peak.start, peak.rt, peak.end
+            )
+            self.purities[key] = {
+                "index": peak.index,
+                "rt": peak.rt,
+                "start": peak.start,
+                "end": peak.end,
+                **{
+                    k: _finite(v)
+                    for k, v in result.items()
+                    if k not in ("wl_range", "wl_used")
+                },
+                "wl_range": list(result["wl_range"]),
+                "wl_used": list(result["wl_used"]) if result["wl_used"] else None,
+            }
+        return self.purities[key]
 
     def purity(self, injection_id: object, index: object) -> dict:
         inj = self.injection(injection_id)
-        try:
-            wanted = int(str(index))
-        except ValueError as exc:
-            raise ApiError("index must be a whole number (the peak index).") from exc
-        peak = next((p for p in inj.peaks if p.index == wanted), None)
+        peak = _peak_by_index(inj, index)
         if peak is None:
             raise ApiError(
-                f"{inj.injection_id} has no peak with index {wanted}.",
+                f"{inj.injection_id} has no peak with index {index}.",
                 HTTPStatus.NOT_FOUND,
             )
-        result = spectra.purity(
-            self.cube(inj.injection_id), peak.start, peak.rt, peak.end
-        )
+        return {"id": inj.injection_id, **self._peak_purity(inj, peak)}
+
+    def purity_all(self, injection_id: object) -> dict:
+        """Purity of every ChemStation peak of one injection, in peak table order."""
+        inj = self.injection(injection_id)
         return {
             "id": inj.injection_id,
-            "index": peak.index,
-            "rt": peak.rt,
-            **{
-                k: _finite(v)
-                for k, v in result.items()
-                if k not in ("wl_range", "wl_used")
-            },
-            "wl_range": list(result["wl_range"]),
-            "wl_used": list(result["wl_used"]) if result["wl_used"] else None,
+            "peaks": [self._peak_purity(inj, p) for p in inj.peaks],
         }
+
+    def purity_defined(self) -> dict:
+        """Purity of every detected defined peak in an injection with a .UV file; the
+        step 05 Peaks table and peaks.csv show it from then on."""
+        self.require_open()
+        if not self.definitions:
+            raise ApiError("Define a peak in step 04 first.")
+        computed = 0
+        without: set[str] = set()
+        for hit in self.hits(self.views()):
+            if not hit.detected or hit.peak is None:
+                continue
+            if hit.injection_id not in self.has_dad:
+                without.add(hit.injection_id)
+                continue
+            self._peak_purity(self.injection(hit.injection_id), hit.peak)
+            computed += 1
+        return {"computed": computed, "without_dad": sorted(without)}
+
+    def purity_of_hits(self, hits: list[PeakHit]) -> dict | None:
+        """Purity per (injection, peak name) for the step 05 table; None until any purity
+        was computed, so the table and peaks.csv keep their columns until then."""
+        if not self.purities:
+            return None
+        found: dict[tuple[str, str], dict] = {}
+        for hit in hits:
+            if not hit.detected or hit.peak is None:
+                continue
+            if hit.injection_id not in self.has_dad:
+                found[(hit.injection_id, hit.peak_name)] = {
+                    "up_match": None,
+                    "down_match": None,
+                    "reason": "no DAD .UV file",
+                }
+                continue
+            result = self.purities.get((hit.injection_id, hit.peak.index))
+            if result is not None:
+                found[(hit.injection_id, hit.peak_name)] = result
+        return found
 
     def view_figure(self, body: dict) -> list[str]:
         ids = _id_list(body.get("ids"))
@@ -1671,11 +1800,15 @@ class AppState:
             body.get("bw"),
             body.get("label", "condition"),
         )
+        styles = None
         if source == "dad":
+            centers = _wavelengths(body.get("center"))
             y_label = (
-                f"Absorbance at {_number(body.get('center'), 'center'):g} nm, "
+                f"Absorbance at {', '.join(f'{c:g}' for c in centers)} nm, "
                 f"bw {_number(body.get('bw'), 'bw'):g} nm (mAU)"
             )
+            if len(centers) > 1:
+                styles = [WAVELENGTH_STYLES[centers.index(s["wl"])] for s in series]
         else:
             y_label = "Absorbance (mAU)"
         triples = [(s["label"], _array(s["t"]), _array(s["y"])) for s in series]
@@ -1724,7 +1857,7 @@ class AppState:
             bool(body.get("overwrite")),
             _view_stem(
                 body.get("name"),
-                f"view_{x_lo:.2f}-{x_hi:.2f}min_{mode}_{len(ids)}tr_{key}",
+                f"view_{x_lo:.2f}-{x_hi:.2f}min_{mode}_{len(triples)}tr_{key}",
             ),
             lambda: figure.view_signals(
                 triples,
@@ -1738,6 +1871,7 @@ class AppState:
                 labelled=labelled,
                 legend=legend,
                 width_mm=width_mm,
+                styles=styles,
             ),
             export.build_trace_rows("time_min", "mAU", shown),
         )
@@ -1747,13 +1881,17 @@ class AppState:
         if not isinstance(items, list) or not items:
             raise ApiError("items must be a non-empty list of {id, t, label}.")
         triples = []
+        subtracted = False
         for n, item in enumerate(items, start=1):
             if not isinstance(item, dict):
                 raise ApiError(f"Spectrum {n} must be an object with id, t, label.")
             label = item.get("label")
             if not isinstance(label, str) or not label.strip():
                 raise ApiError(f"Spectrum {n} needs a label.")
-            spec = self.spectrum(item.get("id"), item.get("t"))
+            spec = self.spectrum(
+                item.get("id"), item.get("t"), item.get("ref"), item.get("index")
+            )
+            subtracted = subtracted or spec["ref"] is not None
             triples.append((label.strip(), _array(spec["wl"]), _array(spec["a"])))
         given = [item.get("color") for item in items]
         colors = (
@@ -1762,16 +1900,30 @@ class AppState:
         normalize = bool(body.get("normalize"))
         key = _content_key(
             [
-                [(item.get("id"), item.get("t"), item.get("label")) for item in items],
+                [
+                    (
+                        item.get("id"),
+                        item.get("t"),
+                        item.get("label"),
+                        item.get("ref"),
+                        item.get("index"),
+                    )
+                    for item in items
+                ],
                 colors,
                 normalize,
             ]
+        )
+        y_label = (
+            "Absorbance minus reference (mAU)"
+            if subtracted
+            else figure.ABSORBANCE_LABEL
         )
         return self._write_figure(
             body.get("output_dir"),
             bool(body.get("overwrite")),
             _view_stem(body.get("name"), f"spectra_{len(triples)}_{key}"),
-            lambda: figure.view_spectra(triples, normalize, colors),
+            lambda: figure.view_spectra(triples, normalize, colors, y_label),
             # Measured absorbance even when the figure is normalized.
             export.build_trace_rows("wavelength_nm", "mAU", triples),
         )
@@ -2126,7 +2278,12 @@ class AppState:
             (i.wavelength_nm for i in views if i.wavelength_nm is not None), None
         )
         peak_columns, peak_rows = export.build_peaks_rows(
-            views, hits, included, wavelength, self.definitions
+            views,
+            hits,
+            included,
+            wavelength,
+            self.definitions,
+            self.purity_of_hits(hits),
         )
         summary_rows = self.in_figure_order(
             _drop_unassigned(peaks.summarize(hits, views, included, self.excluded()))
@@ -2238,6 +2395,7 @@ class AppState:
                     included,
                     wavelength,
                     self.definitions,
+                    self.purity_of_hits(hits),
                 )
             )
             written.append(export.write_summary_csv(str(out / "summary.csv"), summary))
@@ -2882,6 +3040,75 @@ def _places() -> list[dict]:
     return roots
 
 
+def _sequence_details(folder: str) -> dict | None:
+    """Injection count, AIA export and date of a sequence folder; None if it holds no .D.
+
+    The date is the newest .D folder's modification day, which follows the last run.
+    """
+    count, aia, newest = 0, False, None
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                name = e.name.upper()
+                if not (name.endswith(".D") or name.endswith(".AIA")) or not e.is_dir():
+                    continue
+                if name.endswith(".AIA"):
+                    aia = True
+                    continue
+                count += 1
+                with contextlib.suppress(OSError):
+                    mtime = e.stat().st_mtime
+                    newest = mtime if newest is None else max(newest, mtime)
+    except OSError:
+        return None
+    if count == 0:
+        return None
+    return {
+        "injections": count,
+        "aia": aia,
+        "date": (
+            datetime.datetime.fromtimestamp(newest).date().isoformat()
+            if newest is not None
+            else None
+        ),
+    }
+
+
+def _wavelengths(value: object) -> list[float]:
+    """Extract wavelengths from a number, a list or text like '220, 280'; duplicates dropped."""
+    if value is None:
+        value = []
+    elif isinstance(value, str):
+        value = [v for v in re.split(r"[,;\s]+", value.strip()) if v]
+    elif not isinstance(value, list):
+        value = [value]
+    centers = list(dict.fromkeys(_number(v, "center") for v in value))
+    if not centers:
+        raise ApiError("center needs at least one wavelength in nm.")
+    if len(centers) > MAX_WAVELENGTHS:
+        raise ApiError(
+            f"center takes at most {MAX_WAVELENGTHS} wavelengths, got {len(centers)}."
+        )
+    return centers
+
+
+def _peak_by_index(inj: Injection, index: object) -> Peak | None:
+    try:
+        wanted = int(str(index))
+    except ValueError as exc:
+        raise ApiError("index must be a whole number (the peak index).") from exc
+    return next((p for p in inj.peaks if p.index == wanted), None)
+
+
+def _peak_holding(inj: Injection, t: float, index: object = None) -> Peak | None:
+    """The peak with that index, else the ChemStation peak whose start-end holds t,
+    the one with the nearest apex when two touch."""
+    if index not in (None, ""):
+        return _peak_by_index(inj, index)
+    holding = [p for p in inj.peaks if p.start <= t <= p.end]
+    return min(holding, key=lambda p: abs(p.rt - t)) if holding else None
+
+
 def _holds_injections(folder: str) -> bool:
     try:
         with os.scandir(folder) as it:
@@ -3074,6 +3301,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/peaks-of",
                 "/api/spectrum",
                 "/api/purity",
+                "/api/purity-all",
             ):
                 query = {k: v[0] for k, v in parse_qs(url.query).items()}
                 with state.lock:
@@ -3090,7 +3318,14 @@ class Handler(BaseHTTPRequestHandler):
                     elif url.path == "/api/peaks-of":
                         payload = state.peaks_of(query.get("id"))
                     elif url.path == "/api/spectrum":
-                        payload = state.spectrum(query.get("id"), query.get("t"))
+                        payload = state.spectrum(
+                            query.get("id"),
+                            query.get("t"),
+                            query.get("ref"),
+                            query.get("index"),
+                        )
+                    elif url.path == "/api/purity-all":
+                        payload = state.purity_all(query.get("id"))
                     else:
                         payload = state.purity(query.get("id"), query.get("index"))
                 self._json(HTTPStatus.OK, payload)
@@ -3191,6 +3426,8 @@ class Handler(BaseHTTPRequestHandler):
                         self._json(HTTPStatus.OK, {"files": files})
                     elif url.path == "/api/view-figure":
                         self._json(HTTPStatus.OK, {"files": state.view_figure(body)})
+                    elif url.path == "/api/purity-defined":
+                        self._json(HTTPStatus.OK, state.purity_defined())
                     elif url.path == "/api/spectra-figure":
                         self._json(HTTPStatus.OK, {"files": state.spectra_figure(body)})
                     else:

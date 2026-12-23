@@ -28,6 +28,7 @@
     <div class="browser__bar">
       <select class="input browser__root" id="browse-root" aria-label="Drive or volume"></select>
       <button type="button" class="btn" id="browse-up" title="Parent folder">Up</button>
+      <button type="button" class="btn" id="browse-current" title="Back to the folder that holds the open sequence" disabled>Current</button>
     </div>
     <code class="browser__path" id="browse-path"></code>
     <p class="signal__note">Folders with .D injections are sequences; click one to open it.</p>
@@ -200,7 +201,7 @@
               </label>
               <label class="field">
                 <span class="field__label">Center (nm)</span>
-                <input id="sig-center" class="input input--num" type="number" step="any" min="0" disabled>
+                <input id="sig-center" class="input input--num signal__centers" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="280 or 220, 280" title="One wavelength, or up to four separated by commas: each draws its own trace per injection, in its own line style" disabled>
               </label>
               <label class="field">
                 <span class="field__label">Bandwidth (nm)</span>
@@ -272,13 +273,16 @@
           <div class="panel">
             <div class="panel__head">
               <h3 class="panel__title">Peaks</h3>
-              <select id="sig-peaks-target" class="input" aria-label="Injection whose peaks are listed"></select>
+              <div class="panel__tools">
+                <select id="sig-peaks-target" class="input" aria-label="Injection whose peaks are listed"></select>
+                <button type="button" class="btn" id="sig-purity-all" disabled title="Fill the Purity column for every peak of the listed injection">Purity for all peaks</button>
+              </div>
             </div>
             <p class="signal__note">Peak marks and areas come from ChemStation's integration of the recorded signal and are not shown for DAD extracts. Click a row to zoom to that peak; Use as peak copies a window around it (RT ± its width at half height) into step 04.</p>
             <div class="table-wrap table-wrap--panel table-wrap--peaks">
               <table class="grid grid--compact" id="sig-peaks">
                 <thead>
-                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num">Symmetry</th><th class="num">Area %</th><th>Definition</th><th></th></tr>
+                  <tr><th class="num">RT (min)</th><th>Type</th><th class="num">Area</th><th class="num">Height</th><th class="num">Width</th><th class="num">Symmetry</th><th class="num">Area %</th><th class="num" title="cos² match ×1000 of the up-slope and down-slope spectra against the apex spectrum; 1000 means the same shape. Up / down.">Purity</th><th>Definition</th><th></th></tr>
                 </thead>
                 <tbody></tbody>
               </table>
@@ -291,6 +295,16 @@
             <div class="panel__head">
               <h3 class="panel__title">Spectra</h3>
               <div class="panel__tools">
+                <label class="field field--inline">
+                  <span class="field__label">Subtract</span>
+                  <select id="spec-ref" class="input" title="Background taken off the spectra you add; purity spectra always show the baseline purity subtracted">
+                    <option value="none">Nothing (raw)</option>
+                    <option value="start">Spectrum at peak start</option>
+                    <option value="baseline">Peak baseline (as purity)</option>
+                    <option value="time">Spectrum at a time</option>
+                  </select>
+                </label>
+                <input id="spec-ref-time" class="input input--num" type="number" step="any" min="0" aria-label="Reference time (min)" placeholder="min" hidden>
                 <label class="toggle"><input type="checkbox" id="spec-normalize"> Normalize</label>
                 <button type="button" class="btn" id="spec-save" disabled>Save spectra</button>
               </div>
@@ -530,8 +544,12 @@
           </div>
           <div class="panel__head">
             <div class="results__tabs" id="results-tabs" role="tablist" aria-label="Result table"></div>
-            <button type="button" class="btn" id="results-copy">Copy table</button>
+            <div class="panel__tools">
+              <button type="button" class="btn" id="results-purity" title="Compare the up-slope and down-slope spectra with the apex for every detected defined peak; the Peaks table and peaks.csv get Purity columns">Purity for defined peaks</button>
+              <button type="button" class="btn" id="results-copy">Copy table</button>
+            </div>
           </div>
+          <p class="hint results__note" id="results-purity-note" aria-live="polite" hidden></p>
           <div class="results__tools">
             <label class="field field--grow">
               <span class="field__label">Filter rows</span>

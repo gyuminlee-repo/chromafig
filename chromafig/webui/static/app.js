@@ -183,7 +183,7 @@ function resultRaw(value) {
 
 function resultNumericColumn(column) {
   return (
-    /^(n_|^area$|.*_area$|.*_percent$|.*_min$|.*concentration|.*error|.*back_calculated|^p_value$|^statistic$|^mean_|^anova_|^r2$|^lod$|^loq$|^slope$|^intercept$|^a$|^b$|^n$|^replicate$|^wavelength$|^height$|^width$|^symmetry$)/i.test(
+    /^(n_|^area$|.*_area$|.*_percent$|.*_min$|.*concentration|.*error|.*back_calculated|^p_value$|^statistic$|^mean_|^anova_|^r2$|^lod$|^loq$|^slope$|^intercept$|^a$|^b$|^n$|^replicate$|^wavelength$|^height$|^width$|^symmetry$|^purity_(up|down)$)/i.test(
       column,
     )
   );
@@ -259,6 +259,9 @@ const RESULT_LABELS = {
   window_hi_min: "Window to (min)",
   n_candidates: "Peaks in window",
   missing_reason: "Why not detected",
+  purity_up: "Purity up (×1000)",
+  purity_down: "Purity down (×1000)",
+  purity_note: "Purity note",
   n_total: "n",
   cv_percent: "CV (%)",
   p_value: "p",
@@ -2214,6 +2217,10 @@ const CLOSE_COLOR_DELTA_E = 12;
 const Y_PAD_BELOW = 0.05;
 const Y_PAD_ABOVE = 0.25;
 const SPECTRA_CAP = 8;
+// DAD extract wavelengths drawn at once (server MAX_WAVELENGTHS); each one of an injection
+// gets its own line style, in this order, on screen and in the saved view.
+const MAX_WAVELENGTHS = 4;
+const WAVELENGTH_STYLES = ["solid", "dashed", "dotted", "dashdot"];
 
 const sig = {
   checked: new Set(),
@@ -2223,8 +2230,15 @@ const sig = {
   offsetEdited: false,
   source: "aia",
   labelSource: "condition",
-  center: null,
+  // DAD extract wavelengths (nm, in input order) and bandwidth.
+  center: [],
   bw: null,
+  // The last wavelengths and bandwidth the server drew, {center, bw}: a refused value goes back to it.
+  good: null,
+  // [min, max] nm of the DAD cube, known after the first extract.
+  wlRange: null,
+  // Purity results by "<injection>#<peak index>", shown in the Purity column of the peak table.
+  purity: new Map(),
   key: "",
   series: [],
   peakCache: new Map(),
@@ -2314,6 +2328,8 @@ function colorClashes() {
   const add = (a, b) => clashes.set(a, [...(clashes.get(a) ?? []), b]);
   sig.series.forEach((a, i) => {
     for (const b of sig.series.slice(i + 1)) {
+      // The extract wavelengths of one injection share its colour and differ in line style.
+      if (a.id === b.id) continue;
       if (!rowOf(a.id)?.color && !rowOf(b.id)?.color) continue;
       if (colorDistance(colorOf(a.id), colorOf(b.id)) >= CLOSE_COLOR_DELTA_E) continue;
       add(a.id, b.id);
@@ -2344,7 +2360,8 @@ function rowOf(id) {
 }
 
 function seriesLabel(id) {
-  return sig.series.find((s) => s.id === id)?.label ?? id;
+  const s = sig.series.find((other) => other.id === id);
+  return s?.name ?? s?.label ?? id;
 }
 
 function nearestValue(times, values, x) {
@@ -2370,15 +2387,19 @@ function resetSignal(snap) {
   sig.zoomed = false;
   sig.offsetEdited = false;
   sig.source = "aia";
-  sig.center = snap.dad_default.center;
+  sig.center = snap.dad_default.center === null ? [] : [snap.dad_default.center];
   sig.bw = snap.dad_default.bandwidth;
+  sig.good = null;
+  sig.wlRange = null;
+  sig.purity = new Map();
   sig.spectra = [];
   sig.picked = null;
   sig.yLock = null;
   sig.zoomStack = [];
   $("#sig-source").value = "aia";
-  $("#sig-center").value = sig.center ?? "";
+  $("#sig-center").value = sig.center.join(", ");
   $("#sig-bw").value = sig.bw ?? "";
+  $("#sig-bw").removeAttribute("max");
   $("#sig-saved").hidden = true;
   $("#sig-purity").hidden = true;
   renderSpectra();
@@ -2515,13 +2536,14 @@ async function loadSignal() {
       if (key !== sig.key) {
         const query = new URLSearchParams({ ids: ids.join(","), source: sig.source, label: sig.labelSource });
         if (sig.source === "dad") {
-          query.set("center", sig.center ?? "");
+          query.set("center", sig.center.join(","));
           query.set("bw", sig.bw ?? "");
         }
         const data = await api("GET", `/api/signal?${query}`);
         if (ticket !== sig.ticket) return;
         sig.series = data.series;
         sig.key = key;
+        if (sig.source === "dad") acceptBand(data.series[0]?.wl_range);
         if (!sig.offsetEdited) setDefaultOffset();
       }
     }
@@ -2532,11 +2554,89 @@ async function loadSignal() {
     if (ticket !== sig.ticket) return;
     for (const peaks of fetched) sig.peakCache.set(peaks.id, peaks);
   } catch (error) {
-    if (ticket === sig.ticket) showError(error.message);
+    if (ticket !== sig.ticket) return;
+    // A wavelength or bandwidth the cube cannot give goes back to the extract still drawn.
+    if (sig.source === "dad" && sig.good && restoreBand(error.data?.wl_range)) {
+      showError(`${error.message} The extract stays at ${bandText(sig.good)}.`, "band");
+      scheduleSignal();
+      return;
+    }
+    showError(error.message);
     return;
   }
   drawSignal();
   renderPeaks();
+}
+
+function bandText(band) {
+  return `${band.center.join(", ")} nm, bw ${band.bw} nm`;
+}
+
+/* The server drew this extract: it becomes the value a refused input goes back to, and the cube's
+   wavelength range limits the inputs. */
+function acceptBand(range) {
+  sig.good = { center: [...sig.center], bw: sig.bw };
+  if (range) {
+    sig.wlRange = range;
+    applyBandLimits();
+  }
+}
+
+function applyBandLimits() {
+  if (!sig.wlRange) return;
+  const [lo, hi] = sig.wlRange;
+  $("#sig-bw").max = String(hi - lo);
+  $("#sig-center").title = `${lo} to ${hi} nm in this DAD file. One wavelength, or up to ${MAX_WAVELENGTHS} separated by commas: each draws its own trace per injection, in its own line style.`;
+}
+
+/* Put the last drawn wavelengths and bandwidth back in sig and in the inputs; false when they are
+   already there, so nothing changed. */
+function restoreBand(range) {
+  if (range) {
+    sig.wlRange = range;
+    applyBandLimits();
+  }
+  const kept = sig.good;
+  const same = kept.bw === sig.bw && kept.center.join() === sig.center.join();
+  sig.center = [...kept.center];
+  sig.bw = kept.bw;
+  $("#sig-center").value = sig.center.join(", ");
+  $("#sig-bw").value = sig.bw ?? "";
+  return !same;
+}
+
+/* Wavelengths typed as "280" or "220, 280": {values} or {error}. */
+function parseCenters(text) {
+  const parts = text.split(/[,;\s]+/).filter(Boolean);
+  if (parts.length === 0) return { error: "Enter at least one center wavelength in nm." };
+  const values = [];
+  for (const part of parts) {
+    const value = Number(part);
+    if (!Number.isFinite(value)) return { error: `"${part}" is not a wavelength in nm.` };
+    if (sig.wlRange && (value < sig.wlRange[0] || value > sig.wlRange[1])) {
+      return { error: `${value} nm is outside the DAD range, ${sig.wlRange[0]} to ${sig.wlRange[1]} nm.` };
+    }
+    if (!values.includes(value)) values.push(value);
+  }
+  if (values.length > MAX_WAVELENGTHS) {
+    return { error: `Center takes at most ${MAX_WAVELENGTHS} wavelengths, got ${values.length}.` };
+  }
+  return { values };
+}
+
+function refuseBand(message) {
+  const kept = sig.good ?? { center: sig.center, bw: sig.bw };
+  sig.center = [...kept.center];
+  sig.bw = kept.bw;
+  $("#sig-center").value = sig.center.join(", ");
+  $("#sig-bw").value = sig.bw ?? "";
+  showError(`${message} The extract stays at ${bandText(kept)}.`, "band");
+}
+
+/* Line style of a trace: the wavelengths of one injection are told apart when there are several. */
+function traceStyle(s) {
+  if (sig.source !== "dad" || sig.center.length < 2) return "solid";
+  return WAVELENGTH_STYLES[Math.max(0, sig.center.indexOf(s.wl))];
 }
 
 function setDefaultOffset() {
@@ -2634,6 +2734,12 @@ function renderTraceKey() {
         swatch,
         traceName(s),
       );
+      const style = traceStyle(s);
+      if (sig.source === "dad" && sig.center.length > 1) {
+        const line = el("span", { className: "signal__line", "aria-hidden": "true" });
+        line.dataset.style = style;
+        chip.append(line);
+      }
       chip.style.color = color;
       return chip;
     }),
@@ -2731,6 +2837,7 @@ function drawSignal() {
         stroke: colorOf(s.id),
         width: cssNumber(focused ? "--trace-width-focus" : "--trace-width"),
         alpha: dim && !focused ? cssNumber("--trace-dim-opacity") : 1,
+        dash: lineDash(traceStyle(s)),
         spanGaps: true,
         points: { show: false },
       };
@@ -2740,7 +2847,7 @@ function drawSignal() {
     lanesScaled
       ? "Each lane scaled to its maximum in view"
       : sig.source === "dad"
-        ? `mAU at ${sig.center} nm, bw ${sig.bw} nm`
+        ? `mAU at ${sig.center.join(", ")} nm, bw ${sig.bw} nm`
         : "mAU",
   );
   // Normalised lanes have no common mAU scale; each lane carries its own scale bar instead.
@@ -3258,6 +3365,7 @@ function renderPeaks() {
       el("td", { className: "num" }, formatNumber(p.width, 3)),
       el("td", { className: "num" }, formatNumber(p.symmetry, 2)),
       el("td", { className: "num" }, formatNumber(p.area_pct, 1)),
+      purityCell(data, p),
       el("td", { className: "peak-defs" }, ...definitionTags(data.id, p)),
       el(
         "td",
@@ -3273,21 +3381,66 @@ function renderPeaks() {
           },
           "Use as peak",
         ),
-        el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn--ghost",
-            disabled: !data.has_dad,
-            title: data.has_dad ? "Compare up-slope and down-slope spectra with the apex" : "No DAD .UV file for this injection",
-            onclick: (event) => runPurity(data.id, p, event.currentTarget),
-          },
-          "Purity",
-        ),
       ),
     ),
   );
   body.replaceChildren(...rows);
+  const all = $("#sig-purity-all");
+  all.disabled = !data.has_dad || data.peaks.length === 0;
+  all.title = data.has_dad
+    ? "Fill the Purity column for every peak of the listed injection"
+    : "No DAD .UV file for this injection";
+}
+
+function purityKey(id, index) {
+  return `${id}#${index}`;
+}
+
+function purityRange(res) {
+  const [lo, hi] = res.wl_used || res.wl_range;
+  const dropped = res.wl_used && (res.wl_used[0] > res.wl_range[0] || res.wl_used[1] < res.wl_range[1]);
+  return `${lo} to ${hi} nm${dropped ? ", noisy channels dropped" : ""}`;
+}
+
+/* Purity column: a Purity button before the peak is compared, then the up / down match or n/a
+   with the reason. A click (again) adds the up, apex and down spectra it compared. */
+function purityCell(data, p) {
+  if (!data.has_dad) return el("td", { className: "num purity-cell", title: "No DAD .UV file for this injection" }, "--");
+  const res = sig.purity.get(purityKey(data.id, p.index));
+  let text = "Purity";
+  let title = "Compare the up-slope and down-slope spectra with the apex";
+  if (res?.reason) {
+    text = "n/a";
+    title = res.reason;
+  } else if (res) {
+    text = `${formatNumber(res.up_match, 1)} / ${formatNumber(res.down_match, 1)}`;
+    title = `cos² match ×1000 against the apex at the half-height up and down slopes, ${purityRange(res)}. Click to add the spectra it compared.`;
+  }
+  return el(
+    "td",
+    { className: `num purity-cell${res?.reason ? " purity-cell--na" : ""}` },
+    el(
+      "button",
+      {
+        type: "button",
+        className: res ? "inj-link" : "btn btn--ghost",
+        title,
+        onclick: (event) => runPurity(data.id, p, event.currentTarget),
+      },
+      text,
+    ),
+  );
+}
+
+async function purityAll(button) {
+  const id = tableId();
+  if (!id) return;
+  await run(async () => {
+    const res = await api("GET", `/api/purity-all?${new URLSearchParams({ id })}`);
+    for (const p of res.peaks) sig.purity.set(purityKey(res.id, p.index), p);
+    renderPeaks();
+    scheduleResults();
+  }, button);
 }
 
 /* Step 04 definitions whose window holds this peak's RT. When a window holds several peaks the
@@ -3357,19 +3510,43 @@ function usePeakWindow(p) {
   fillPeakWindow(lo, hi, "center");
 }
 
-/* role is up, apex or down for the three purity spectra and empty for a spectrum the user added. */
-async function fetchSpectrum(id, t, role = "") {
-  const res = await api("GET", `/api/spectrum?${new URLSearchParams({ id, t })}`);
+/* What the Subtract menu takes off a spectrum the user adds: none, start, baseline or a time in min. */
+function spectrumRef() {
+  const mode = $("#spec-ref").value;
+  if (mode !== "time") return mode;
+  const text = $("#spec-ref-time").value;
+  const t = Number(text);
+  return text !== "" && Number.isFinite(t) ? String(t) : "none";
+}
+
+/* role is up, apex or down for the three purity spectra and empty for a spectrum the user added.
+   Purity spectra always have the baseline purity subtracted (the peak index picks it), so the
+   plot shows the spectra that were compared; the others follow the Subtract menu. */
+async function fetchSpectrum(id, t, role = "", index = null) {
+  const ref = role ? "baseline" : spectrumRef();
+  const query = new URLSearchParams({ id, t, ref });
+  if (index !== null) query.set("index", index);
+  const res = await api("GET", `/api/spectrum?${query}`);
   sig.spectrumKey += 1;
+  const subtracted = res.ref ? `, ${res.ref.text}` : res.ref_note ? ` (raw: ${res.ref_note})` : "";
   return {
     key: sig.spectrumKey,
     id,
     t: res.t,
     role,
-    label: `${seriesLabel(id)}${role ? ` ${role}` : ""} @ ${res.t.toFixed(3)} min`,
+    index,
+    ref,
+    subtracted: Boolean(res.ref),
+    label: `${seriesLabel(id)}${role ? ` ${role}` : ""} @ ${res.t.toFixed(3)} min${subtracted}`,
     wl: res.wl,
     a: res.a,
   };
+}
+
+/* The Subtract menu changed: fetch the added spectra again; purity spectra keep their baseline. */
+async function refreshSpectra() {
+  sig.spectra = await Promise.all(sig.spectra.map((s) => (s.role ? s : fetchSpectrum(s.id, s.t))));
+  renderSpectra();
 }
 
 function addSpectra(entries) {
@@ -3393,6 +3570,9 @@ async function addSpectrumAt(t) {
 async function runPurity(id, peak, button) {
   await run(async () => {
     const res = await api("GET", `/api/purity?${new URLSearchParams({ id, index: peak.index })}`);
+    sig.purity.set(purityKey(id, peak.index), res);
+    renderPeaks();
+    scheduleResults();
     const box = $("#sig-purity");
     box.hidden = false;
     if (res.reason) {
@@ -3401,13 +3581,14 @@ async function runPurity(id, peak, button) {
     }
     box.textContent =
       `Peak at ${formatNumber(peak.rt, 3)} min: up ${formatNumber(res.up_match, 1)}, down ${formatNumber(res.down_match, 1)} ` +
-      `(cos^2 match x1000 against the apex at half-height up and down slopes, ${(res.wl_used || res.wl_range)[0]} to ${(res.wl_used || res.wl_range)[1]} nm${res.wl_used && res.wl_used[0] > res.wl_range[0] || res.wl_used && res.wl_used[1] < res.wl_range[1] ? ", noisy channels dropped" : ""})`;
+      `(cos^2 match x1000 against the apex at half-height up and down slopes, ${purityRange(res)}). ` +
+      `The spectra below have the peak baseline ${formatNumber(res.start, 3)} to ${formatNumber(res.end, 3)} min subtracted, as compared.`;
     const times = [
       ["up", res.up_time],
       ["apex", res.apex_time],
       ["down", res.down_time],
     ];
-    addSpectra(await Promise.all(times.map(([role, t]) => fetchSpectrum(id, t, role))));
+    addSpectra(await Promise.all(times.map(([role, t]) => fetchSpectrum(id, t, role, peak.index))));
   }, button);
 }
 
@@ -3436,10 +3617,11 @@ function spectrumStyles(spectra) {
 }
 
 /* Canvas dash pattern of a line style, in device pixels. */
-function spectrumDash(style) {
+function lineDash(style) {
   const unit = remPx("--space-1") * uPlot.pxRatio;
   if (style === "dashed") return [unit * 2, unit];
   if (style === "dotted") return [unit / 2, unit / 2];
+  if (style === "dashdot") return [unit * 2, unit / 2, unit / 2, unit / 2];
   return [];
 }
 
@@ -3493,7 +3675,7 @@ function renderSpectra() {
         ...sig.spectra.map((s, i) => ({
           label: s.label,
           stroke: styles[i].color,
-          dash: spectrumDash(styles[i].style),
+          dash: lineDash(styles[i].style),
           width: cssNumber("--trace-width"),
           spanGaps: true,
           points: { show: false },
@@ -3502,7 +3684,10 @@ function renderSpectra() {
       ],
       scales: { x: { time: false } },
       legend: { markers: { dash: (u, i) => (i > 0 ? styles[i - 1].style : "solid") } },
-      axes: [axis("Wavelength (nm)"), axis(sig.normalize ? "Normalized" : "mAU")],
+      axes: [
+        axis("Wavelength (nm)"),
+        axis(sig.normalize ? "Normalized" : sig.spectra.some((s) => s.subtracted) ? "mAU minus reference" : "mAU"),
+      ],
       cursor: { drag: { x: true, y: true, dist: PLOT_CLICK_SLOP_PX } },
     },
     uPlot.join(sig.spectra.map((s) => [s.wl, sig.normalize ? normalized(s.a) : s.a])),
@@ -3535,7 +3720,9 @@ async function saveView(button) {
     focus: tableId(),
     legend: $("#sig-legend").value,
     width_mm: width ? Number(width) : null,
-    ids: sig.series.map((s) => s.id),
+    // One id per injection; a DAD extract at several wavelengths has one trace (and colour) per
+    // injection and wavelength, in the order the server sends them.
+    ids: [...new Set(sig.series.map((s) => s.id))],
     colors: sig.series.map((s) => colorOf(s.id)),
     source: sig.source,
     label: sig.labelSource,
@@ -3555,7 +3742,7 @@ async function saveView(button) {
 
 async function saveSpectra(button) {
   const body = {
-    items: sig.spectra.map(({ id, t, label }) => ({ id, t, label, color: colorOf(id) })),
+    items: sig.spectra.map(({ id, t, label, ref, index }) => ({ id, t, label, ref, index, color: colorOf(id) })),
     normalize: sig.normalize,
     name: $("#sig-view-name").value.trim(),
     output_dir: $("#out-dir").value,
@@ -3614,16 +3801,37 @@ $("#sig-label").addEventListener("change", (event) => {
   scheduleSignal();
 });
 
-for (const [selector, field] of [
-  ["#sig-center", "center"],
-  ["#sig-bw", "bw"],
-]) {
-  $(selector).addEventListener("change", (event) => {
-    const value = event.target.value === "" ? null : Number(event.target.value);
-    sig[field] = value;
-    scheduleSignal();
-  });
+/* A value the cube cannot give never stays in the inputs: it is refused here when the cube range is
+   known, and by the server otherwise (loadSignal puts the drawn extract back). */
+function acceptedBand() {
+  if ($("#error").dataset.source === "band") clearError();
+  scheduleSignal();
 }
+
+$("#sig-center").addEventListener("change", (event) => {
+  const parsed = parseCenters(event.target.value);
+  if (parsed.error) {
+    refuseBand(parsed.error);
+    return;
+  }
+  sig.center = parsed.values;
+  event.target.value = parsed.values.join(", ");
+  acceptedBand();
+});
+
+$("#sig-bw").addEventListener("change", (event) => {
+  const value = Number(event.target.value);
+  if (event.target.value === "" || !Number.isFinite(value) || value <= 0) {
+    refuseBand("Bandwidth must be a number greater than 0 nm.");
+    return;
+  }
+  if (sig.wlRange && value > sig.wlRange[1] - sig.wlRange[0]) {
+    refuseBand(`Bandwidth ${value} nm is wider than the DAD range, ${sig.wlRange[0]} to ${sig.wlRange[1]} nm.`);
+    return;
+  }
+  sig.bw = value;
+  acceptedBand();
+});
 
 $("#sig-reset").addEventListener("click", resetZoom);
 $("#sig-zoom-back").addEventListener("click", previousZoom);
@@ -3636,6 +3844,7 @@ for (const selector of ["#peak-lo", "#peak-hi"]) {
   $(selector).addEventListener("input", () => sig.plot?.redraw(false));
 }
 $("#sig-colors-reset").addEventListener("click", resetColors);
+$("#sig-purity-all").addEventListener("click", (event) => purityAll(event.currentTarget));
 $("#sig-peaks-target").addEventListener("change", (event) => {
   sig.tableId = event.target.value;
   $("#sig-purity").hidden = true;
@@ -3652,6 +3861,27 @@ $("#spec-save").addEventListener("click", (event) => saveSpectra(event.currentTa
 $("#spec-normalize").addEventListener("change", (event) => {
   sig.normalize = event.target.checked;
   renderSpectra();
+});
+$("#spec-ref").addEventListener("change", (event) => {
+  const time = $("#spec-ref-time");
+  time.hidden = event.target.value !== "time";
+  // "Spectrum at a time" starts from the time of the last spectrum added, the one just clicked.
+  const last = sig.spectra.findLast((s) => !s.role);
+  if (!time.hidden && time.value === "" && last) time.value = last.t.toFixed(3);
+  run(refreshSpectra);
+});
+$("#spec-ref-time").addEventListener("change", () => run(refreshSpectra));
+$("#results-purity").addEventListener("click", (event) => {
+  run(async () => {
+    const res = await api("POST", "/api/purity-defined", {});
+    const missing = res.without_dad.length
+      ? ` ${res.without_dad.join(", ")} ${res.without_dad.length === 1 ? "has" : "have"} no DAD .UV file.`
+      : "";
+    const note = $("#results-purity-note");
+    note.textContent = `Purity computed for ${plural(res.computed, "detected peak")}; see the Purity columns of the Peaks table.${missing}`;
+    note.hidden = false;
+    await loadResults();
+  }, event.currentTarget);
 });
 $("#results-filter").addEventListener("input", (event) => {
   app.results.filter = event.target.value;
@@ -3691,6 +3921,7 @@ function dropSignalCache() {
   clearTimeout(sig.timer);
   sig.ticket += 1;
   sig.peakCache = new Map();
+  sig.purity = new Map();
   sig.key = "";
 }
 
@@ -3746,6 +3977,8 @@ async function browseTo(path) {
     $("#browse-path").textContent = data.path;
     $("#browse-up").disabled = !data.parent;
     $("#browse-up").onclick = () => browseTo(data.parent);
+    // An empty path is the folder that holds the open sequence.
+    $("#browse-current").disabled = !app.snap?.open;
     const lower = (p) => p.toLowerCase();
     const under = (root) => {
       const r = lower(root.path).replace(/[\\/]+$/, "");
@@ -3758,7 +3991,10 @@ async function browseTo(path) {
     );
     // tag: "sequence" for a folder of .D injections, "session" for an output folder with a chromafig.json.
     const tagOf = (e) => (e.sequence ? "sequence" : e.session ? "session" : "");
-    const item = (label, tag, path, onclick) =>
+    // A sequence shows what it holds before it is opened: injections, the AIA export and the date.
+    const detailsText = (d) =>
+      [plural(d.injections, "injection"), d.aia ? ".aia export" : "no .aia export", d.date].filter(Boolean).join(" · ");
+    const item = (label, tag, path, onclick, details) =>
       el(
         "li",
         {},
@@ -3770,14 +4006,21 @@ async function browseTo(path) {
             className: `browser__item${tag ? " browser__item--seq" : ""}${path === app.seqDir ? " browser__item--current" : ""}`,
             onclick,
           },
-          label,
+          el(
+            "span",
+            { className: "browser__name" },
+            label,
+            details ? el("span", { className: "browser__meta" }, detailsText(details)) : null,
+          ),
           tag ? el("span", { className: "browser__tag" }, tag) : "",
         ),
       );
     const items = data.entries.map((e) =>
-      item(e.name, tagOf(e), e.path, () => (tagOf(e) ? openSequence(e.path) : browseTo(e.path))),
+      item(e.name, tagOf(e), e.path, () => (tagOf(e) ? openSequence(e.path) : browseTo(e.path)), e.details),
     );
-    if (tagOf(data)) items.unshift(item("Open this folder", tagOf(data), data.path, () => openSequence(data.path)));
+    if (tagOf(data)) {
+      items.unshift(item("Open this folder", tagOf(data), data.path, () => openSequence(data.path), data.details));
+    }
     if (items.length === 0) items.push(el("li", { className: "browser__empty" }, "No sub-folders here."));
     $("#browse-list").replaceChildren(...items);
   });
@@ -3795,6 +4038,7 @@ function openSequence(path) {
 }
 
 $("#browse-root").addEventListener("change", (event) => browseTo(event.target.value));
+$("#browse-current").addEventListener("click", () => browseTo(""));
 $("#browse-open").addEventListener("click", () => setBrowserShown(true));
 $("#browse-close").addEventListener("click", () => setBrowserShown(false));
 browseTo("");
