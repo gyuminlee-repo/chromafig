@@ -1497,7 +1497,10 @@ function selectKind(kind) {
 
 /* Calibration of the peak chosen in the figure preview: standards, model comparison,
    fitted curve and sample concentrations. */
-const calib = { ticket: 0, timer: null, standards: [] };
+/* changing counts calibration changes in flight. A plain reload asked for meanwhile waits for
+   them (deferred), because the server handles requests on parallel threads and a reload could
+   read the state from before the change and then win over it on the newer ticket. */
+const calib = { ticket: 0, timer: null, standards: [], changing: 0, deferred: false };
 const MODEL_TEXT = { linear: "Linear", origin: "Linear through origin", power: "Power (log-log)" };
 
 function scheduleCalibration() {
@@ -1509,6 +1512,14 @@ async function loadCalibration(change) {
   const peak = app.view.peak;
   $("#calib").hidden = !peak;
   if (!peak) return;
+  if (!change && calib.changing) {
+    calib.deferred = true;
+    return;
+  }
+  if (change) {
+    clearTimeout(calib.timer);
+    calib.changing += 1;
+  }
   const ticket = ++calib.ticket;
   try {
     const data = change
@@ -1528,6 +1539,14 @@ async function loadCalibration(change) {
     $("#calib-figure").replaceChildren(svg);
   } catch (error) {
     if (ticket === calib.ticket) showError(error.message);
+  } finally {
+    if (change) {
+      calib.changing -= 1;
+      if (!calib.changing && calib.deferred) {
+        calib.deferred = false;
+        scheduleCalibration();
+      }
+    }
   }
 }
 

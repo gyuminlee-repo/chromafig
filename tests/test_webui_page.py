@@ -658,6 +658,43 @@ class PageTest(ServerCase):
             },
         )
 
+    def test_calibration_reload_waits_for_a_change_in_flight(self) -> None:
+        self.load()
+        for injection_id, conc in ((IDS[0], 10.0), (IDS[1], 12.0), (IDS[3], 9.0)):
+            for field, value in (("role", "standard"), ("concentration", conc)):
+                self.call(
+                    "POST",
+                    "/api/edit",
+                    {"injection_id": injection_id, "field": field, "value": value},
+                )
+        state = self.js(
+            """
+            render(await api("GET", "/api/injections"));
+            await loadCalibration();
+            const real = api;
+            const log = [];
+            let posting = false;
+            api = async (method, path, body) => {
+              if (path.startsWith("/api/calibration")) log.push(`${method}${posting ? " during POST" : ""}`);
+              if (method === "POST" && path === "/api/calibration") posting = true;
+              try { return await real(method, path, body); } finally { if (method === "POST") posting = false; }
+            };
+            try {
+              const change = loadCalibration({ use_in_fit: { injection_id: "%s", use: false } });
+              await loadCalibration();
+              await change;
+            } finally {
+              api = real;
+            }
+            const row = [...document.querySelectorAll("#calib-standards tbody tr")].find((tr) => tr.textContent.includes("left out of fit"));
+            return { log, leftOut: Boolean(row), deferredReload: calib.timer !== null };
+            """
+            % IDS[0]
+        )
+        self.assertEqual(state["log"], ["POST"])
+        self.assertTrue(state["leftOut"])
+        self.assertTrue(state["deferredReload"])
+
     def test_overlapping_windows_are_listed_under_the_peak_table(self) -> None:
         self.load()
         items = self.js(
