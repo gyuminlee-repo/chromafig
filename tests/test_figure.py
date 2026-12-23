@@ -346,6 +346,56 @@ class FigureTests(FigureCase):
         drawn = [to_hex(line.get_color()) for line in spectra.axes[0].lines]
         self.assertEqual(drawn, colors)
 
+    def test_view_signals_stack_labels_each_lane_at_its_baseline(self):
+        colors = ["#123456", "#abcdef", "#00aa00"]
+        fig = figure.view_signals(
+            self._signal_series(["a", "b", "c"]),
+            (2.0, 8.0),
+            mode="stack",
+            offset=5.0,
+            colors=colors,
+        )
+        ax = fig.axes[0]
+        self.assertIsNone(ax.get_legend())
+        labels = [t for t in ax.texts if t.get_text() in ("a", "b", "c")]
+        self.assertEqual([t.get_text() for t in labels], ["a", "b", "c"])
+        self.assertEqual([t.xy for t in labels], [(2.0, 0.0), (2.0, 5.0), (2.0, 10.0)])
+        self.assertEqual([to_hex(t.get_color()) for t in labels], colors)
+        self.assertFalse(any("mAU" in t.get_text() for t in ax.texts))
+        overlay = figure.view_signals(self._signal_series(["a", "b"]), (2.0, 8.0))
+        self.assertEqual(len(overlay.axes[0].texts), 0)
+        self.assertIsNotNone(overlay.axes[0].get_legend())
+
+    def test_view_signals_normalized_lanes_scale_to_the_window_with_scale_bars(self):
+        time = np.linspace(0.0, 10.0, 1001)
+        # A tall peak outside the window must not set the lane scale.
+        series = [
+            (
+                label,
+                time,
+                height * np.exp(-((time - 5.0) ** 2) / 0.1) + 900.0 * (time < 1.0),
+            )
+            for label, height in (("small", 8.0), ("large", 400.0))
+        ]
+        fig = figure.view_signals(
+            series, (3.0, 7.0), mode="stack", offset=99.0, normalize=True
+        )
+        ax = fig.axes[0]
+        for i, line in enumerate(ax.lines):
+            self.assertAlmostEqual(float(np.max(line.get_ydata())) - i * 1.25, 1.0)
+        self.assertEqual(list(ax.get_yticks()), [])
+        self.assertEqual(ax.get_ylabel(), "Normalized absorbance (each lane)")
+        bars = sorted(t.get_text() for t in ax.texts if t.get_text().endswith("mAU"))
+        self.assertEqual(bars, ["2 mAU", "200 mAU"])
+        segments = [seg for c in ax.collections for seg in c.get_segments()]
+        heights = sorted(round(float(seg[1][1] - seg[0][1]), 6) for seg in segments)
+        self.assertEqual(heights, [0.25, 0.5])
+
+    def test_nice_below_picks_one_two_or_five_times_a_power_of_ten(self):
+        cases = {4.0: 2.0, 0.37: 0.2, 200.0: 200.0, 7.5: 5.0, 1.0: 1.0, 0.0: 0.0}
+        for value, expected in cases.items():
+            self.assertAlmostEqual(figure._nice_below(value), expected, msg=value)
+
     def test_view_signals_repeated_labels_are_all_drawn(self):
         fig = figure.view_signals(self._signal_series(["x", "x"]), (0.0, 10.0))
         ax = fig.axes[0]
@@ -366,13 +416,14 @@ class FigureTests(FigureCase):
         self.assertEqual(raw.get_xlabel(), "Wavelength (nm)")
 
     def test_view_figures_text_does_not_overlap_with_nine_long_labels(self):
+        series = self._signal_series(_LONG_CONDITIONS)
         for fig in (
-            figure.view_signals(
-                self._signal_series(_LONG_CONDITIONS),
-                (3.0, 7.0),
-                mode="stack",
-                offset=2.0,
-            ),
+            figure.view_signals(series, (3.0, 7.0), mode="stack", offset=2.0),
+            figure.view_signals(series, (3.0, 7.0), mode="stack", normalize=True),
+        ):
+            self.assert_no_text_overlap(fig)
+        for fig in (
+            figure.view_signals(series, (3.0, 7.0)),
             figure.view_spectra(self._spectrum_series(_LONG_CONDITIONS)),
         ):
             self.assert_no_text_overlap(fig)

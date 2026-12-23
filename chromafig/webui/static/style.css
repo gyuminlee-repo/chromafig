@@ -82,6 +82,12 @@
   /* Fill opacity of the peak picked in the peak table, drawn in its trace colour. */
   --peak-pick-opacity: 0.25;
   --select-fill: rgba(15, 107, 98, 0.08);
+  /* Step 04 windows on the signal plot: defined peaks, and the From-To window not added yet. */
+  --definition-fill: rgba(27, 29, 31, 0.06);
+  --window-fill: rgba(15, 107, 98, 0.16);
+  /* Scale bar of a normalised stack lane, CSS pixels, and the opacity of the paper behind lane texts. */
+  --scale-bar-width: 2;
+  --lane-label-backdrop: 0.85;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -393,7 +399,24 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 /* Signal viewer */
 .signal__bar { align-items: end; }
 .signal__controls, .signal__actions { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-3); }
-.signal__plot { padding: var(--space-3) var(--space-4) var(--space-2); }
+/* No text selection from plot clicks: a double-click reset would otherwise select the step text. */
+.signal__plot { padding: var(--space-3) var(--space-4) var(--space-2); user-select: none; -webkit-user-select: none; }
+.signal__plot:focus { outline: none; }
+.signal__plot:focus-visible { box-shadow: var(--focus-ring); }
+.signal__plot[data-tool="window"] .u-over { cursor: col-resize; }
+.signal__plot[data-tool="spectrum"] .u-over { cursor: copy; }
+.signal__toggle { align-self: center; }
+.signal__readout {
+  margin: 0;
+  padding: var(--space-2) var(--space-4) var(--space-1);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--color-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.signal__key-toggle { margin: var(--space-1) var(--space-4) 0; font-size: var(--text-xs); }
 .signal__common {
   margin: 0;
   padding: var(--space-3) var(--space-4) 0;
@@ -412,6 +435,18 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
   line-height: 1.5;
 }
 .signal__headers:empty { display: none; }
+/* One line of chips; the rest fades out and "Show all N traces" opens the full key. */
+.signal__headers--collapsed {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  mask-image: linear-gradient(to right, black calc(100% - var(--space-7)), transparent);
+}
+.signal__chip--clash {
+  padding: 0 var(--space-1);
+  background: var(--color-warn-soft);
+  box-shadow: inset 0 0 0 var(--border-hair) var(--color-warn);
+  border-radius: var(--radius-sm);
+}
 .signal__chip { display: inline-flex; align-items: center; gap: var(--space-1, 0.25rem); white-space: nowrap; }
 .signal__swatch {
   flex: none;

@@ -1484,9 +1484,21 @@ async function postWithOverwrite(url, body) {
 // Signal viewer ------------------------------------------------------------
 
 const PLOT_CLICK_SLOP_PX = 4;
+// A box zoom whose height (or width) stays under this zooms the other axis only, so a nearly
+// horizontal drag zooms time and leaves the y axis alone.
+const PLOT_UNI_PX = 24;
 const DBLCLICK_WINDOW_MS = 250;
 const WHEEL_ZOOM_IN = 0.8;
+// The arrow keys pan by this fraction of the time window.
+const PAN_KEY_FRACTION = 0.1;
+const ZOOM_STACK_CAP = 20;
 const DEFAULT_OFFSET_FRACTION = 0.1;
+// Normalised lanes are one unit high; the pitch adds a quarter lane of gap between them.
+const LANE_PITCH = 1.25;
+// Above this many overlaid traces the colours stop telling traces apart; Stack reads better.
+const CROWDED_TRACES = 12;
+// CIELAB distance under which two trace colours count as the same to the eye.
+const CLOSE_COLOR_DELTA_E = 12;
 // Auto y range padding as a fraction of the data span; the top keeps room for RT labels.
 const Y_PAD_BELOW = 0.05;
 const Y_PAD_ABOVE = 0.25;
@@ -1526,9 +1538,20 @@ const sig = {
   rtLabels: "focused",
   // Peak row clicked in the peak table, {id, index}: shaded and always labelled while listed.
   picked: null,
-  // Default colour per injection, fixed the first time it is drawn so adding or removing other
-  // traces never recolours it. A colour the user picks is kept in the table edits instead.
-  autoColor: new Map(),
+  // What a drag or click on the plot does: "zoom" (box zoom; Alt+click adds a spectrum),
+  // "window" (a time drag fills From and To of step 04) or "spectrum" (a click adds a spectrum).
+  tool: "zoom",
+  // y range kept through wheel zoom, pan and redraws after a box zoom that set y; null follows the data.
+  yLock: null,
+  // Earlier views, newest last, for Previous zoom: {x: [min, max], y: yLock}.
+  zoomStack: [],
+  // Stack only: each lane scaled to its own maximum in view, with a scale bar.
+  normalizeLanes: false,
+  // Trace key shows every chip, or one line with a count.
+  keyExpanded: false,
+  // Per shown trace, how it is drawn: value * scale + lift (laneTransforms).
+  lanes: [],
+  refreshingLanes: false,
 };
 
 function cssVar(name) {
@@ -1591,16 +1614,40 @@ function paletteColor(n) {
   return EXTRA_COLORS[n - TRACE_PALETTE.length];
 }
 
+/* Default colour of a trace: its position among the shown traces in injection order, so the same
+   set of traces always gets the same colours whatever was viewed before, and up to ten traces use
+   the palette. A colour the user picks is kept in the table edits and wins. */
 function colorOf(id) {
   const chosen = rowOf(id)?.color;
   if (chosen) return chosen;
-  if (!sig.autoColor.has(id)) sig.autoColor.set(id, paletteColor(sig.autoColor.size));
-  return sig.autoColor.get(id);
+  const shown = new Set(shownIds());
+  const order = (app.snap?.injections ?? []).map((row) => row.injection_id).filter((k) => shown.has(k));
+  return paletteColor(Math.max(0, order.indexOf(id)));
 }
 
+function colorDistance(a, b) {
+  const [p, q] = [hexLab(a), hexLab(b)];
+  return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+}
+
+/* Shown traces whose picked colour is hard to tell from another shown trace: id -> the other ids. */
+function colorClashes() {
+  const clashes = new Map();
+  const add = (a, b) => clashes.set(a, [...(clashes.get(a) ?? []), b]);
+  sig.series.forEach((a, i) => {
+    for (const b of sig.series.slice(i + 1)) {
+      if (!rowOf(a.id)?.color && !rowOf(b.id)?.color) continue;
+      if (colorDistance(colorOf(a.id), colorOf(b.id)) >= CLOSE_COLOR_DELTA_E) continue;
+      add(a.id, b.id);
+      add(b.id, a.id);
+    }
+  });
+  return clashes;
+}
+
+/* Reset colours clears only the colours the user picked; untouched traces keep theirs. */
 async function resetColors() {
   const chosen = app.snap.injections.filter((row) => row.color).map((row) => row.injection_id);
-  sig.autoColor = new Map();
   await run(async () => {
     let snap = null;
     for (const id of chosen) snap = await api("POST", "/api/edit", { injection_id: id, field: "color", value: null });
@@ -1648,8 +1695,9 @@ function resetSignal(snap) {
   sig.center = snap.dad_default.center;
   sig.bw = snap.dad_default.bandwidth;
   sig.spectra = [];
-  sig.autoColor = new Map();
   sig.picked = null;
+  sig.yLock = null;
+  sig.zoomStack = [];
   $("#sig-source").value = "aia";
   $("#sig-center").value = sig.center ?? "";
   $("#sig-bw").value = sig.bw ?? "";
@@ -1714,7 +1762,8 @@ function updateSourceControls() {
   $("#sig-center").disabled = sig.source !== "dad";
   $("#sig-bw").disabled = sig.source !== "dad";
   $("#sig-rt-labels").disabled = sig.source !== "aia";
-  $("#sig-offset").disabled = sig.layout !== "stack";
+  $("#sig-normalize").disabled = sig.layout !== "stack";
+  $("#sig-offset").disabled = sig.layout !== "stack" || sig.normalizeLanes;
 }
 
 function setOverlay(id, on) {
@@ -1833,8 +1882,36 @@ function axis(label) {
   };
 }
 
-function stackOffsets() {
-  return sig.series.map((_, i) => (sig.layout === "stack" ? i * sig.offset : 0));
+/* How each shown trace is drawn: value * scale + lift. Overlay draws the recorded mAU. Stack lifts
+   trace i by i * Offset, or with Normalize lanes scales each trace to its largest |mAU| inside the
+   time window and lifts it by i lanes; top keeps that maximum for the lane's scale bar. */
+function laneTransforms(window) {
+  const lanesScaled = sig.layout === "stack" && sig.normalizeLanes;
+  return sig.series.map((s, i) => {
+    if (sig.layout !== "stack") return { lift: 0, scale: 1, top: null };
+    if (!lanesScaled) return { lift: i * sig.offset, scale: 1, top: null };
+    const [lo, hi] = window ?? [-Infinity, Infinity];
+    let top = 0;
+    s.t.forEach((t, k) => {
+      const v = s.y[k];
+      if (t >= lo && t <= hi && v !== null && Math.abs(v) > top) top = Math.abs(v);
+    });
+    return { lift: i * LANE_PITCH, scale: top > 0 ? 1 / top : 1, top };
+  });
+}
+
+function laneData() {
+  return uPlot.join(
+    sig.series.map((s, i) => {
+      const { lift, scale } = sig.lanes[i];
+      return [s.t, lift === 0 && scale === 1 ? s.y : s.y.map((v) => (v === null ? null : v * scale + lift))];
+    }),
+  );
+}
+
+function traceName(s) {
+  const number = s.id.match(/^\d+/)?.[0];
+  return number ? `${number} ${s.label}` : s.label;
 }
 
 /* Colour key above the plot. The ChemStation header "DAD1 A, Sig=280,4 Ref=off (seq\\001-....D)"
@@ -1854,9 +1931,12 @@ function renderTraceKey() {
   const common = [shared("signal"), shared("folder")].filter(Boolean).join("  ·  ");
   $("#sig-common").textContent = common;
   $("#sig-common").hidden = !common;
+  const clashes = colorClashes();
+  const named = new Map(sig.series.map((s) => [s.id, traceName(s)]));
   $("#sig-headers").replaceChildren(
     ...sig.series.map((s) => {
       const color = colorOf(s.id);
+      const others = clashes.get(s.id);
       const swatch = el("input", {
         type: "color",
         className: "signal__swatch",
@@ -1865,12 +1945,79 @@ function renderTraceKey() {
         "aria-label": `Colour of ${s.label}`,
         onchange: (event) => sendEdit(s.id, "color", event.target.value),
       });
-      const number = s.id.match(/^\d+/)?.[0];
-      const chip = el("li", { className: "signal__chip", title: s.header ?? s.label }, swatch, number ? `${number} ${s.label}` : s.label);
+      const header = s.header ?? s.label;
+      const chip = el(
+        "li",
+        {
+          className: others ? "signal__chip signal__chip--clash" : "signal__chip",
+          title: others ? `${header}\nNearly the same colour as ${others.map((k) => named.get(k)).join(", ")}` : header,
+        },
+        swatch,
+        traceName(s),
+      );
       chip.style.color = color;
       return chip;
     }),
   );
+  syncKeyToggle();
+  const pairs = [];
+  for (const [a, others] of clashes) {
+    for (const b of others) if (a < b) pairs.push(`${named.get(a)} and ${named.get(b)}`);
+  }
+  const notes = [];
+  if (pairs.length) notes.push(`${pairs.join("; ")}: nearly the same colour; pick another colour for one of them.`);
+  if (sig.layout === "overlay" && sig.series.length > CROWDED_TRACES) {
+    notes.push(`${sig.series.length} traces overlaid; above ${CROWDED_TRACES}, Stack or fewer traces read better.`);
+  }
+  $("#sig-color-note").textContent = notes.join(" ");
+  $("#sig-color-note").hidden = notes.length === 0;
+}
+
+/* The trace key sits on one line with a "Show all N traces" button when its chips do not fit. */
+function syncKeyToggle() {
+  const list = $("#sig-headers");
+  list.classList.toggle("signal__headers--collapsed", !sig.keyExpanded);
+  const overflows = list.scrollWidth > list.clientWidth + 1 || list.scrollHeight > list.clientHeight + 1;
+  const toggle = $("#sig-key-toggle");
+  toggle.hidden = sig.series.length === 0 || !(sig.keyExpanded || overflows);
+  toggle.textContent = sig.keyExpanded ? "Show one line" : `Show all ${sig.series.length} traces`;
+  toggle.setAttribute("aria-expanded", String(sig.keyExpanded));
+}
+
+const READOUT_IDLE = "Hover the plot to read the time and the signal of the listed trace and of the trace nearest the pointer.";
+
+/* One readout line instead of uPlot's legend: time, the trace listed in the peak table and the trace
+   nearest the pointer, in recorded mAU (the stack lift and lane scale are taken back out). */
+function renderReadout(u) {
+  const box = $("#sig-readout");
+  const { left, top } = u.cursor;
+  if (left === undefined || left < 0) {
+    box.textContent = READOUT_IDLE;
+    return;
+  }
+  const t = u.posToVal(left, "x");
+  const valueOf = (s) => nearestValue(s.t, s.y, t);
+  const text = (s) => {
+    const v = valueOf(s);
+    return `${traceName(s)}: ${v === null ? "--" : `${v.toFixed(2)} mAU`}`;
+  };
+  const parts = [`${t.toFixed(3)} min`];
+  const listed = sig.series.find((s) => s.id === tableId());
+  if (listed) parts.push(text(listed));
+  let near = null;
+  let gap = Infinity;
+  sig.series.forEach((s, i) => {
+    const v = valueOf(s);
+    if (v === null) return;
+    const { lift, scale } = sig.lanes[i];
+    const d = Math.abs(u.valToPos(v * scale + lift, "y") - top);
+    if (d < gap) {
+      gap = d;
+      near = s;
+    }
+  });
+  if (near && near !== listed) parts.push(`nearest ${text(near)}`);
+  box.textContent = parts.join("  ·  ");
 }
 
 function drawSignal() {
@@ -1882,19 +2029,23 @@ function drawSignal() {
   const empty = sig.series.length === 0;
   holder.hidden = empty;
   $("#sig-empty").hidden = !empty;
-  $("#sig-save").disabled = empty;
+  const lanesScaled = sig.layout === "stack" && sig.normalizeLanes;
+  const save = $("#sig-save");
+  save.disabled = empty || lanesScaled;
+  save.title = lanesScaled ? "Saved views keep the lanes in mAU; turn off Normalize lanes to save this view." : "";
   $("#sig-reset").disabled = empty;
+  $("#sig-readout").hidden = empty;
+  $("#sig-readout").textContent = READOUT_IDLE;
+  holder.dataset.tool = sig.tool;
   renderTraceKey();
+  syncZoomControls();
   if (empty) return;
 
-  const offsets = stackOffsets();
-  const data = uPlot.join(
-    sig.series.map((s, i) => [s.t, offsets[i] ? s.y.map((v) => (v === null ? null : v + offsets[i])) : s.y]),
-  );
+  sig.lanes = laneTransforms(keep);
   const dim = sig.focus !== null && sig.series.length > 1;
   const series = [
-    { label: "Time (min)", value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(3)) },
-    ...sig.series.map((s, i) => {
+    { label: "Time (min)" },
+    ...sig.series.map((s) => {
       const focused = s.id === sig.focus;
       return {
         label: s.label,
@@ -1903,27 +2054,39 @@ function drawSignal() {
         alpha: dim && !focused ? cssNumber("--trace-dim-opacity") : 1,
         spanGaps: true,
         points: { show: false },
-        // Legend values are the recorded mAU; the stack offset is taken back out.
-        value: (u, v) => (v === null || v === undefined ? "--" : (v - offsets[i]).toFixed(2)),
       };
     }),
   ];
-  const yLabel = sig.source === "dad" ? `mAU at ${sig.center} nm, bw ${sig.bw} nm` : "mAU";
+  const yAxis = axis(
+    lanesScaled
+      ? "Each lane scaled to its maximum in view"
+      : sig.source === "dad"
+        ? `mAU at ${sig.center} nm, bw ${sig.bw} nm`
+        : "mAU",
+  );
+  // Normalised lanes have no common mAU scale; each lane carries its own scale bar instead.
+  if (lanesScaled) yAxis.values = (u, splits) => splits.map(() => "");
   sig.plot = new uPlot(
     {
       width: contentWidth(holder),
       height: remPx("--height-plot"),
       series,
-      scales: { x: { time: false }, y: { range: paddedRange } },
-      axes: [axis("Time (min)"), axis(yLabel)],
-      cursor: { drag: { x: true, y: true, dist: PLOT_CLICK_SLOP_PX } },
-      legend: { live: true },
+      scales: { x: { time: false }, y: { range: yRange } },
+      axes: [axis("Time (min)"), yAxis],
+      // The page applies the zoom itself (onPlotSelect); the Peak window tool drags time only.
+      cursor: {
+        drag: { x: true, y: sig.tool === "zoom", uni: PLOT_UNI_PX, dist: PLOT_CLICK_SLOP_PX, setScale: false },
+      },
+      // Cursor values go to the readout line above the plot; the chips are the key.
+      legend: { show: false },
       hooks: {
-        draw: [drawPeakMarks],
-        setScale: [(u, key) => key === "x" && (sig.zoomed = !isFullX(u))],
+        draw: [drawPlotMarks],
+        setSelect: [onPlotSelect],
+        setCursor: [renderReadout],
+        setScale: [onPlotScale],
       },
     },
-    data,
+    laneData(),
     holder,
   );
   bindPlotGestures(sig.plot);
@@ -1935,6 +2098,89 @@ function paddedRange(u, min, max) {
   return [min - span * Y_PAD_BELOW, max + span * Y_PAD_ABOVE];
 }
 
+/* A y range set by a box zoom stays through wheel zoom, pan and redraws until Reset zoom. */
+function yRange(u, min, max) {
+  return sig.yLock ? [...sig.yLock] : paddedRange(u, min, max);
+}
+
+/* With Normalize lanes the lane scales follow the time window, so the data is rebuilt after a
+   change of x; the rebuild stops once the scales no longer change. */
+function onPlotScale(u, key) {
+  if (key !== "x") return;
+  sig.zoomed = !isFullX(u);
+  if (!(sig.layout === "stack" && sig.normalizeLanes) || sig.refreshingLanes) return;
+  sig.refreshingLanes = true;
+  queueMicrotask(() => {
+    sig.refreshingLanes = false;
+    if (sig.plot !== u) return;
+    const window = [u.scales.x.min, u.scales.x.max];
+    const next = laneTransforms(window);
+    if (next.every((lane, i) => lane.scale === sig.lanes[i]?.scale)) return;
+    sig.lanes = next;
+    u.setData(laneData(), false);
+    u.setScale("x", { min: window[0], max: window[1] });
+  });
+}
+
+/* End of a drag; uPlot leaves the scales to the page. With the Peak window tool the time span goes
+   into From and To. Otherwise the box zooms: a nearly horizontal drag zooms time only and a nearly
+   vertical one y only (PLOT_UNI_PX); a box that sets y locks it. */
+function onPlotSelect(u) {
+  const { left, top, width, height } = u.select;
+  if (width === 0 && height === 0) return;
+  u.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false);
+  if (sig.tool === "window") {
+    if (width > 0) fillPeakWindow(u.posToVal(left, "x"), u.posToVal(left + width, "x"), "nearest");
+    return;
+  }
+  // uPlot clears its drag direction flags before this hook; a one-axis drag spans the other axis.
+  const full = { width: u.bbox.width / uPlot.pxRatio, height: u.bbox.height / uPlot.pxRatio };
+  const zoomX = width < full.width - 1;
+  const zoomY = height < full.height - 1;
+  pushZoom(u);
+  if (zoomY) sig.yLock = [u.posToVal(top + height, "y"), u.posToVal(top, "y")];
+  u.batch(() => {
+    if (zoomX) u.setScale("x", { min: u.posToVal(left, "x"), max: u.posToVal(left + width, "x") });
+    if (zoomY) u.setScale("y", { min: sig.yLock[0], max: sig.yLock[1] });
+  });
+}
+
+function pushZoom(u) {
+  sig.zoomStack = [...sig.zoomStack, { x: [u.scales.x.min, u.scales.x.max], y: sig.yLock }].slice(-ZOOM_STACK_CAP);
+  syncZoomControls();
+}
+
+function previousZoom() {
+  const u = sig.plot;
+  const last = sig.zoomStack.at(-1);
+  if (!u || !last) return;
+  sig.zoomStack = sig.zoomStack.slice(0, -1);
+  sig.yLock = last.y;
+  u.batch(() => {
+    u.setScale("x", { min: last.x[0], max: last.x[1] });
+    if (last.y) u.setScale("y", { min: last.y[0], max: last.y[1] });
+  });
+  syncZoomControls();
+}
+
+function syncZoomControls() {
+  $("#sig-zoom-back").disabled = sig.series.length === 0 || sig.zoomStack.length === 0;
+}
+
+/* A change of layout, offset, lanes or source changes the y units, so a locked y range is let go. */
+function dropYZoom() {
+  sig.yLock = null;
+  sig.zoomStack = sig.zoomStack.map((entry) => ({ ...entry, y: null }));
+}
+
+/* Move the time window to start at lo, keeping its width and staying inside the run. */
+function panTo(u, lo) {
+  const xs = u.data[0];
+  const span = u.scales.x.max - u.scales.x.min;
+  const min = Math.max(xs[0], Math.min(lo, xs[xs.length - 1] - span));
+  u.setScale("x", { min, max: min + span });
+}
+
 function isFullX(u) {
   const xs = u.data[0];
   const span = xs[xs.length - 1] - xs[0];
@@ -1942,31 +2188,41 @@ function isFullX(u) {
   return u.scales.x.min <= xs[0] + tolerance && u.scales.x.max >= xs[xs.length - 1] - tolerance;
 }
 
+/* Reset zoom and double-click: the whole run on x, y back to following the data, no history. */
 function resetZoom() {
   const u = sig.plot;
   if (!u) return;
+  sig.yLock = null;
+  sig.zoomStack = [];
+  syncZoomControls();
   const xs = u.data[0];
   u.setScale("x", { min: xs[0], max: xs[xs.length - 1] });
 }
 
-/* Wheel zooms time around the cursor; a click that did not move becomes a
-   spectrum request unless a second click turns it into a double-click reset. */
+/* Wheel zooms time around the cursor and keeps a locked y range. A click that did not move adds
+   the focused injection's spectrum with Alt held or with the Spectrum tool, unless a second click
+   turns it into a double-click reset. Pan and the keys are bound once on the holder
+   (bindPlotHolder), ahead of uPlot. */
 function bindPlotGestures(u) {
   const over = u.over;
   let down = null;
   over.addEventListener("mousedown", (event) => {
-    down = { x: event.clientX, y: event.clientY };
+    down = { x: event.clientX, y: event.clientY, alt: event.altKey };
   });
   over.addEventListener("mouseup", (event) => {
     if (!down) return;
     const moved = Math.hypot(event.clientX - down.x, event.clientY - down.y);
+    const alt = down.alt || event.altKey;
     down = null;
-    if (moved >= PLOT_CLICK_SLOP_PX) return;
+    if (moved >= PLOT_CLICK_SLOP_PX || !(alt || sig.tool === "spectrum")) return;
     const t = u.posToVal(event.clientX - over.getBoundingClientRect().left, "x");
     clearTimeout(sig.clickTimer);
     sig.clickTimer = setTimeout(() => addSpectrumAt(t), DBLCLICK_WINDOW_MS);
   });
-  over.addEventListener("dblclick", () => clearTimeout(sig.clickTimer));
+  over.addEventListener("dblclick", () => {
+    clearTimeout(sig.clickTimer);
+    resetZoom();
+  });
   over.addEventListener(
     "wheel",
     (event) => {
@@ -1983,6 +2239,164 @@ function bindPlotGestures(u) {
   );
 }
 
+/* Pan: Shift+drag or a middle-button drag moves the view (y too while it is locked). It runs in the
+   capture phase so uPlot never starts a zoom box. A press gives the plot keyboard focus:
+   Left and Right pan by PAN_KEY_FRACTION of the window, Backspace steps back one zoom. */
+function bindPlotHolder(holder) {
+  holder.addEventListener(
+    "mousedown",
+    (event) => {
+      holder.focus({ preventScroll: true });
+      const u = sig.plot;
+      if (!u || !(event.button === 1 || (event.button === 0 && event.shiftKey))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const start = { x: event.clientX, y: event.clientY, xs: [u.scales.x.min, u.scales.x.max], lock: sig.yLock };
+      const box = u.over.getBoundingClientRect();
+      const move = (e) => {
+        if (start.lock) {
+          const dv = ((e.clientY - start.y) / box.height) * (start.lock[1] - start.lock[0]);
+          sig.yLock = [start.lock[0] + dv, start.lock[1] + dv];
+          u.setScale("y", { min: sig.yLock[0], max: sig.yLock[1] });
+        }
+        panTo(u, start.xs[0] - ((e.clientX - start.x) / box.width) * (start.xs[1] - start.xs[0]));
+      };
+      const up = () => {
+        window.removeEventListener("mousemove", move);
+        window.removeEventListener("mouseup", up);
+      };
+      window.addEventListener("mousemove", move);
+      window.addEventListener("mouseup", up);
+    },
+    true,
+  );
+  holder.addEventListener("keydown", (event) => {
+    const u = sig.plot;
+    if (!u) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      const step = (u.scales.x.max - u.scales.x.min) * PAN_KEY_FRACTION;
+      panTo(u, u.scales.x.min + (event.key === "ArrowLeft" ? -step : step));
+    } else if (event.key === "Backspace") {
+      event.preventDefault();
+      previousZoom();
+    }
+  });
+}
+
+function drawPlotMarks(u) {
+  drawWindowBands(u);
+  drawPeakMarks(u);
+  drawSpectrumMarks(u);
+  drawLanes(u);
+}
+
+/* From and To of step 04 as typed or dragged but not added yet; null while either is missing. */
+function pendingWindow() {
+  const lo = parseFloat($("#peak-lo").value);
+  const hi = parseFloat($("#peak-hi").value);
+  return Number.isFinite(lo) && Number.isFinite(hi) && hi > lo ? { lo, hi } : null;
+}
+
+/* Step 04 windows on the time axis: each defined peak as a faint band with its name at the top,
+   and the pending From-To window as an accent band. */
+function drawWindowBands(u) {
+  const bands = (app.snap?.definitions ?? []).map((d) => ({
+    ...d,
+    fill: cssVar("--definition-fill"),
+    ink: cssVar("--color-ink-muted"),
+  }));
+  const pending = pendingWindow();
+  if (pending) bands.push({ ...pending, name: "New peak", fill: cssVar("--window-fill"), ink: cssVar("--color-accent") });
+  if (bands.length === 0) return;
+  const { ctx } = u;
+  const { top, height } = u.bbox;
+  const pad = remPx("--space-1") * uPlot.pxRatio;
+  withPlotClip(u, () => {
+    ctx.textBaseline = "top";
+    for (const band of bands) {
+      const x0 = u.valToPos(band.lo, "x", true);
+      const x1 = u.valToPos(band.hi, "x", true);
+      ctx.fillStyle = band.fill;
+      ctx.fillRect(x0, top, x1 - x0, height);
+      ctx.fillStyle = band.ink;
+      ctx.fillText(band.name, x0 + pad, top + pad);
+    }
+  });
+}
+
+/* A dashed line at the time of each spectrum taken from a shown trace, in the colour of its
+   entry in the spectra list. */
+function drawSpectrumMarks(u) {
+  const shown = new Set(sig.series.map((s) => s.id));
+  const marks = sig.spectra.map((s, i) => ({ t: s.t, id: s.id, color: paletteColor(i) })).filter((s) => shown.has(s.id));
+  if (marks.length === 0) return;
+  const { ctx } = u;
+  const { top, height } = u.bbox;
+  const dash = remPx("--space-1") * uPlot.pxRatio;
+  withPlotClip(u, () => {
+    ctx.setLineDash([dash, dash]);
+    for (const mark of marks) {
+      const x = u.valToPos(mark.t, "x", true);
+      ctx.strokeStyle = mark.color;
+      ctx.beginPath();
+      ctx.moveTo(x, top);
+      ctx.lineTo(x, top + height);
+      ctx.stroke();
+    }
+  });
+}
+
+/* Largest 1, 2 or 5 times a power of ten that is not above value. */
+function niceBelow(value) {
+  if (!(value > 0)) return 0;
+  const base = 10 ** Math.floor(Math.log10(value));
+  return [5, 2, 1].map((m) => m * base).find((v) => v <= value * (1 + 1e-9));
+}
+
+/* Stack: the trace name above the left end of each lane baseline. With Normalize lanes a scale bar
+   at the right end of each lane reads in that lane's mAU. Both texts sit on a paper backdrop,
+   because a normalised trace can run through its own label. */
+function drawLanes(u) {
+  if (sig.layout !== "stack") return;
+  const { ctx } = u;
+  const { left, width } = u.bbox;
+  const pad = remPx("--space-1") * uPlot.pxRatio;
+  const textHeight = remPx("--text-xs") * uPlot.pxRatio;
+  const label = (text, x, y, align, color) => {
+    const w = ctx.measureText(text).width;
+    const x0 = align === "left" ? x : x - w;
+    ctx.save();
+    ctx.globalAlpha = cssNumber("--lane-label-backdrop");
+    ctx.fillStyle = cssVar("--color-surface");
+    ctx.fillRect(x0 - pad / 2, y - textHeight / 2 - pad / 2, w + pad, textHeight + pad);
+    ctx.restore();
+    ctx.textAlign = align;
+    ctx.fillStyle = color;
+    ctx.fillText(text, x, y);
+  };
+  withPlotClip(u, () => {
+    ctx.textBaseline = "middle";
+    sig.series.forEach((s, i) => {
+      const { lift, scale, top } = sig.lanes[i];
+      const base = u.valToPos(lift, "y", true);
+      const color = colorOf(s.id);
+      label(traceName(s), left + pad, base - pad - textHeight / 2, "left", color);
+      if (!top) return;
+      const bar = niceBelow(top / 2);
+      const x = left + width - pad;
+      const end = u.valToPos(lift + bar * scale, "y", true);
+      ctx.lineWidth = cssNumber("--scale-bar-width") * uPlot.pxRatio;
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(x, base);
+      ctx.lineTo(x, end);
+      ctx.stroke();
+      label(`${Number(bar.toPrecision(3))} mAU`, x - pad, (base + end) / 2, "right", color);
+    });
+  });
+}
+
 function baselineAt(p, t) {
   const { baseline_start_time: t0, baseline_start_value: v0, baseline_stop_time: t1, baseline_stop_value: v1 } = p;
   if ([t0, v0, t1, v1].some((v) => v === null) || t1 <= t0) return null;
@@ -1996,14 +2410,13 @@ function baselineAt(p, t) {
    zooming in brings it back. The peak picked in the peak table is shaded and labelled first. */
 function drawPeakMarks(u) {
   if (sig.source !== "aia") return;
-  const offsets = stackOffsets();
   const listed = tableId();
   const picked = sig.picked?.id === listed ? sig.picked : null;
   const traces = sig.series
     .map((trace, index) => ({
       trace,
       peaks: sig.peakCache.get(trace.id)?.peaks,
-      lift: offsets[index],
+      lane: sig.lanes[index],
       color: colorOf(trace.id),
     }))
     .filter((entry) => entry.peaks);
@@ -2040,14 +2453,14 @@ function withPlotClip(u, draw) {
   ctx.restore();
 }
 
-function drawTraceMarks(u, { trace, peaks, lift, color }, picked) {
+function drawTraceMarks(u, { trace, peaks, lane, color }, picked) {
   const x = (v) => u.valToPos(v, "x", true);
-  const y = (v) => u.valToPos(v + lift, "y", true);
+  const y = (v) => u.valToPos(v * lane.scale + lane.lift, "y", true);
   const { ctx } = u;
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
   for (const p of peaks) {
-    if (picked && trace.id === picked.id && p.index === picked.index) shadePeak(u, trace, p, lift);
+    if (picked && trace.id === picked.id && p.index === picked.index) shadePeak(u, trace, p, lane);
     if (baselineAt(p, p.rt) === null) continue;
     ctx.beginPath();
     ctx.moveTo(x(p.baseline_start_time), y(p.baseline_start_value));
@@ -2065,12 +2478,12 @@ function drawTraceMarks(u, { trace, peaks, lift, color }, picked) {
 
 /* Fill between the signal and the ChemStation baseline across the peak (peakBounds), as the
    integrated area is drawn in ChemStation. Without a baseline the fill closes along the chord. */
-function shadePeak(u, trace, p, lift) {
+function shadePeak(u, trace, p, lane) {
   const bounds = peakBounds(p);
   if (!bounds) return;
   const [lo, hi] = bounds;
   const x = (v) => u.valToPos(v, "x", true);
-  const y = (v) => u.valToPos(v + lift, "y", true);
+  const y = (v) => u.valToPos(v * lane.scale + lane.lift, "y", true);
   const { ctx } = u;
   ctx.save();
   ctx.globalAlpha = cssNumber("--peak-pick-opacity");
@@ -2092,13 +2505,13 @@ function shadePeak(u, trace, p, lift) {
   ctx.restore();
 }
 
-function drawRtLabel(u, { trace, lift, color }, p, placed) {
+function drawRtLabel(u, { trace, lane, color }, p, placed) {
   const apex = nearestValue(trace.t, trace.y, p.rt);
   if (apex === null) return;
   const { ctx } = u;
   const text = p.rt.toFixed(3);
   const anchorX = u.valToPos(p.rt, "x", true);
-  const anchorY = u.valToPos(apex + lift, "y", true) - remPx("--space-1") * uPlot.pxRatio;
+  const anchorY = u.valToPos(apex * lane.scale + lane.lift, "y", true) - remPx("--space-1") * uPlot.pxRatio;
   const thickness = remPx("--text-xs") * uPlot.pxRatio;
   // The label is rotated to read upwards, so it covers its text width above the anchor.
   const box = {
@@ -2236,6 +2649,8 @@ function zoomToPeak(id, p) {
   const u = sig.plot;
   const bounds = peakBounds(p);
   if (u && bounds) {
+    pushZoom(u);
+    sig.yLock = null;
     const xs = u.data[0];
     const span = bounds[1] - bounds[0];
     u.setScale("x", { min: Math.max(xs[0], bounds[0] - span), max: Math.min(xs[xs.length - 1], bounds[1] + span) });
@@ -2244,16 +2659,23 @@ function zoomToPeak(id, p) {
   renderPeaks();
 }
 
-/* "Use as peak": From and To take the peak span widened to whole 0.01 min (the precision the
-   definitions table shows), and the cursor goes to Name so the definition only needs a name. */
-function usePeakWindow(p) {
-  const [lo, hi] = peakBounds(p);
+/* From and To take the window widened to whole 0.01 min (the precision the definitions table
+   shows), the plot shows it as the pending band, and the cursor goes to Name so the definition only
+   needs a name. block is how far Name scrolls into view. */
+function fillPeakWindow(lo, hi, block) {
   $("#peak-lo").value = (Math.floor(lo * 100 + 1e-6) / 100).toFixed(2);
   $("#peak-hi").value = (Math.ceil(hi * 100 - 1e-6) / 100).toFixed(2);
+  sig.plot?.redraw(false);
   const name = $("#peak-name");
-  name.scrollIntoView({ block: "center", behavior: "smooth" });
+  name.scrollIntoView({ block, behavior: "smooth" });
   name.focus({ preventScroll: true });
   name.select();
+}
+
+/* "Use as peak": the peak span (peakBounds) becomes the pending window. */
+function usePeakWindow(p) {
+  const [lo, hi] = peakBounds(p);
+  fillPeakWindow(lo, hi, "center");
 }
 
 async function fetchSpectrum(id, t) {
@@ -2311,6 +2733,8 @@ function normalized(values) {
 }
 
 function renderSpectra() {
+  // The chromatogram marks the time of each spectrum.
+  sig.plot?.redraw(false);
   const list = $("#spec-list");
   list.replaceChildren(
     ...sig.spectra.map((s, i) => {
@@ -2416,7 +2840,18 @@ for (const button of document.querySelectorAll("[data-layout]")) {
     for (const other of document.querySelectorAll("[data-layout]")) {
       other.setAttribute("aria-pressed", String(other === button));
     }
+    dropYZoom();
     renderSignal();
+  });
+}
+
+for (const button of document.querySelectorAll("[data-tool]")) {
+  button.addEventListener("click", () => {
+    sig.tool = button.dataset.tool;
+    for (const other of document.querySelectorAll("[data-tool]")) {
+      other.setAttribute("aria-pressed", String(other === button));
+    }
+    drawSignal();
   });
 }
 
@@ -2425,11 +2860,20 @@ $("#sig-offset").addEventListener("input", (event) => {
   if (!Number.isFinite(value) || value < 0) return;
   sig.offset = value;
   sig.offsetEdited = true;
+  dropYZoom();
+  drawSignal();
+});
+
+$("#sig-normalize").addEventListener("change", (event) => {
+  sig.normalizeLanes = event.target.checked;
+  dropYZoom();
+  updateSourceControls();
   drawSignal();
 });
 
 $("#sig-source").addEventListener("change", (event) => {
   sig.source = event.target.value;
+  dropYZoom();
   renderSignal();
 });
 
@@ -2450,6 +2894,15 @@ for (const [selector, field] of [
 }
 
 $("#sig-reset").addEventListener("click", resetZoom);
+$("#sig-zoom-back").addEventListener("click", previousZoom);
+$("#sig-key-toggle").addEventListener("click", () => {
+  sig.keyExpanded = !sig.keyExpanded;
+  syncKeyToggle();
+});
+bindPlotHolder($("#sig-plot"));
+for (const selector of ["#peak-lo", "#peak-hi"]) {
+  $(selector).addEventListener("input", () => sig.plot?.redraw(false));
+}
 $("#sig-colors-reset").addEventListener("click", resetColors);
 $("#sig-peaks-target").addEventListener("change", (event) => {
   sig.tableId = event.target.value;
@@ -2495,6 +2948,7 @@ new ResizeObserver(() => {
     plotWidths.set(holder, width);
     plot.setSize({ width, height: remPx(height) });
   }
+  syncKeyToggle();
 }).observe($("#step-signal"));
 
 /* Re-opening the same folder may follow a re-export or re-integration, and a restore changes labels
@@ -2741,7 +3195,10 @@ $("#peak-form").addEventListener("submit", async (event) => {
   }
   app.view.peak = name;
   const ok = await postDefinitions([...currentDefinitions(), { name, lo, hi }], event.submitter);
-  if (ok) event.target.reset();
+  if (ok) {
+    event.target.reset();
+    sig.plot?.redraw(false);
+  }
 });
 
 $("#bulk-pick").addEventListener("change", (event) => {

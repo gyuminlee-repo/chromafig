@@ -151,7 +151,7 @@
       <div class="step__index" aria-hidden="true">03</div>
       <div class="step__body">
         <h2 class="step__title" id="h-signal">Signal</h2>
-        <p class="hint">Tick Overlay in the table to compare injections, or click an injection name to focus it. Drag a box to zoom, scroll to zoom time, double-click to reset. A single click adds the focused injection's spectrum at that time.</p>
+        <p class="hint">Tick Overlay in the table to compare injections, or click an injection name to focus it. Drag a box to zoom (a nearly flat drag zooms time only), scroll to zoom time, Shift+drag, middle-drag or the arrow keys to pan, Backspace or Previous zoom to step back, double-click to reset. Alt+click, or a click with the Spectrum tool, adds the focused injection's spectrum at that time. With the Peak window tool a drag across a peak fills From and To in step 04.</p>
         <div class="viewer signal">
           <div class="viewer__bar signal__bar">
             <div class="signal__controls">
@@ -163,6 +163,15 @@
                 <span class="field__label">Offset (mAU)</span>
                 <input id="sig-offset" class="input input--num" type="number" step="any" min="0" disabled>
               </label>
+              <label class="toggle signal__toggle" title="Stack only: scale each lane to its own maximum in view, with a scale bar in mAU"><input type="checkbox" id="sig-normalize" disabled> Normalize lanes</label>
+              <div class="field">
+                <span class="field__label">Plot tool</span>
+                <div class="seg" role="radiogroup" aria-label="Plot tool">
+                  <button type="button" class="seg__item" data-tool="zoom" aria-pressed="true" title="Drag a box to zoom; Alt+click adds a spectrum">Zoom</button>
+                  <button type="button" class="seg__item" data-tool="window" aria-pressed="false" title="Drag across a peak to fill From and To of a new peak in step 04">Peak window</button>
+                  <button type="button" class="seg__item" data-tool="spectrum" aria-pressed="false" title="Click to add the focused injection's spectrum at that time">Spectrum</button>
+                </div>
+              </div>
               <label class="field">
                 <span class="field__label">Source</span>
                 <select id="sig-source" class="input">
@@ -196,15 +205,19 @@
               </label>
             </div>
             <div class="signal__actions">
-              <button type="button" class="btn" id="sig-colors-reset" title="Give every trace its default colour again">Reset colours</button>
-              <button type="button" class="btn" id="sig-reset">Reset zoom</button>
+              <button type="button" class="btn" id="sig-colors-reset" title="Clear the colours you picked; other traces keep theirs">Reset colours</button>
+              <button type="button" class="btn" id="sig-zoom-back" title="Back to the view before the last zoom (Backspace)" disabled>Previous zoom</button>
+              <button type="button" class="btn" id="sig-reset" title="Whole run on the time axis, y follows the data again">Reset zoom</button>
               <button type="button" class="btn btn--primary" id="sig-save">Save this view</button>
             </div>
           </div>
           <p class="signal__note signal__note--warn" id="sig-dad-hint" hidden></p>
           <p class="signal__common" id="sig-common" hidden></p>
           <ol class="signal__headers" id="sig-headers" aria-label="Shown signals"></ol>
-          <div class="signal__plot" id="sig-plot" aria-label="Signal plot"></div>
+          <button type="button" class="btn btn--ghost signal__key-toggle" id="sig-key-toggle" aria-controls="sig-headers" hidden></button>
+          <p class="signal__note signal__note--warn" id="sig-color-note" hidden></p>
+          <p class="signal__readout" id="sig-readout" aria-live="off" hidden></p>
+          <div class="signal__plot" id="sig-plot" tabindex="0" aria-label="Signal plot. Left and Right pan, Backspace steps back one zoom."></div>
           <p class="viewer__empty signal__empty" id="sig-empty">Click an injection name in the table to show its signal. Ctrl+click or Shift+click adds more to the overlay.</p>
         </div>
         <div id="sig-saved" class="signal__saved" hidden>
@@ -241,7 +254,7 @@
             </div>
             <ul class="spectra-list" id="spec-list"></ul>
             <div class="signal__plot signal__plot--spectra" id="spec-plot" aria-label="Spectra plot"></div>
-            <p class="viewer__empty panel__empty" id="spec-empty">Click the signal plot to add the focused injection's spectrum at that time.</p>
+            <p class="viewer__empty panel__empty" id="spec-empty">Alt+click the signal plot, or click it with the Spectrum tool, to add the focused injection's spectrum at that time.</p>
           </div>
         </div>
       </div>
@@ -251,6 +264,7 @@
       <div class="step__index" aria-hidden="true">04</div>
       <div class="step__body">
         <h2 class="step__title" id="h-peaks">Define peaks by retention time window</h2>
+        <p class="hint">Type From and To, drag across a peak with the Peak window tool in step 03, or click Use as peak in its peak table. The window shows as a band on the signal plot until it is added.</p>
         <form id="peak-form" class="row">
           <label class="field field--grow">
             <span class="field__label">Name</span>

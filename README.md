@@ -98,8 +98,10 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    it works on the selected rows, or every row when none is selected.
 3. Look at the signals in the Signal viewer (see below): overlay or stack injections,
    zoom, read the ChemStation peak table and check DAD spectra.
-4. Define one or more peaks: drag a window on the overlaid chromatogram, or type the
-   start and end times, and give each peak a name. Name, From and To of a defined
+4. Define one or more peaks: pick the Peak window tool in step 03 and drag across a
+   peak on the chromatogram, click Use as peak in the peak table, or type the start and
+   end times, and give each peak a name. The window shows as a band on the plot until
+   it is added, and every defined peak keeps a labelled band there. Name, From and To of a defined
    peak can be edited in its row; a renamed peak keeps its calibration settings.
    Preview the figures and choose calibration settings in the same step. The
    Conditions list next to the preview sets the order, display name, colour and
@@ -135,10 +137,13 @@ The chromatogram panel works like the ChemStation signal view.
 - Click an injection name to focus it. Ctrl+click (Cmd+click on a Mac) adds or removes
   an injection from the overlay, and Shift+click adds every row since the last click,
   as in the ChemStation sequence table. The Overlay column does the same with ticks.
-- Every drawn trace gets its own colour, and no two traces share one: the first ten
-  use the matplotlib default palette and each further trace takes the colour farthest
-  from those already used. Its ChemStation marks (RT labels, the integration baseline
-  and drop lines at the peak start and end) use the same colour.
+- Every drawn trace gets its own default colour from its position among the shown
+  traces in injection order, so the same set of traces always gets the same colours:
+  the first ten use the matplotlib default palette and each further trace takes the
+  colour farthest from those already used. Its ChemStation marks (RT labels, the
+  integration baseline and drop lines at the peak start and end) use the same colour.
+  A picked colour that is hard to tell from another shown trace marks both chips in
+  amber with a note, and above 12 overlaid traces a note suggests Stack.
 - The key above the plot shows the part of the ChemStation header that every trace
   shares once, for example `DAD1 A, Sig=280,4 Ref=off  ·  sequence`, then one chip per
   trace with its colour, the sequence number from its .D name and its label. Trace
@@ -146,19 +151,35 @@ The chromatogram panel works like the ChemStation signal view.
   the sample name, or both. When several drawn traces share a condition, the sample
   name is added in brackets, for example `Trp 0 (#7)`; when the sample names are the
   same too, ` rep N` is added, where N counts the injections of that condition in
-  sequence order. Hover a chip for the full header. Click the
+  sequence order. Hover a chip for the full header. When the chips do not fit on one
+  line the key shows one line and Show all N traces opens the rest. Click the
   colour square of a chip to change the colour of that trace. Save this view uses
   the same colours; the per-peak chromatogram and quantification figures saved in
-  step 06 are still coloured by condition. Reset colours returns to the defaults.
+  step 06 are still coloured by condition. Reset colours clears only the colours you
+  picked; the other traces keep theirs.
 - The peak table lists one drawn injection at a time; pick it from the menu above the
   table. It includes the ChemStation peak Type (BB, BV, VV, VB).
-- Drag a box to zoom, use the mouse wheel to zoom in and out, and double-click to
-  reset. The cursor readout shows retention time and signal.
-- Switch between overlay (one axis) and stack (one trace per row).
-- Save this view writes the current range as SVG and PNG.
-- Click a time point to see the DAD spectrum there. Several spectra can be overlaid,
-  optionally normalized. You can also re-extract the chromatogram at another
-  wavelength and check peak purity.
+- Drag a box to zoom. A nearly flat drag zooms time only and keeps the y axis on the
+  data; a box that sets y keeps that y range through the mouse wheel, panning and
+  redraws. The mouse wheel zooms time. Shift+drag or a middle-button drag pans, and
+  the Left and Right keys pan by a tenth of the window once the plot has been
+  clicked. Previous zoom or Backspace steps back one zoom; Reset zoom or a
+  double-click shows the whole run with y on the data again.
+- The readout line above the plot shows the time under the pointer, the signal of
+  the trace listed in the peak table and that of the trace nearest the pointer, in
+  recorded mAU.
+- Switch between overlay (one axis) and stack (one trace per row). Each stacked lane
+  carries its label at the left end of its baseline. Offset sets the lane spacing in
+  mAU; Normalize lanes instead scales each lane to its own maximum in the time window
+  so small traces are not flat, with a scale bar in mAU at the right of each lane.
+- Save this view writes the current range as SVG and PNG; a stack is saved with its
+  lane labels. A view with Normalize lanes on cannot be saved yet: the saved figure
+  keeps the lanes in mAU.
+- Alt+click a time point (Option+click on a Mac), or click it with the Spectrum tool,
+  to see the DAD spectrum there; a plain click does nothing, so focusing the plot
+  adds no stray spectra. A dashed line in the colour of the spectrum marks its time on the
+  chromatogram. Several spectra can be overlaid, optionally normalized. You can also
+  re-extract the chromatogram at another wavelength and check peak purity.
 
 Peak areas and every number in `peaks.csv` and `summary.csv` still come from the
 ChemStation peak table in the AIA export. Signals re-extracted from the DAD file are

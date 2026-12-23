@@ -21,6 +21,7 @@ from matplotlib.font_manager import FontProperties
 import matplotlib.transforms as mtransforms
 import numpy as np
 from matplotlib.axes import Axes
+from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from scipy import stats
 
@@ -59,6 +60,13 @@ _GLYPH_WIDTH_EM = 0.6
 _MIN_WRAP_CHARS = 4
 # A figure built at a fixed width carries this label, so save writes it uncropped.
 _FIXED_LABEL = "chromafig:fixed-width"
+# Normalised stack lanes are one unit high; the pitch adds a quarter lane of gap, as on screen.
+_LANE_PITCH = 1.25
+# Lane labels and scale bar text sit this far from the baseline and the bar, in points.
+_LANE_TEXT_PAD_PT = 2.0
+# The scale bar stands this share of the time window inside the right edge.
+_SCALE_BAR_INSET = 0.01
+_LANE_LABEL_BACKDROP_ALPHA = 0.85
 
 
 def apply_style(path: str | os.PathLike | None = None) -> None:
@@ -251,29 +259,44 @@ def view_signals(
     offset: float = 0.0,
     y_label: str = "Absorbance (mAU)",
     colors: Sequence[str] | None = None,
+    normalize: bool = False,
 ) -> Figure:
     """Zoomed view of signals; only data inside x_range is drawn.
 
-    mode 'stack' adds i*offset to series i in list order. y_range None
-    autoscales on the visible (offset) data. Repeated labels are drawn as given.
-    colors, one per series, match the on-screen traces; None uses the style cycle.
+    mode 'stack' adds i*offset to series i in list order and writes each label at the
+    left end of its lane baseline instead of a legend. With normalize (stack only) each
+    series is scaled to its largest |value| inside x_range and the lanes stand one lane
+    pitch apart, offset unused; a scale bar at the right end of each lane reads in that
+    lane's mAU and the y axis has no ticks. y_range None autoscales on the visible
+    (offset) data. Repeated labels are drawn as given. colors, one per series, match the
+    on-screen traces; None uses the style cycle.
     """
     if mode not in ("overlay", "stack"):
         raise ValueError(f"mode must be 'overlay' or 'stack', got {mode!r}")
+    stack = mode == "stack"
+    lanes_scaled = stack and normalize
     x_lo, x_hi = x_range
-    fig, ax = _series_figure([label for label, _, _ in series])
+    # A stack carries its labels on the lanes, so no room is kept for a legend.
+    fig, ax = _series_figure([] if stack else [label for label, _, _ in series])
     y_in_view: list[np.ndarray] = []
+    lanes: list[tuple[str, float, float, float, str]] = []
     for i, (label, time, values) in enumerate(series):
         time = np.asarray(time, dtype=float)
         values = np.asarray(values, dtype=float)
-        if mode == "stack":
-            values = values + i * offset
         mask = (time >= x_lo) & (time <= x_hi)
-        ax.plot(
-            time[mask], values[mask], label=label, color=colors[i] if colors else None
+        lift, scale, top = 0.0, 1.0, 0.0
+        if lanes_scaled:
+            top = float(np.nanmax(np.abs(values[mask]))) if mask.any() else 0.0
+            lift, scale = i * _LANE_PITCH, (1.0 / top if top > 0 else 1.0)
+        elif stack:
+            lift = i * offset
+        drawn = values * scale + lift
+        (line,) = ax.plot(
+            time[mask], drawn[mask], label=label, color=colors[i] if colors else None
         )
         if mask.any():
-            y_in_view.append(values[mask])
+            y_in_view.append(drawn[mask])
+        lanes.append((label, lift, scale, top, to_hex(line.get_color())))
 
     ax.set_xlim(x_lo, x_hi)
     if y_range is not None:
@@ -284,10 +307,79 @@ def view_signals(
         pad = (y_max - y_min) * 0.05 or 1.0
         ax.set_ylim(y_min - pad, y_max + pad)
     ax.set_xlabel("Time (min)")
-    ax.set_ylabel(y_label)
-    if series:
+    ax.set_ylabel("Normalized absorbance (each lane)" if lanes_scaled else y_label)
+    if lanes_scaled:
+        ax.set_yticks([])
+    if stack:
+        _label_lanes(ax, lanes, (x_lo, x_hi))
+    elif series:
         ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False)
     return fig
+
+
+def _nice_below(value: float) -> float:
+    """Largest 1, 2 or 5 times a power of ten that is not above value; 0 when value <= 0."""
+    if not value > 0:
+        return 0.0
+    base = 10.0 ** np.floor(np.log10(value))
+    return next(m * base for m in (5.0, 2.0, 1.0) if m * base <= value * (1 + 1e-9))
+
+
+def _label_lanes(
+    ax: Axes,
+    lanes: Sequence[tuple[str, float, float, float, str]],
+    x_range: tuple[float, float],
+) -> None:
+    """Write each (label, lift, scale, top, colour) lane's label above the left end of its
+    baseline; a lane with a top (normalised) also gets a scale bar of a round mAU value
+    near half its top at the right end."""
+    x_lo, x_hi = x_range
+    bar_x = x_hi - (x_hi - x_lo) * _SCALE_BAR_INSET
+    # A normalised trace can run through its own label; the axes colour behind the text keeps it legible.
+    backdrop = {
+        "boxstyle": "square,pad=0.1",
+        "facecolor": ax.get_facecolor(),
+        "edgecolor": "none",
+        "alpha": _LANE_LABEL_BACKDROP_ALPHA,
+    }
+    for label, lift, scale, top, color in lanes:
+        ax.annotate(
+            label,
+            xy=(x_lo, lift),
+            xytext=(_LANE_TEXT_PAD_PT, _LANE_TEXT_PAD_PT),
+            textcoords="offset points",
+            ha="left",
+            va="bottom",
+            color=color,
+            fontsize="small",
+            annotation_clip=False,
+            clip_on=True,
+            bbox=backdrop,
+        )
+        bar = _nice_below(top / 2)
+        if bar <= 0:
+            continue
+        end = lift + bar * scale
+        ax.vlines(
+            bar_x,
+            lift,
+            end,
+            colors=color,
+            linewidth=matplotlib.rcParams["lines.linewidth"],
+        )
+        ax.annotate(
+            f"{bar:g} mAU",
+            xy=(bar_x, (lift + end) / 2),
+            xytext=(-_LANE_TEXT_PAD_PT, 0),
+            textcoords="offset points",
+            ha="right",
+            va="center",
+            color=color,
+            fontsize="small",
+            annotation_clip=False,
+            clip_on=True,
+            bbox=backdrop,
+        )
 
 
 def view_spectra(
