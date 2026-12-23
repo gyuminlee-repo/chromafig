@@ -3607,6 +3607,7 @@ async function fetchSpectrum(id, t, role = "", index = null) {
     label: `${seriesLabel(id)}${role ? ` ${role}` : ""} @ ${res.t.toFixed(3)} min${subtracted}`,
     wl: res.wl,
     a: res.a,
+    quiet: res.wl_quiet,
   };
 }
 
@@ -3659,10 +3660,36 @@ async function runPurity(id, peak, button) {
   }, button);
 }
 
-function normalized(values) {
+/* The quiet channels of a spectrum are those purity compares (the server drops the noisy low
+   wavelengths); Normalize and the starting y range use only them, so solvent noise below about
+   225 nm does not flatten the spectrum of a small peak. */
+function inQuiet(s, i) {
+  return !s.quiet || (s.wl[i] >= s.quiet[0] && s.wl[i] <= s.quiet[1]);
+}
+
+function shownValues(s) {
+  if (!sig.normalize) return s.a;
   let top = 0;
-  for (const v of values) if (v !== null && Math.abs(v) > top) top = Math.abs(v);
-  return top > 0 ? values.map((v) => (v === null ? null : v / top)) : values;
+  s.a.forEach((v, i) => {
+    if (v !== null && inQuiet(s, i) && Math.abs(v) > top) top = Math.abs(v);
+  });
+  return top > 0 ? s.a.map((v) => (v === null ? null : v / top)) : s.a;
+}
+
+/* y range of the shown spectra over their quiet channels, padded by 5 %; null without data. */
+function spectraYRange() {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const s of sig.spectra) {
+    shownValues(s).forEach((v, i) => {
+      if (v === null || !inQuiet(s, i)) return;
+      lo = Math.min(lo, v);
+      hi = Math.max(hi, v);
+    });
+  }
+  if (!(hi >= lo)) return null;
+  const pad = (hi - lo) * 0.05 || 1;
+  return [lo - pad, hi + pad];
 }
 
 /* Line styles of spectra: purity roles have fixed ones (apex solid, up dashed, down dotted), and
@@ -3749,7 +3776,9 @@ function renderSpectra() {
           value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(digits)),
         })),
       ],
-      scales: { x: { time: false } },
+      // Auto-ranging (first draw, double-click) fits y to the quiet channels; a box zoom sets
+      // its own range.
+      scales: { x: { time: false }, y: { range: (u, min, max) => spectraYRange() ?? [min, max] } },
       legend: { markers: { dash: (u, i) => (i > 0 ? styles[i - 1].style : "solid") } },
       axes: [
         axis("Wavelength (nm)"),
@@ -3757,7 +3786,7 @@ function renderSpectra() {
       ],
       cursor: { drag: { x: true, y: true, dist: PLOT_CLICK_SLOP_PX } },
     },
-    uPlot.join(sig.spectra.map((s) => [s.wl, sig.normalize ? normalized(s.a) : s.a])),
+    uPlot.join(sig.spectra.map((s) => [s.wl, shownValues(s)])),
     holder,
   );
 }
@@ -3808,10 +3837,27 @@ async function saveView(button) {
   }, button);
 }
 
+/* Save spectra writes what the spectra plot shows: each spectrum in its colour and line style,
+   the shown wavelength and y range, and the Legend and Width of the save bar. */
 async function saveSpectra(button) {
+  const u = sig.specPlot;
+  const styles = spectrumStyles(sig.spectra);
+  const width = $("#sig-view-width").value;
   const body = {
-    items: sig.spectra.map(({ id, t, label, ref, index }) => ({ id, t, label, ref, index, color: colorOf(id) })),
+    items: sig.spectra.map(({ id, t, label, ref, index }, i) => ({
+      id,
+      t,
+      label,
+      ref,
+      index,
+      color: styles[i].color,
+      style: styles[i].style,
+    })),
     normalize: sig.normalize,
+    x_range: u ? [u.scales.x.min, u.scales.x.max] : null,
+    y_range: u ? [u.scales.y.min, u.scales.y.max] : null,
+    legend: $("#sig-legend").value,
+    width_mm: width ? Number(width) : null,
     name: $("#sig-view-name").value.trim(),
     output_dir: $("#out-dir").value,
   };

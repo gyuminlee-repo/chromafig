@@ -422,6 +422,68 @@ class FigureTests(FigureCase):
         self.assertEqual(raw.get_ylabel(), "Absorbance (mAU)")
         self.assertEqual(raw.get_xlabel(), "Wavelength (nm)")
 
+    def test_view_spectra_keeps_styles_ranges_width_and_quiet_normalize(self):
+        # RA-07, RA-18, RA-19: line style per spectrum, the shown wavelength and y range,
+        # Normalize over the quiet channels and the chosen width and legend.
+        wl = np.arange(190.0, 402.0, 2.0)
+        noise = np.where(
+            wl < 224.0, 40.0 * np.where(np.arange(wl.size) % 2, 1, -1), 0.0
+        )
+        shape = np.exp(-(((wl - 280.0) / 30.0) ** 2))
+        series = [("up", wl, 1.5 * shape + noise), ("apex", wl, 3.0 * shape + noise)]
+        fig = figure.view_spectra(
+            series,
+            styles=["dashed", "solid"],
+            x_range=(240.0, 380.0),
+            y_range=(0.0, 2.0),
+            width_mm=85.0,
+            legend="inside",
+        )
+        ax = fig.axes[0]
+        self.assertEqual([line.get_linestyle() for line in ax.lines], ["--", "-"])
+        self.assertEqual(ax.get_xlim(), (240.0, 380.0))
+        self.assertEqual(ax.get_ylim(), (0.0, 2.0))
+        for line in ax.lines:
+            xs = line.get_xdata()
+            self.assertGreaterEqual(float(np.min(xs)), 240.0)
+            self.assertLessEqual(float(np.max(xs)), 380.0)
+        self.assertAlmostEqual(fig.get_figwidth() * 25.4, 85.0, places=3)
+        legend = ax.get_legend()
+        assert legend is not None
+        renderer = _draw(fig)
+        box, inner = legend.get_window_extent(renderer), ax.get_window_extent(renderer)
+        self.assertLessEqual(box.x1, inner.x1 + 1, "an inside legend stays in the axes")
+        quiet = figure.view_spectra(
+            series, normalize=True, normalize_ranges=[(230.0, 400.0)] * 2
+        ).axes[0]
+        for line in quiet.lines:
+            ys = line.get_ydata()[line.get_xdata() >= 230.0]
+            self.assertAlmostEqual(float(np.max(ys)), 1.0)
+        lo, hi = quiet.get_ylim()
+        self.assertGreater(lo, -0.2)
+        self.assertLess(hi, 1.2)
+        self.assertIsNone(
+            figure.view_spectra(series, legend="none").axes[0].get_legend()
+        )
+        # At a fixed width long legend entries and the axis label wrap and stay in the file.
+        long = [
+            (f"Trp0 {role} @ 4.832 min, minus baseline 4.525 to 4.992 min", wl, a)
+            for role, (_, _, a) in zip(("up", "apex"), series)
+        ]
+        fixed = figure.view_spectra(
+            long, width_mm=85.0, y_label="Absorbance minus reference (mAU)"
+        )
+        renderer = _draw(fixed)
+        page = fixed.bbox
+        legend = fixed.axes[0].get_legend()
+        assert legend is not None
+        for text in [*legend.get_texts(), fixed.axes[0].yaxis.label]:
+            box = text.get_window_extent(renderer)
+            self.assertGreaterEqual(box.x0, page.x0 - 1, text.get_text())
+            self.assertLessEqual(box.x1, page.x1 + 1, text.get_text())
+            self.assertGreaterEqual(box.y0, page.y0 - 1, text.get_text())
+            self.assertLessEqual(box.y1, page.y1 + 1, text.get_text())
+
     def test_view_figures_text_does_not_overlap_with_nine_long_labels(self):
         series = self._signal_series(_LONG_CONDITIONS)
         for fig in (

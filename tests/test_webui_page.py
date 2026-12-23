@@ -774,6 +774,68 @@ class PageTest(ServerCase):
         self.assertTrue(items[0].startswith("Peak A: Overlaps Peak B"), items)
         self.assertIn("counted for both", items[0])
 
+    def test_spectra_scale_on_quiet_channels_and_save_what_is_shown(self) -> None:
+        # RA-18, RA-07, RA-19: two purity spectra of a 3 mAU peak with +-40 mAU solvent noise
+        # below 224 nm; the server marks 230 to 400 nm as the quiet channels.
+        self.load()
+        state = self.js(
+            SETTLE
+            + """
+            const id = "%s";
+            const wl = [];
+            for (let w = 190; w <= 400; w += 2) wl.push(w);
+            const spectrum = (role, height, key) => ({
+              key, id, t: 4.8, role, index: 1, ref: "baseline", subtracted: true,
+              label: `${id} ${role}`, wl, quiet: [230, 400],
+              a: wl.map((w, i) => (w < 224 ? (i %% 2 ? 40 : -40) : height * Math.exp(-(((w - 280) / 30) ** 2)))),
+            });
+            sig.spectra = [spectrum("up", 1.5, 1), spectrum("apex", 3, 2)];
+            sig.normalize = false;
+            renderSpectra();
+            await settle();
+            const u = () => sig.specPlot;
+            const raw = [u().scales.y.min, u().scales.y.max];
+            sig.normalize = true;
+            renderSpectra();
+            await settle();
+            const normalizedTop = Math.max(...u().data[1].filter((v, i) => wl[i] >= 230));
+            const normalizedY = [u().scales.y.min, u().scales.y.max];
+            sig.normalize = false;
+            renderSpectra();
+            await settle();
+            u().setScale("x", { min: 240, max: 380 });
+            u().setScale("y", { min: 0, max: 2 });
+            await settle();
+            const zoomed = [u().scales.x.min, u().scales.x.max, u().scales.y.min, u().scales.y.max];
+            document.querySelector("#sig-view-width").value = "85";
+            document.querySelector("#sig-legend").value = "inside";
+            const real = api;
+            let sent = null;
+            api = async (method, path, body) => {
+              if (path === "/api/spectra-figure") { sent = body; return { files: [] }; }
+              return real(method, path, body);
+            };
+            try { await saveSpectra(document.querySelector("#spec-save")); } finally { api = real; }
+            return { raw, normalizedTop, normalizedY, zoomed, sent };
+            """
+            % IDS[0]
+        )
+        # The noise below 224 nm no longer sets the y range or the Normalize divisor.
+        lo, hi = state["raw"]
+        self.assertGreater(lo, -1.0)
+        self.assertLess(hi, 4.0)
+        self.assertGreater(hi, 3.0)
+        self.assertAlmostEqual(state["normalizedTop"], 1.0)
+        self.assertLess(state["normalizedY"][1], 1.2)
+        # A box zoom keeps its own range.
+        self.assertEqual(state["zoomed"], [240, 380, 0, 2])
+        sent = state["sent"]
+        self.assertEqual([item["style"] for item in sent["items"]], ["dashed", "solid"])
+        self.assertEqual(sent["x_range"], [240, 380])
+        self.assertEqual(sent["y_range"], [0, 2])
+        self.assertEqual(sent["width_mm"], 85)
+        self.assertEqual(sent["legend"], "inside")
+
 
 if __name__ == "__main__":
     unittest.main()

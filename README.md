@@ -208,11 +208,15 @@ The chromatogram panel works like the ChemStation signal view.
 - Alt+click a time point (Option+click on a Mac), or click it with the Spectrum tool,
   to see the DAD spectrum there; a plain click does nothing, so focusing the plot
   adds no stray spectra. A dashed line in the colour of the spectrum marks its time on the
-  chromatogram. Several spectra can be overlaid, optionally normalized. Subtract takes
+  chromatogram. Several spectra can be overlaid, optionally normalized. Spectra of one
+  injection share its colour and differ in line style (purity up dashed, apex solid,
+  down dotted). Normalize and the starting y range use only the channels purity
+  compares, so solvent noise at low wavelengths does not flatten a small peak. Subtract takes
   a background off the spectra you add: the spectrum at the start of the peak that
   holds the time, the straight baseline from the start to the end of that peak (the one
   purity uses), or the spectrum at a time you enter. A spectrum outside every peak
-  stays raw and its label says so. Save spectra writes the spectra as shown.
+  stays raw and its label says so. Save spectra writes the spectra as shown: their line
+  styles, the zoomed wavelength and y range, and the Legend and Width of the save bar.
 - DAD extract re-extracts the chromatogram at another wavelength. Center takes one
   wavelength or up to four separated by commas (`220, 280`): each injection gets one
   trace per wavelength in its own colour, and the wavelengths differ in line style

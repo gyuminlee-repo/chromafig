@@ -19,6 +19,8 @@ import rainbow as rb
 MIN_PURITY_SNR = 10.0
 # 기준 시퀀스에서 222 nm 이하 채널 잡음은 0.5~2.9 mAU, 230 nm 이상은 0.007~0.027 mAU 다.
 NOISY_CHANNEL_FACTOR = 10.0
+# 순도가 비교하는 파장 범위. 이 안에서도 잡음 큰 채널은 quiet_channels 가 뺀다.
+PURITY_WL_RANGE = (210.0, 400.0)
 
 
 def _der_snr_noise(values: np.ndarray) -> float:
@@ -105,12 +107,41 @@ def background_at(
     return (1.0 - frac) * s0 + frac * s1
 
 
+def quiet_channels(
+    cube: DadCube, wl_range: tuple[float, float] = PURITY_WL_RANGE
+) -> np.ndarray:
+    """wl_range 안에서 런 전체 잡음이 채널 잡음 중앙값의 NOISY_CHANNEL_FACTOR 배 이하인 채널의 마스크.
+
+    순도 비교와 스펙트럼 정규화, 스펙트럼 그림의 y 범위가 같은 채널을 쓴다.
+    """
+    mask = (cube.wavelengths >= wl_range[0]) & (cube.wavelengths <= wl_range[1])
+    if not mask.any():
+        return mask
+    cols = np.flatnonzero(mask)
+    ch_noise = np.array([_der_snr_noise(cube.absorbance[:, j]) for j in cols])
+    ref_noise = float(np.median(ch_noise))
+    if ref_noise > 0:
+        mask = np.zeros_like(mask)
+        mask[cols[ch_noise <= NOISY_CHANNEL_FACTOR * ref_noise]] = True
+    return mask
+
+
+def quiet_range(
+    cube: DadCube, wl_range: tuple[float, float] = PURITY_WL_RANGE
+) -> tuple[float, float] | None:
+    """quiet_channels 의 최저, 최고 파장. wl_range 안에 채널이 없으면 None."""
+    mask = quiet_channels(cube, wl_range)
+    if not mask.any():
+        return None
+    return float(cube.wavelengths[mask].min()), float(cube.wavelengths[mask].max())
+
+
 def purity(
     cube: DadCube,
     start: float,
     apex: float,
     end: float,
-    wl_range: tuple[float, float] = (210.0, 400.0),
+    wl_range: tuple[float, float] = PURITY_WL_RANGE,
 ) -> dict:
     """상승부, 하강부 스펙트럼을 apex 스펙트럼과 비교한 match factor.
 
@@ -145,17 +176,11 @@ def purity(
         return unavailable(
             f"apex {apex:g} min lies outside the peak {start:g} to {end:g} min"
         )
-    mask = (cube.wavelengths >= wl_range[0]) & (cube.wavelengths <= wl_range[1])
+    mask = quiet_channels(cube, wl_range)
     if not mask.any():
         return unavailable(
             f"no DAD wavelength inside {wl_range[0]:g} to {wl_range[1]:g} nm"
         )
-    cols = np.flatnonzero(mask)
-    ch_noise = np.array([_der_snr_noise(cube.absorbance[:, j]) for j in cols])
-    ref_noise = float(np.median(ch_noise))
-    if ref_noise > 0:
-        mask = np.zeros_like(mask)
-        mask[cols[ch_noise <= NOISY_CHANNEL_FACTOR * ref_noise]] = True
     wl_used = (float(cube.wavelengths[mask].min()), float(cube.wavelengths[mask].max()))
     t_start, s_start = spectrum_at(cube, start)
     t_end, s_end = spectrum_at(cube, end)

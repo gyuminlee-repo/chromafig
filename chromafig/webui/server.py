@@ -1807,10 +1807,14 @@ class AppState:
         inj = self.injection(injection_id)
         cube = self.cube(inj.injection_id)
         actual, absorbance = spectra.spectrum_at(cube, _number(t, "t"))
+        quiet = spectra.quiet_range(cube)
         out = {
             "id": inj.injection_id,
             "t": actual,
             "wl": _floats(cube.wavelengths),
+            # The channels purity compares: Normalize and the plot's y range use only these,
+            # so solvent noise at low wavelengths does not set the scale.
+            "wl_quiet": list(quiet) if quiet else None,
             "ref": None,
             "ref_note": None,
         }
@@ -2027,6 +2031,8 @@ class AppState:
         if not isinstance(items, list) or not items:
             raise ApiError("items must be a non-empty list of {id, t, label}.")
         triples = []
+        quiet = []
+        styles = []
         subtracted = False
         for n, item in enumerate(items, start=1):
             if not isinstance(item, dict):
@@ -2034,16 +2040,35 @@ class AppState:
             label = item.get("label")
             if not isinstance(label, str) or not label.strip():
                 raise ApiError(f"Spectrum {n} needs a label.")
+            style = item.get("style", "solid")
+            if style not in WAVELENGTH_STYLES:
+                raise ApiError(
+                    f"Spectrum {n} style must be one of {', '.join(WAVELENGTH_STYLES)}."
+                )
             spec = self.spectrum(
                 item.get("id"), item.get("t"), item.get("ref"), item.get("index")
             )
             subtracted = subtracted or spec["ref"] is not None
             triples.append((label.strip(), _array(spec["wl"]), _array(spec["a"])))
+            quiet.append(spec["wl_quiet"])
+            styles.append(style)
         given = [item.get("color") for item in items]
         colors = (
             None if all(c is None for c in given) else _color_list(given, len(given))
         )
         normalize = bool(body.get("normalize"))
+        # The shown wavelength and absorbance ranges, as Save this view keeps the time range.
+        x_range = body.get("x_range")
+        x_range = None if x_range is None else _range(x_range, "x_range")
+        y_range = body.get("y_range")
+        y_range = None if y_range is None else _range(y_range, "y_range")
+        legend = body.get("legend", "outside")
+        if legend not in figure.LEGEND_POSITIONS:
+            raise ApiError(
+                f"legend must be one of {', '.join(figure.LEGEND_POSITIONS)}."
+            )
+        width = body.get("width_mm")
+        width_mm = None if width is None else _width_mm(width, "The view width")
         key = _content_key(
             [
                 [
@@ -2058,6 +2083,11 @@ class AppState:
                 ],
                 colors,
                 normalize,
+                styles,
+                x_range,
+                y_range,
+                legend,
+                width_mm,
             ]
         )
         y_label = (
@@ -2069,9 +2099,33 @@ class AppState:
             body.get("output_dir"),
             bool(body.get("overwrite")),
             _view_stem(body.get("name"), f"spectra_{len(triples)}_{key}"),
-            lambda: figure.view_spectra(triples, normalize, colors, y_label),
-            # Measured absorbance even when the figure is normalized.
-            export.build_trace_rows("wavelength_nm", "mAU", triples),
+            lambda: figure.view_spectra(
+                triples,
+                normalize,
+                colors,
+                y_label,
+                styles=styles,
+                x_range=x_range,
+                y_range=y_range,
+                normalize_ranges=quiet,
+                legend=legend,
+                width_mm=width_mm,
+            ),
+            # Measured absorbance even when the figure is normalized, in the shown range.
+            export.build_trace_rows(
+                "wavelength_nm",
+                "mAU",
+                [
+                    (label, wl, a)
+                    if x_range is None
+                    else (
+                        label,
+                        wl[(wl >= x_range[0]) & (wl <= x_range[1])],
+                        a[(wl >= x_range[0]) & (wl <= x_range[1])],
+                    )
+                    for label, wl, a in triples
+                ],
+            ),
         )
 
     def _output_dir(self, output_dir: object) -> Path:

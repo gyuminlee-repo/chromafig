@@ -234,6 +234,59 @@ class SubtractedSpectrumTest(DadToolsCase):
         self.assertAlmostEqual(float(rows[0][1]), subtracted[0], places=4)
         self.assertAlmostEqual(float(rows[0][2]), raw[0], places=4)
 
+    def test_spectra_quiet_range_and_save_keep_what_is_shown(self) -> None:
+        # RA-18: solvent noise below 224 nm is left out of the quiet range that Normalize and
+        # the y range use, the same channels purity compares.
+        cube = self.cubes[IDS[0]]
+        rng = np.random.default_rng(7)
+        cube.absorbance += rng.normal(0.0, 0.01, cube.absorbance.shape)
+        noisy = cube.wavelengths < 224.0
+        cube.absorbance[:, noisy] += rng.normal(
+            0.0, 30.0, (cube.time.size, noisy.sum())
+        )
+        data = self.spectrum(t=APEX)
+        self.assertEqual(data["wl_quiet"], [224.0, 400.0])
+        purity = self.call("GET", f"/api/purity?{_query(id=IDS[0], index=1)}")
+        self.assertEqual(purity["wl_used"], data["wl_quiet"])
+        # RA-07, RA-19: line styles, the shown wavelength and y range, width and legend.
+        out = os.path.join(self.tmp, "out")
+        item = {"id": IDS[0], "t": APEX, "ref": "baseline", "index": 1}
+        body = {
+            "items": [
+                {**item, "label": "up", "style": "dashed", "color": "#1f77b4"},
+                {**item, "label": "apex", "style": "solid", "color": "#1f77b4"},
+            ],
+            "normalize": False,
+            "x_range": [240.0, 380.0],
+            "y_range": [0.0, 120.0],
+            "width_mm": 85,
+            "legend": "inside",
+            "output_dir": out,
+        }
+        with mock.patch.object(
+            figure, "view_spectra", side_effect=figure.view_spectra
+        ) as drawn:
+            files = self.call("POST", "/api/spectra-figure", body)["files"]
+        kwargs = drawn.call_args.kwargs
+        self.assertEqual(kwargs["styles"], ["dashed", "solid"])
+        self.assertEqual(kwargs["normalize_ranges"], [[224.0, 400.0]] * 2)
+        with open(files[0], encoding="utf-8") as fh:
+            svg = fh.read()
+        self.assertIn("stroke-dasharray", svg)
+        width_pt = float(svg.split('width="', 1)[1].split("pt", 1)[0])
+        self.assertAlmostEqual(width_pt, 85.0 / 25.4 * 72.0, delta=1.0)
+        with open(files[-1], encoding="utf-8-sig", newline="") as fh:
+            rows = list(csv.reader(fh))[1:]
+        wavelengths = [float(row[0]) for row in rows if row[0]]
+        self.assertEqual((min(wavelengths), max(wavelengths)), (240.0, 380.0))
+        with self.assertRaises(AssertionError) as refused:
+            self.call(
+                "POST",
+                "/api/spectra-figure",
+                {**body, "items": [{**item, "label": "x", "style": "wavy"}]},
+            )
+        self.assertIn("style must be one of", str(refused.exception))
+
     def test_background_at_matches_the_purity_baseline(self) -> None:
         cube = self.cubes[IDS[0]]
         background = spectra.background_at(cube, START, START, END)

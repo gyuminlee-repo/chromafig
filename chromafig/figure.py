@@ -12,7 +12,7 @@ import functools
 import logging
 import os
 import textwrap
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -458,14 +458,18 @@ def chromatogram_overlay(
 
 def _series_figure(
     labels: Sequence[str], width_mm: float | None = None
-) -> tuple[Figure, Axes, int]:
-    """Figure, axes and legend columns for a legend of labels beside the axes."""
+) -> tuple[Figure, Axes, int, Callable[[str], str]]:
+    """Figure, axes, legend columns and the legend text of a label, for a legend of labels
+    beside the axes. At a fixed width the legend takes about a third of it, so long
+    labels are wrapped (as in the chromatogram overlay) instead of running off the file."""
     longest = max((len(label) for label in labels), default=0)
     columns = _legend_columns(len(labels), _FIG_HEIGHT_IN)
     fig = _new_figure(width_mm, _legend_width_in(longest, columns))
-    if width_mm is not None:
-        columns = _legend_columns(len(labels), fig.get_figheight())
-    return fig, fig.add_subplot(), columns
+    if width_mm is None:
+        return fig, fig.add_subplot(), columns, lambda label: label
+    columns = _legend_columns(len(labels), fig.get_figheight())
+    chars = _wrap_chars(fig.get_figwidth() * 0.35 / columns, "legend.fontsize")
+    return fig, fig.add_subplot(), columns, lambda label: _wrap(label, chars)
 
 
 def _baseline_at(p: Peak, t: float) -> float | None:
@@ -604,7 +608,7 @@ def view_signals(
     x_lo, x_hi = x_range
     # A stack carries its labels on the lanes, and an inner or no legend takes no room.
     outside = not stack and legend == "outside"
-    fig, ax, columns = _series_figure(
+    fig, ax, columns, legend_text = _series_figure(
         [label for label, _, _ in series] if outside else [], width_mm
     )
     y_in_view: list[np.ndarray] = []
@@ -624,7 +628,7 @@ def view_signals(
         (line,) = ax.plot(
             time[mask],
             drawn[mask],
-            label=label,
+            label=legend_text(label),
             color=colors[i] if colors else None,
             linestyle=styles[i] if styles else "solid",
             zorder=_ON_TOP_ZORDER if on_top and on_top[i] else _LINE_ZORDER,
@@ -745,30 +749,89 @@ def view_spectra(
     normalize: bool = False,
     colors: Sequence[str] | None = None,
     y_label: str = ABSORBANCE_LABEL,
+    *,
+    styles: Sequence[str] | None = None,
+    x_range: tuple[float, float] | None = None,
+    y_range: tuple[float, float] | None = None,
+    normalize_ranges: Sequence[Sequence[float] | None] | None = None,
+    legend: str = "outside",
+    width_mm: float | None = None,
 ) -> Figure:
     """Overlay of spectra; normalize scales each series to max |value| = 1.
 
     y_label names the unnormalized axis, for example a background-subtracted absorbance.
+    styles, one matplotlib line style per series, tells apart spectra of one injection (they
+    share its colour); None draws solid lines. x_range draws only the wavelengths inside it
+    and y_range fixes the y axis, as the screen shows them. normalize_ranges, one
+    (low, high) nm or None per series, is where normalize takes the maximum and where an
+    unset y_range is fitted: the quiet channels, so solvent noise at low wavelengths does
+    not set the scale. legend is one of LEGEND_POSITIONS; width_mm fixes the width.
     """
-    fig, ax, columns = _series_figure([label for label, _, _ in series])
+    if legend not in LEGEND_POSITIONS:
+        raise ValueError(
+            f"legend must be one of {', '.join(LEGEND_POSITIONS)}, got {legend!r}"
+        )
+    outside = legend == "outside"
+    fig, ax, columns, legend_text = _series_figure(
+        [label for label, _, _ in series] if outside else [], width_mm
+    )
+    fitted: list[np.ndarray] = []
     for i, (label, wavelengths, absorbance) in enumerate(series):
+        wavelengths = np.asarray(wavelengths, dtype=float)
         absorbance = np.asarray(absorbance, dtype=float)
+        quiet = normalize_ranges[i] if normalize_ranges else None
+        in_quiet = (
+            np.ones(wavelengths.shape, dtype=bool)
+            if quiet is None
+            else (wavelengths >= quiet[0]) & (wavelengths <= quiet[1])
+        )
+        if not in_quiet.any():
+            in_quiet[:] = True
         if normalize:
-            peak = float(np.max(np.abs(absorbance))) if absorbance.size else 0.0
+            peak = (
+                float(np.nanmax(np.abs(absorbance[in_quiet])))
+                if absorbance.size
+                else 0.0
+            )
             if peak > 0:
                 absorbance = absorbance / peak
-        ax.plot(
-            np.asarray(wavelengths, dtype=float),
-            absorbance,
-            label=label,
-            color=colors[i] if colors else None,
+        shown = (
+            np.ones(wavelengths.shape, dtype=bool)
+            if x_range is None
+            else (wavelengths >= x_range[0]) & (wavelengths <= x_range[1])
         )
+        ax.plot(
+            wavelengths[shown],
+            absorbance[shown],
+            label=legend_text(label),
+            color=colors[i] if colors else None,
+            linestyle=styles[i] if styles else "solid",
+        )
+        if (shown & in_quiet).any():
+            fitted.append(absorbance[shown & in_quiet])
+    if x_range is not None:
+        ax.set_xlim(*x_range)
+    if y_range is not None:
+        ax.set_ylim(*y_range)
+    elif fitted and normalize_ranges:
+        data = np.concatenate(fitted)
+        y_min, y_max = float(np.nanmin(data)), float(np.nanmax(data))
+        pad = (y_max - y_min) * 0.05 or 1.0
+        ax.set_ylim(y_min - pad, y_max + pad)
     ax.set_xlabel("Wavelength (nm)")
-    ax.set_ylabel("Normalized absorbance" if normalize else y_label)
-    if series:
+    y_text = "Normalized absorbance" if normalize else y_label
+    if width_mm is not None:
+        # A fixed-width figure is short; a long axis label goes on two lines to fit it.
+        y_text = _wrap(
+            y_text, _wrap_chars(fig.get_figheight() * 0.8, "xtick.labelsize")
+        )
+    ax.set_ylabel(y_text)
+    if series and outside:
         ax.legend(
             loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns
         )
+    elif series and legend == "inside":
+        ax.legend(loc="best", frameon=False)
     return fig
 
 
