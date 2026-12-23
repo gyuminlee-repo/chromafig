@@ -27,6 +27,8 @@ const app = {
   ignoredOffer: null,
   // Change requests sent and not answered yet: counted as not saved until the server keeps them.
   changesInFlight: 0,
+  // Their requests, so Undo can wait until the change it should undo has an answer.
+  pendingChanges: new Set(),
   // The Data folders panel picks the step 06 output folder instead of opening sequences.
   pickOutput: false,
   browsePath: "",
@@ -73,6 +75,21 @@ const CHANGE_URLS = new Set([
 
 async function api(method, url, body) {
   if (method !== "POST" || !CHANGE_URLS.has(url.split("?")[0])) return fetchApi(method, url, body);
+  const change = sendChange(method, url, body);
+  app.pendingChanges.add(change);
+  try {
+    return await change;
+  } finally {
+    app.pendingChanges.delete(change);
+  }
+}
+
+/* Resolves once every change request sent so far has its answer, kept or refused. */
+async function changesSettled() {
+  while (app.pendingChanges.size) await Promise.allSettled([...app.pendingChanges]);
+}
+
+async function sendChange(method, url, body) {
   app.changesInFlight += 1;
   renderUnsaved(app.snap || {});
   try {
@@ -179,6 +196,10 @@ function setLocked(locked) {
 }
 
 function render(snap) {
+  // A reply the server answered before the snapshot on show is older (overlapping change
+  // requests can be answered in either order): drawing it would show changes the server
+  // holds as not made.
+  if (app.snap && snap.revision < app.snap.revision) return;
   app.snap = snap;
   if (!snap.open) {
     setLocked(true);
@@ -2434,6 +2455,9 @@ function renderUndo(snap) {
 
 $("#table-undo").addEventListener("click", async (event) => {
   await run(async () => {
+    // A cell typed in and left by this click sends its edit first. Undo waits for it, so it
+    // undoes that edit and not the one before (the server takes requests in no set order).
+    await changesSettled();
     const res = await api("POST", "/api/undo", {});
     for (const control of $("#injections").querySelectorAll(".is-invalid")) clearInvalid(control);
     $("#map-report").textContent = `Undone: ${res.undone}.`;
@@ -2625,6 +2649,11 @@ const sig = {
   clickTimer: null,
   spectra: [],
   spectrumKey: 0,
+  // Only the newest Subtract refresh fills in its spectra.
+  spectraTicket: 0,
+  // Raised when another sequence opens or the same one opens again: a spectrum or purity
+  // asked for before that is dropped when it comes back.
+  epoch: 0,
   specPlot: null,
   normalize: false,
   // RT labels on the listed trace ("focused"), on every trace ("all") or on none.
@@ -2753,6 +2782,7 @@ function nearestValue(times, values, x) {
 }
 
 function resetSignal(snap) {
+  sig.epoch += 1;
   sig.checked.clear();
   sig.focus = null;
   sig.peakCache = new Map();
@@ -4006,7 +4036,14 @@ async function fetchSpectrum(id, t, role = "", index = null) {
 
 /* The Subtract menu changed: fetch the added spectra again; purity spectra keep their baseline. */
 async function refreshSpectra() {
-  sig.spectra = await Promise.all(sig.spectra.map((s) => (s.role ? s : fetchSpectrum(s.id, s.t))));
+  const ticket = ++sig.spectraTicket;
+  const epoch = sig.epoch;
+  const fresh = new Map(
+    await Promise.all(sig.spectra.filter((s) => !s.role).map(async (s) => [s.key, await fetchSpectrum(s.id, s.t)])),
+  );
+  if (ticket !== sig.spectraTicket || epoch !== sig.epoch) return;
+  // The list as it is now: spectra added or taken out meanwhile stay added or out.
+  sig.spectra = sig.spectra.map((s) => fresh.get(s.key) ?? s);
   renderSpectra();
 }
 
@@ -4037,7 +4074,11 @@ async function addSpectrumAt(t) {
     showError(`${id} has no DAD .UV file, so it has no spectra.`);
     return;
   }
-  await run(async () => addSpectra([await fetchSpectrum(id, t)]));
+  const epoch = sig.epoch;
+  await run(async () => {
+    const spectrum = await fetchSpectrum(id, t);
+    if (epoch === sig.epoch) addSpectra([spectrum]);
+  });
 }
 
 /* A purity value clicked while its three spectra are in the list takes them out again. */
@@ -4051,8 +4092,10 @@ async function runPurity(id, peak, button) {
     box.textContent = `Purity spectra of the peak at ${formatNumber(peak.rt, 3)} min removed; click its purity value again to show them.`;
     return;
   }
+  const epoch = sig.epoch;
   await run(async () => {
     const res = await api("GET", `/api/purity?${new URLSearchParams({ id, index: peak.index })}`);
+    if (epoch !== sig.epoch) return;
     sig.purity.set(purityKey(id, peak.index), res);
     renderPeaks();
     scheduleResults();
@@ -4071,7 +4114,8 @@ async function runPurity(id, peak, button) {
       ["apex", res.apex_time],
       ["down", res.down_time],
     ];
-    addSpectra(await Promise.all(times.map(([role, t]) => fetchSpectrum(id, t, role, peak.index))));
+    const spectra = await Promise.all(times.map(([role, t]) => fetchSpectrum(id, t, role, peak.index)));
+    if (epoch === sig.epoch) addSpectra(spectra);
   }, button);
 }
 
@@ -4496,6 +4540,7 @@ new ResizeObserver(() => {
 function dropSignalCache() {
   clearTimeout(sig.timer);
   sig.ticket += 1;
+  sig.epoch += 1;
   sig.peakCache = new Map();
   sig.purity = new Map();
   sig.key = "";

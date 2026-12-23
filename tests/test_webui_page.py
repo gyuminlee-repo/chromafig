@@ -872,8 +872,13 @@ class PageTest(ServerCase):
             render(await api("GET", "/api/injections"));
             await loadCalibration();
             const real = api;
+            const realSchedule = scheduleCalibration;
             const log = [];
             let posting = false;
+            // Reloads scheduled from here on: the deferred one is the only one (calib.timer
+            // holds an id from the load above whether or not a reload was deferred).
+            let scheduled = 0;
+            scheduleCalibration = () => { scheduled += 1; realSchedule(); };
             api = async (method, path, body) => {
               if (path.startsWith("/api/calibration")) log.push(`${method}${posting ? " during POST" : ""}`);
               if (method === "POST" && path === "/api/calibration") posting = true;
@@ -885,15 +890,98 @@ class PageTest(ServerCase):
               await change;
             } finally {
               api = real;
+              scheduleCalibration = realSchedule;
             }
             const row = [...document.querySelectorAll("#calib-standards tbody tr")].find((tr) => tr.textContent.includes("left out of fit"));
-            return { log, leftOut: Boolean(row), deferredReload: calib.timer !== null };
+            return { log, leftOut: Boolean(row), deferredReloads: scheduled };
             """
             % IDS[0]
         )
         self.assertEqual(state["log"], ["POST"])
         self.assertTrue(state["leftOut"])
-        self.assertTrue(state["deferredReload"])
+        self.assertEqual(state["deferredReloads"], 1)
+
+    def test_overlapping_change_replies_keep_the_newest_snapshot(self) -> None:
+        # Two cell edits overlap and the first reply arrives last: the table keeps the
+        # second edit, which the server holds, instead of showing it as not made.
+        self.load()
+        state = self.js(
+            f"""
+            const first = {json.dumps(IDS[0])}, second = {json.dumps(IDS[1])};
+            const real = fetchApi;
+            let release, firstAnswered;
+            const gate = new Promise((resolve) => {{ release = resolve; }});
+            const answered = new Promise((resolve) => {{ firstAnswered = resolve; }});
+            let calls = 0;
+            fetchApi = async (method, path, body) => {{
+              if (path !== "/api/edit") return real(method, path, body);
+              const n = ++calls;
+              const res = await real(method, path, body);
+              if (n === 1) {{ firstAnswered(); await gate; }}
+              return res;
+            }};
+            try {{
+              const one = sendEdit(first, "condition", "first");
+              await answered;
+              await sendEdit(second, "condition", "second");
+              release();
+              await one;
+            }} finally {{
+              fetchApi = real;
+            }}
+            const row = (id) => app.snap.injections.find((r) => r.injection_id === id);
+            return {{ first: row(first).condition, second: row(second).condition, undo: app.snap.undo }};
+            """
+        )
+        self.assertEqual(state["first"], "first")
+        self.assertEqual(state["second"], "second")
+        self.assertEqual(state["undo"], f"Condition of {IDS[1]} (1 row)")
+
+    def test_undo_waits_for_the_edit_sent_by_leaving_the_cell(self) -> None:
+        # Typing in a cell and clicking Undo sends the edit (change on blur) and then the
+        # undo: the undo goes after the edit has an answer, so it undoes that edit.
+        self.load()
+        before = self.injection(IDS[0])["condition"]
+        self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[1], "field": "condition", "value": "earlier"},
+        )
+        state = self.js(
+            f"""
+            render(await api("GET", "/api/injections"));
+            const real = fetchApi;
+            const realRender = render;
+            const sent = [];
+            let release, undoRendered, undoReplied = false;
+            const gate = new Promise((resolve) => {{ release = resolve; }});
+            const rendered = new Promise((resolve) => {{ undoRendered = resolve; }});
+            fetchApi = async (method, path, body) => {{
+              if (path === "/api/edit") {{ await gate; sent.push("edit"); }}
+              if (path !== "/api/undo") return real(method, path, body);
+              sent.push("undo");
+              const res = await real(method, path, body);
+              undoReplied = true;
+              return res;
+            }};
+            render = (snap) => {{ realRender(snap); if (undoReplied) undoRendered(); }};
+            try {{
+              const edit = sendEdit({json.dumps(IDS[0])}, "condition", "typed");
+              document.querySelector("#table-undo").click();
+              release();
+              await edit;
+              await rendered;
+            }} finally {{
+              fetchApi = real;
+              render = realRender;
+            }}
+            return {{ sent, report: document.querySelector("#map-report").textContent }};
+            """
+        )
+        self.assertEqual(state["sent"], ["edit", "undo"])
+        self.assertEqual(state["report"], f"Undone: Condition of {IDS[0]} (1 row).")
+        self.assertEqual(self.injection(IDS[0])["condition"], before)
+        self.assertEqual(self.injection(IDS[1])["condition"], "earlier")
 
     def test_overlapping_windows_are_listed_under_the_peak_table(self) -> None:
         self.load()
@@ -1032,6 +1120,69 @@ class PageTest(ServerCase):
         self.assertEqual(state["counts"], [3, 0, 3, 3])
         self.assertEqual(state["roles"], ["up", "apex", "down"])
         self.assertEqual(len(set(state["names"])), 1)
+
+    def test_spectra_refresh_keeps_the_list_and_the_newest_subtraction(self) -> None:
+        # Each spectrum reply waits until the test lets it go, so every order is set here.
+        self.load()
+        state = self.js(
+            """
+            const id = "%s";
+            const real = api;
+            const held = [];
+            let hold = false;
+            api = async (method, path, body) => {
+              if (path.startsWith("/api/spectrum")) {
+                const q = new URLSearchParams(path.split("?")[1]);
+                const ref = q.get("ref");
+                if (hold) await new Promise((resolve) => held.push(resolve));
+                return { id, t: Number(q.get("t")), wl: [200, 300, 400], a: [1, 2, 1], wl_quiet: null,
+                         ref: ref === "none" ? null : { text: `minus ${ref}` }, ref_note: null };
+              }
+              if (path.startsWith("/api/purity")) {
+                if (hold) await new Promise((resolve) => held.push(resolve));
+                return { index: 1, rt: 2.0, start: 1.9, end: 2.1, up_match: 999, down_match: 998,
+                         up_time: 1.95, apex_time: 2.0, down_time: 2.05, wl_range: [200, 400], wl_used: null };
+              }
+              return real(method, path, body);
+            };
+            const out = {};
+            try {
+              sig.spectra = [await fetchSpectrum(id, 2.0)];
+              hold = true;
+              // Two quick changes of the reference time; the first answer comes last.
+              $("#spec-ref").value = "time";
+              $("#spec-ref-time").value = "1.5";
+              const r1 = refreshSpectra();
+              $("#spec-ref-time").value = "1.8";
+              const r2 = refreshSpectra();
+              held[1](); await r2;
+              held[0](); await r1;
+              out.refs = sig.spectra.map((s) => s.ref);
+              // A purity spectrum added while a refresh is on its way stays in the list.
+              held.length = 0;
+              const r3 = refreshSpectra();
+              addSpectra([{ ...sig.spectra[0], key: 500, role: "apex", index: 1, ref: "baseline" }]);
+              held[0](); await r3;
+              out.roles = sig.spectra.map((s) => s.role);
+              // The sequence opens again while a refresh and a purity are on their way.
+              held.length = 0;
+              const r4 = refreshSpectra();
+              const purity = runPurity(id, { index: 1, rt: 2.0 }, null);
+              dropSignalCache();
+              resetSignal(app.snap);
+              hold = false;
+              for (const go of held) go();
+              await r4;
+              await purity;
+              out.afterOpen = { spectra: sig.spectra.length, purity: sig.purity.size };
+            } finally { api = real; }
+            return out;
+            """
+            % IDS[0]
+        )
+        self.assertEqual(state["refs"], ["1.8"])
+        self.assertEqual(state["roles"], ["", "apex"])
+        self.assertEqual(state["afterOpen"], {"spectra": 0, "purity": 0})
 
     def test_chromatogram_kind_has_a_legend_choice_kept_in_the_options(self) -> None:
         # R3-11: the Legend menu shows for the Chromatogram kind only and goes to the server.

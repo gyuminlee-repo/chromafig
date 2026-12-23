@@ -64,6 +64,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import warnings
 from collections import Counter
 from collections.abc import Sequence
@@ -236,6 +237,12 @@ class AppState:
         self.purities: dict[tuple[str, int], dict] = {}
         # Accepted changes since the last Save or the restore of a saved session.
         self.unsaved_changes = 0
+        # Raised under the lock by every POST and sent with each snapshot, so the page can
+        # tell which of two overlapping replies the server answered last (requests run on
+        # parallel threads and their replies can arrive in either order). It starts from
+        # the clock in ms (JSON numbers stay exact) so a restarted server never answers
+        # below the last snapshot an open page holds.
+        self.revision = int(time.time() * 1000)
         # When the open sequence was last saved to an output folder (UTC ISO), if known.
         self.last_saved_at: str | None = None
         # What the autosave file holds, as JSON text, so a request that changes nothing
@@ -2572,7 +2579,7 @@ class AppState:
 
     def snapshot(self) -> dict:
         if self.seq_dir is None:
-            return {"open": False, "error": self.error}
+            return {"open": False, "error": self.error, "revision": self.revision}
         views = self.views()
         hits = self.hits(views)
         included = set(self.included())
@@ -2625,6 +2632,7 @@ class AppState:
             "seq_dir": self.seq_dir,
             "default_output_dir": default_output_dir(self.seq_dir),
             "output_dir": self.output_dir_for(self.seq_dir),
+            "revision": self.revision,
             "edit_count": self.edit_count(),
             "unsaved_changes": self.unsaved_changes,
             "last_saved_at": self.last_saved_at,
@@ -4192,6 +4200,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and url.path.startswith("/api/"):
                 body = self._body()
                 with state.lock:
+                    state.revision += 1
                     held = (
                         state.hold_offer(bool(body.pop("discard", False)))
                         if url.path in CHANGE_PATHS
