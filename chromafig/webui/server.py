@@ -98,6 +98,8 @@ class Edit:
     role: str = "sample"
     include: bool = True
     concentration: float | None = None
+    # Trace colour the user picked in the signal view, "#rrggbb"; None means the default palette.
+    color: str | None = None
 
 
 class AppState:
@@ -145,6 +147,9 @@ class AppState:
             raise ApiError(f"Not a folder: {where}") from exc
         except PermissionError as exc:
             raise ApiError(f"Cannot read {where}: permission denied.") from exc
+        except OSError as exc:
+            # 빈 CD 드라이브, 끊긴 네트워크 드라이브
+            raise ApiError(f"Cannot read {where}: {exc.strerror or exc}") from exc
         entries = []
         for entry in children:
             if entry.name.upper().endswith(".D"):
@@ -162,6 +167,7 @@ class AppState:
             "parent": parent if parent != where else None,
             "sequence": _holds_injections(where),
             "entries": entries,
+            "roots": _roots(),
         }
 
     def open(self, path: object) -> None:
@@ -252,10 +258,12 @@ class AppState:
             if not math.isfinite(number) or number < 0:
                 raise ApiError("concentration must be 0 or more.")
             record.concentration = number + 0.0
+        elif field == "color":
+            record.color = None if value is None or value == "" else _hex_color(value)
         else:
             raise ApiError(
                 f"Field {field!r} is not editable. Editable fields: "
-                f"{', '.join((*TEXT_FIELDS, 'role', 'include', 'concentration'))}."
+                f"{', '.join((*TEXT_FIELDS, 'role', 'include', 'concentration', 'color'))}."
             )
 
     def set_unit(self, unit: object) -> None:
@@ -630,12 +638,13 @@ class AppState:
         else:
             y_label = "Absorbance (mAU)"
         triples = [(s["label"], _array(s["t"]), _array(s["y"])) for s in series]
+        colors = _color_list(body.get("colors"), len(triples))
         return self._write_figure(
             body.get("output_dir"),
             bool(body.get("overwrite")),
             f"view_{x_lo:.2f}-{x_hi:.2f}min",
             lambda: figure.view_signals(
-                triples, (x_lo, x_hi), y_range, mode, offset, y_label
+                triples, (x_lo, x_hi), y_range, mode, offset, y_label, colors
             ),
         )
 
@@ -652,12 +661,16 @@ class AppState:
                 raise ApiError(f"Spectrum {n} needs a label.")
             spec = self.spectrum(item.get("id"), item.get("t"))
             triples.append((label.strip(), _array(spec["wl"]), _array(spec["a"])))
+        given = [item.get("color") for item in items]
+        colors = (
+            None if all(c is None for c in given) else _color_list(given, len(given))
+        )
         normalize = bool(body.get("normalize"))
         return self._write_figure(
             body.get("output_dir"),
             bool(body.get("overwrite")),
             f"spectra_{len(triples)}",
-            lambda: figure.view_spectra(triples, normalize),
+            lambda: figure.view_spectra(triples, normalize, colors),
         )
 
     def _output_dir(self, output_dir: object) -> Path:
@@ -729,6 +742,7 @@ class AppState:
                     "role": record.role,
                     "include": record.include,
                     "concentration": record.concentration,
+                    "color": record.color,
                     "has_signal": len(inj.signal) > 0,
                     "has_dad": inj.injection_id in self.has_dad,
                     "hits": by_injection.get(inj.injection_id, {}),
@@ -925,6 +939,7 @@ class AppState:
                     "role": r.role,
                     "include": r.include,
                     "concentration": r.concentration,
+                    "color": r.color,
                     "chosen_peak": chosen.get(inj_id, {}),
                 }
                 for inj_id, r in self.edits.items()
@@ -1006,6 +1021,26 @@ def _range(value: object, name: str) -> tuple[float, float]:
     return lo, hi
 
 
+_HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def _hex_color(value: object) -> str:
+    if not isinstance(value, str) or not _HEX_COLOR.fullmatch(value):
+        raise ApiError(f"Colours must be written as #rrggbb, got {value!r}.")
+    return value.lower()
+
+
+def _color_list(value: object, count: int) -> list[str] | None:
+    """Colours for count series in order, or None when the request sends none."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) != count:
+        raise ApiError(
+            f"colors must be a list of {count} #rrggbb values, one per trace."
+        )
+    return [_hex_color(v) for v in value]
+
+
 def _id_list(value: object) -> list[str]:
     """Injection ids from a list or a comma separated string, duplicates dropped."""
     if isinstance(value, str):
@@ -1018,6 +1053,45 @@ def _id_list(value: object) -> list[str]:
 def _user_path(path: str) -> str:
     """화면에서 들어온 경로. Windows 탐색기에서 복사하면 붙는 따옴표를 떼고 ~ 를 풀어 절대 경로로 바꾼다."""
     return os.path.abspath(os.path.expanduser(path.strip().strip('"')))
+
+
+def _roots() -> list[dict]:
+    """탐색기에서 고를 시작점. Windows 는 드라이브, 그 밖에는 홈, / 와 마운트된 볼륨.
+
+    폴더를 위로만 따라가면 C:\\ 에서 D:\\ 로 건너갈 수 없어서 따로 준다.
+    """
+    if os.name == "nt":
+        listdrives = getattr(os, "listdrives", None)
+        drives = (
+            listdrives()
+            if listdrives
+            else [
+                f"{c}:\\"
+                for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                if os.path.exists(f"{c}:\\")
+            ]
+        )
+        return [{"name": d.rstrip("\\"), "path": d} for d in drives]
+    home = os.path.expanduser("~")
+    roots = [{"name": "Home", "path": home}, {"name": "/", "path": "/"}]
+    # macOS 외장 볼륨, WSL 의 Windows 드라이브(/mnt/c), Linux 이동식 디스크.
+    # 없거나 못 읽는 기준 폴더는 목록에 넣지 않는다.
+    bases = [
+        "/Volumes",
+        "/mnt",
+        "/media",
+        os.path.join("/media", os.path.basename(home)),
+    ]
+    for base in bases:
+        if not (os.path.isdir(base) and os.access(base, os.R_OK | os.X_OK)):
+            continue
+        with os.scandir(base) as it:
+            found = sorted(
+                e.path for e in it if e.is_dir() and not e.name.startswith(".")
+            )
+        known = {r["path"] for r in roots}
+        roots += [{"name": p, "path": p} for p in found if p not in known]
+    return roots
 
 
 def _holds_injections(folder: str) -> bool:

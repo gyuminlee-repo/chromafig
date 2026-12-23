@@ -14,6 +14,7 @@ import urllib.request
 from unittest import mock
 
 from chromafig import cli, session
+from chromafig.webui import server as server_module
 from chromafig.webui.server import STATIC_DIR, ChromafigServer, create_server
 from tests.conftest_paths import reference_sequence
 from tests.test_reader import _write_cdf, _write_d
@@ -476,6 +477,25 @@ class SignalApiTest(ServerCase):
             "GET", f"/api/browse?{_query(path=os.path.join(root, 'nope'))}", expect=400
         )
         self.assertIn("No such folder", err["error"])
+        # Walking up never leaves a drive, so the payload lists the places to jump to.
+        roots = [r["path"] for r in data["roots"]]
+        self.assertIn(os.path.expanduser("~"), roots)
+        self.assertIn("/", roots)
+
+    def test_browse_roots_are_drives_on_windows(self) -> None:
+        with (
+            mock.patch.object(server_module.os, "name", "nt"),
+            mock.patch.object(
+                server_module.os,
+                "listdrives",
+                create=True,
+                return_value=["C:\\", "D:\\"],
+            ),
+        ):
+            roots = server_module._roots()
+        self.assertEqual(
+            roots, [{"name": "C:", "path": "C:\\"}, {"name": "D:", "path": "D:\\"}]
+        )
 
     def test_concentration_edit(self) -> None:
         snap = self.call(
@@ -624,6 +644,35 @@ class SignalApiTest(ServerCase):
         files = self.call("POST", "/api/view-figure", overlay)["files"]
         self.assertEqual(os.path.basename(files[0]), "view_0.00-6.00min.svg")
 
+    def test_trace_color_edit_and_session(self) -> None:
+        self.open_and_define()
+        snap = self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "color", "value": "#A1B2C3"},
+        )
+        self.assertEqual(snap["injections"][0]["color"], "#a1b2c3")
+        for value in ("red", "#12345", "#1234567", 5, True):
+            err = self.call(
+                "POST",
+                "/api/edit",
+                {"injection_id": IDS[0], "field": "color", "value": value},
+                expect=400,
+            )
+            self.assertIn("#rrggbb", err["error"])
+        out = os.path.join(self.tmp, "out")
+        self.call("POST", "/api/save", {"output_dir": out})
+        with open(os.path.join(out, "chromafig.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)["injections"]
+        self.assertEqual(saved[IDS[0]]["color"], "#a1b2c3")
+        self.assertIsNone(saved[IDS[1]]["color"])
+        snap = self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "color", "value": None},
+        )
+        self.assertIsNone(snap["injections"][0]["color"])
+
     def test_view_figure_rejects_bad_requests(self) -> None:
         out = os.path.join(self.tmp, "out")
         base = {
@@ -642,6 +691,8 @@ class SignalApiTest(ServerCase):
             ({"output_dir": self.seq}, "other than the sequence folder"),
             ({"output_dir": os.path.join(self.seq, "sub")}, "inside it"),
             ({"offset": True}, "offset must be a number"),
+            ({"colors": ["#000000", "#ffffff"]}, "list of 1 #rrggbb"),
+            ({"colors": ["blue"]}, "#rrggbb"),
         ):
             err = self.call("POST", "/api/view-figure", {**base, **change}, expect=400)
             self.assertIn(needle, err["error"])

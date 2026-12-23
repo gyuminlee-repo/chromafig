@@ -121,11 +121,13 @@ def view_signals(
     mode: str = "overlay",
     offset: float = 0.0,
     y_label: str = "Absorbance (mAU)",
+    colors: Sequence[str] | None = None,
 ) -> Figure:
     """Zoomed view of signals; only data inside x_range is drawn.
 
     mode 'stack' adds i*offset to series i in list order. y_range None
     autoscales on the visible (offset) data. Repeated labels are drawn as given.
+    colors, one per series, match the on-screen traces; None uses the style cycle.
     """
     if mode not in ("overlay", "stack"):
         raise ValueError(f"mode must be 'overlay' or 'stack', got {mode!r}")
@@ -138,7 +140,9 @@ def view_signals(
         if mode == "stack":
             values = values + i * offset
         mask = (time >= x_lo) & (time <= x_hi)
-        ax.plot(time[mask], values[mask], label=label)
+        ax.plot(
+            time[mask], values[mask], label=label, color=colors[i] if colors else None
+        )
         if mask.any():
             y_in_view.append(values[mask])
 
@@ -160,16 +164,22 @@ def view_signals(
 def view_spectra(
     series: Sequence[tuple[str, np.ndarray, np.ndarray]],
     normalize: bool = False,
+    colors: Sequence[str] | None = None,
 ) -> Figure:
     """Overlay of spectra; normalize scales each series to max |value| = 1."""
     fig, ax = _series_figure([label for label, _, _ in series])
-    for label, wavelengths, absorbance in series:
+    for i, (label, wavelengths, absorbance) in enumerate(series):
         absorbance = np.asarray(absorbance, dtype=float)
         if normalize:
             peak = float(np.max(np.abs(absorbance))) if absorbance.size else 0.0
             if peak > 0:
                 absorbance = absorbance / peak
-        ax.plot(np.asarray(wavelengths, dtype=float), absorbance, label=label)
+        ax.plot(
+            np.asarray(wavelengths, dtype=float),
+            absorbance,
+            label=label,
+            color=colors[i] if colors else None,
+        )
     ax.set_xlabel("Wavelength (nm)")
     ax.set_ylabel("Normalized absorbance" if normalize else "Absorbance (mAU)")
     if series:

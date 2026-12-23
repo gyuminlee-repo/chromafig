@@ -18,6 +18,21 @@
 
   <div id="error" class="alert alert--error" role="alert" hidden></div>
 
+  <div class="layout">
+  <aside class="sidebar browser" id="browser" aria-label="Data folders">
+    <div class="sidebar__head">
+      <h2 class="sidebar__title">Data folders</h2>
+      <button type="button" class="btn btn--ghost" id="browse-close" title="Hide the folder panel">Hide</button>
+    </div>
+    <div class="browser__bar">
+      <select class="input browser__root" id="browse-root" aria-label="Drive or volume"></select>
+      <button type="button" class="btn" id="browse-up" title="Parent folder">Up</button>
+    </div>
+    <code class="browser__path" id="browse-path"></code>
+    <p class="signal__note">Folders with .D injections are sequences; click one to open it.</p>
+    <ul class="browser__list" id="browse-list"></ul>
+  </aside>
+
   <main class="steps">
     <section class="step" id="step-open" aria-labelledby="h-open">
       <div class="step__index" aria-hidden="true">01</div>
@@ -29,18 +44,9 @@
             <input id="seq-path" class="input input--mono" type="text" autocomplete="off" spellcheck="false"
                    placeholder="Path that contains the *.D folders and the *.aia export">
           </label>
-          <button class="btn" type="button" id="browse-open">Browse</button>
+          <button class="btn" type="button" id="browse-open" hidden>Show folders</button>
           <button class="btn btn--primary" type="submit">Load</button>
         </form>
-        <div class="panel browser" id="browser" hidden>
-          <div class="browser__bar">
-            <button type="button" class="btn" id="browse-up">Up</button>
-            <code class="browser__path" id="browse-path"></code>
-            <button type="button" class="btn btn--ghost" id="browse-close">Close</button>
-          </div>
-          <p class="signal__note">Folders that contain .D injections are marked as sequences; click one to open it.</p>
-          <ul class="browser__list" id="browse-list"></ul>
-        </div>
         <dl id="acquisition" class="chips" hidden></dl>
         <ul id="warnings" class="notes" hidden></ul>
       </div>
@@ -113,11 +119,13 @@
               </label>
             </div>
             <div class="signal__actions">
+              <button type="button" class="btn" id="sig-colors-reset" title="Give every trace its default colour again">Reset colours</button>
               <button type="button" class="btn" id="sig-reset">Reset zoom</button>
               <button type="button" class="btn btn--primary" id="sig-save">Save this view</button>
             </div>
           </div>
           <p class="signal__note signal__note--warn" id="sig-dad-hint" hidden></p>
+          <p class="signal__common" id="sig-common" hidden></p>
           <ol class="signal__headers" id="sig-headers" aria-label="Shown signals"></ol>
           <div class="signal__plot" id="sig-plot" aria-label="Signal plot"></div>
           <p class="viewer__empty signal__empty" id="sig-empty">Click an injection name in the table to show its signal. Ctrl+click or Shift+click adds more to the overlay.</p>
@@ -305,6 +313,7 @@
       </div>
     </section>
   </main>
+  </div>
 
   <script src="/vendor/uplot/uPlot.iife.min.js"></script>
   <script src="/app.js"></script>

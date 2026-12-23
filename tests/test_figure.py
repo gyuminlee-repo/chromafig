@@ -8,6 +8,7 @@ matplotlib.use("Agg")
 
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.colors import to_hex
 from matplotlib.container import BarContainer, ErrorbarContainer
 from matplotlib.text import Text
 
@@ -253,6 +254,17 @@ class FigureTests(unittest.TestCase):
             zip(stacked.axes[0].lines, overlay.axes[0].lines)
         ):
             np.testing.assert_allclose(line.get_ydata(), flat.get_ydata() + i * 5.0)
+
+    def test_view_figures_use_the_given_colours(self):
+        colors = ["#123456", "#abcdef"]
+        fig = figure.view_signals(
+            self._signal_series(["a", "b"]), (0.0, 10.0), colors=colors
+        )
+        drawn = [to_hex(line.get_color()) for line in fig.axes[0].lines]
+        self.assertEqual(drawn, colors)
+        spectra = figure.view_spectra(self._spectrum_series(["a", "b"]), colors=colors)
+        drawn = [to_hex(line.get_color()) for line in spectra.axes[0].lines]
+        self.assertEqual(drawn, colors)
 
     def test_view_signals_repeated_labels_are_all_drawn(self):
         fig = figure.view_signals(self._signal_series(["x", "x"]), (0.0, 10.0))

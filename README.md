@@ -70,9 +70,12 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
 
 ## Six steps on screen
 
-1. Choose the sequence folder: paste its path, or click Browse and walk the folders.
-   Folders that hold .D injections are marked as sequences and open with one click.
-   The injection table appears.
+1. Choose the sequence folder: paste its path, or pick it in the Data folders panel on
+   the left, as in the ChemStation navigation tree. Folders that hold .D injections are
+   marked as sequences and open with one click; the open one stays highlighted. The
+   drive menu at the top of the panel switches drives (C:, D:, network drives on
+   Windows; home, / and mounted volumes on macOS and Linux). Hide closes the panel and
+   Show folders brings it back. The injection table appears.
 2. Edit sample names and conditions in the table, and tick the injections to include
    in the figures. Import sample map (CSV) replaces names, conditions, roles, standard
    concentrations and include flags in one step when the ChemStation sequence names
@@ -97,10 +100,15 @@ The chromatogram panel works like the ChemStation signal view.
 - Click an injection name to focus it. Ctrl+click (Cmd+click on a Mac) adds or removes
   an injection from the overlay, and Shift+click adds every row since the last click,
   as in the ChemStation sequence table. The Overlay column does the same with ticks.
-- Every drawn trace gets its ChemStation marks in its own colour: RT labels, the
-  integration baseline and drop lines at the peak start and end. A header line above
-  the plot names each trace the way ChemStation does, for example
-  `DAD1 A, Sig=280,4 Ref=off (sequence\001-INJ-1.D)`.
+- Every drawn trace gets its own colour, and no two traces share one: the first ten
+  use the matplotlib default palette and each further trace takes the colour farthest
+  from those already used. Its ChemStation marks (RT labels, the integration baseline
+  and drop lines at the peak start and end) use the same colour.
+- The key above the plot shows the part of the ChemStation header that every trace
+  shares once, for example `DAD1 A, Sig=280,4 Ref=off  ·  sequence`, then one chip per
+  trace with its colour, injection number and sample name. Hover a chip for the full
+  header. Click the colour square of a chip to change the colour of that trace; saved figures
+  use the same colours. Reset colours returns to the defaults.
 - The peak table lists one drawn injection at a time; pick it from the menu above the
   table. It includes the ChemStation peak Type (BB, BV, VV, VB).
 - Drag a box to zoom, use the mouse wheel to zoom in and out, and double-click to

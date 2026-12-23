@@ -127,6 +127,10 @@ function render(snap) {
   }
   setLocked(false);
   if (document.activeElement !== $("#seq-path")) $("#seq-path").value = snap.seq_dir;
+  if (app.seqDir !== snap.seq_dir) {
+    app.seqDir = snap.seq_dir;
+    browseTo("");
+  }
   if (app.outDirFor !== snap.seq_dir) {
     $("#out-dir").value = snap.default_output_dir;
     app.outDirFor = snap.seq_dir;
@@ -769,7 +773,12 @@ const DEFAULT_OFFSET_FRACTION = 0.1;
 const Y_PAD_BELOW = 0.05;
 const Y_PAD_ABOVE = 0.25;
 const SPECTRA_CAP = 8;
-const TRACE_COUNT = 8;
+// The same ten colours as the saved-figure style (styles/default.mplstyle), so screen and figure agree.
+const TRACE_PALETTE = [
+  "#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd",
+  "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+];
+const EXTRA_COLORS = [];
 
 const sig = {
   checked: new Set(),
@@ -794,6 +803,9 @@ const sig = {
   spectrumKey: 0,
   specPlot: null,
   normalize: false,
+  // Default colour per injection, fixed the first time it is drawn so adding or removing other
+  // traces never recolours it. A colour the user picks is kept in the table edits instead.
+  autoColor: new Map(),
 };
 
 function cssVar(name) {
@@ -808,8 +820,70 @@ function remPx(name) {
   return parseFloat(cssVar(name)) * parseFloat(getComputedStyle(document.documentElement).fontSize);
 }
 
-function traceColor(i) {
-  return cssVar(`--trace-${(i % TRACE_COUNT) + 1}`);
+function hslHex(hue, saturation, lightness) {
+  const a = saturation * Math.min(lightness, 1 - lightness);
+  const channel = (n) => {
+    const k = (n + hue / 30) % 12;
+    const v = lightness - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return Math.round(v * 255).toString(16).padStart(2, "0");
+  };
+  return `#${channel(0)}${channel(8)}${channel(4)}`;
+}
+
+function hexLab(hex) {
+  const lin = [1, 3, 5].map((i) => {
+    const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  const xyz = [
+    (0.4124 * lin[0] + 0.3576 * lin[1] + 0.1805 * lin[2]) / 0.95047,
+    0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2],
+    (0.0193 * lin[0] + 0.1192 * lin[1] + 0.9505 * lin[2]) / 1.08883,
+  ].map((v) => (v > 0.008856 ? Math.cbrt(v) : 7.787 * v + 16 / 116));
+  return [116 * xyz[1] - 16, 500 * (xyz[0] - xyz[1]), 200 * (xyz[1] - xyz[2])];
+}
+
+/* Colour number n. Past the ten palette colours each new colour is the candidate (dark and mid
+   tones that read on the light background) farthest in CIELAB from every colour already used,
+   so the 11th, 12th ... traces do not look like earlier ones. The list is deterministic. */
+function paletteColor(n) {
+  if (n < TRACE_PALETTE.length) return TRACE_PALETTE[n];
+  while (EXTRA_COLORS.length <= n - TRACE_PALETTE.length) {
+    const used = [...TRACE_PALETTE, ...EXTRA_COLORS].map(hexLab);
+    let best = null;
+    let bestGap = -1;
+    for (let hue = 0; hue < 360; hue += 6) {
+      for (const light of [0.28, 0.4, 0.52]) {
+        const hex = hslHex(hue, 0.75, light);
+        const lab = hexLab(hex);
+        const gap = Math.min(...used.map((u) => Math.hypot(u[0] - lab[0], u[1] - lab[1], u[2] - lab[2])));
+        if (gap > bestGap) {
+          best = hex;
+          bestGap = gap;
+        }
+      }
+    }
+    EXTRA_COLORS.push(best);
+  }
+  return EXTRA_COLORS[n - TRACE_PALETTE.length];
+}
+
+function colorOf(id) {
+  const chosen = rowOf(id)?.color;
+  if (chosen) return chosen;
+  if (!sig.autoColor.has(id)) sig.autoColor.set(id, paletteColor(sig.autoColor.size));
+  return sig.autoColor.get(id);
+}
+
+async function resetColors() {
+  const chosen = app.snap.injections.filter((row) => row.color).map((row) => row.injection_id);
+  sig.autoColor = new Map();
+  await run(async () => {
+    let snap = null;
+    for (const id of chosen) snap = await api("POST", "/api/edit", { injection_id: id, field: "color", value: null });
+    if (snap) render(snap);
+    else drawSignal();
+  });
 }
 
 function contentWidth(holder) {
@@ -851,6 +925,7 @@ function resetSignal(snap) {
   sig.center = snap.dad_default.center;
   sig.bw = snap.dad_default.bandwidth;
   sig.spectra = [];
+  sig.autoColor = new Map();
   $("#sig-source").value = "aia";
   $("#sig-center").value = sig.center ?? "";
   $("#sig-bw").value = sig.bw ?? "";
@@ -1038,6 +1113,42 @@ function stackOffsets() {
   return sig.series.map((_, i) => (sig.layout === "stack" ? i * sig.offset : 0));
 }
 
+/* Colour key above the plot. The ChemStation header "DAD1 A, Sig=280,4 Ref=off (seq\\001-....D)"
+   repeats the detector and folder for every trace, so the shared part is shown once and each
+   trace becomes a chip: colour swatch (click to change), injection number and sample name.
+   The full header stays in the chip tooltip. */
+function renderTraceKey() {
+  const split = sig.series.map((s) => {
+    const header = s.header ?? s.label;
+    const cut = header.lastIndexOf(" (");
+    const signal = cut > 0 ? header.slice(0, cut) : "";
+    const path = cut > 0 ? header.slice(cut + 2, -1) : "";
+    const folder = path.includes("\\") ? path.slice(0, path.lastIndexOf("\\")) : "";
+    return { signal, folder };
+  });
+  const shared = (key) => (split.length && split.every((p) => p[key] === split[0][key]) ? split[0][key] : "");
+  const common = [shared("signal"), shared("folder")].filter(Boolean).join("  ·  ");
+  $("#sig-common").textContent = common;
+  $("#sig-common").hidden = !common;
+  $("#sig-headers").replaceChildren(
+    ...sig.series.map((s) => {
+      const color = colorOf(s.id);
+      const swatch = el("input", {
+        type: "color",
+        className: "signal__swatch",
+        value: color,
+        title: "Change the colour of this trace",
+        "aria-label": `Colour of ${s.label}`,
+        onchange: (event) => sendEdit(s.id, "color", event.target.value),
+      });
+      const number = s.id.match(/^\d+/)?.[0];
+      const chip = el("li", { className: "signal__chip", title: s.header ?? s.label }, swatch, number ? `${number} ${s.label}` : s.label);
+      chip.style.color = color;
+      return chip;
+    }),
+  );
+}
+
 function drawSignal() {
   const holder = $("#sig-plot");
   const keep = sig.zoomed && sig.plot ? [sig.plot.scales.x.min, sig.plot.scales.x.max] : null;
@@ -1049,13 +1160,7 @@ function drawSignal() {
   $("#sig-empty").hidden = !empty;
   $("#sig-save").disabled = empty;
   $("#sig-reset").disabled = empty;
-  $("#sig-headers").replaceChildren(
-    ...sig.series.map((s, i) => {
-      const line = el("li", {}, s.header ?? s.label);
-      line.style.color = traceColor(i);
-      return line;
-    }),
-  );
+  renderTraceKey();
   if (empty) return;
 
   const offsets = stackOffsets();
@@ -1069,7 +1174,7 @@ function drawSignal() {
       const focused = s.id === sig.focus;
       return {
         label: s.label,
-        stroke: traceColor(i),
+        stroke: colorOf(s.id),
         width: cssNumber(focused ? "--trace-width-focus" : "--trace-width"),
         alpha: dim && !focused ? cssNumber("--trace-dim-opacity") : 1,
         spanGaps: true,
@@ -1168,7 +1273,7 @@ function drawPeakMarks(u) {
   const offsets = stackOffsets();
   sig.series.forEach((trace, index) => {
     const data = sig.peakCache.get(trace.id);
-    if (data) drawTraceMarks(u, trace, data.peaks, offsets[index], traceColor(index));
+    if (data) drawTraceMarks(u, trace, data.peaks, offsets[index], colorOf(trace.id));
   });
 }
 
@@ -1342,7 +1447,7 @@ function renderSpectra() {
           "Remove",
         ),
       );
-      item.style.setProperty("--swatch", traceColor(i));
+      item.style.setProperty("--swatch", paletteColor(i));
       return item;
     }),
   );
@@ -1364,7 +1469,7 @@ function renderSpectra() {
         { label: "Wavelength (nm)", value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(0)) },
         ...sig.spectra.map((s, i) => ({
           label: s.label,
-          stroke: traceColor(i),
+          stroke: paletteColor(i),
           width: cssNumber("--trace-width"),
           spanGaps: true,
           points: { show: false },
@@ -1391,6 +1496,7 @@ async function saveView(button) {
   if (!u) return;
   const body = {
     ids: sig.series.map((s) => s.id),
+    colors: sig.series.map((s) => colorOf(s.id)),
     source: sig.source,
     center: sig.center,
     bw: sig.bw,
@@ -1408,7 +1514,7 @@ async function saveView(button) {
 
 async function saveSpectra(button) {
   const body = {
-    items: sig.spectra.map(({ id, t, label }) => ({ id, t, label })),
+    items: sig.spectra.map(({ id, t, label }, i) => ({ id, t, label, color: paletteColor(i) })),
     normalize: sig.normalize,
     output_dir: $("#out-dir").value,
   };
@@ -1453,6 +1559,7 @@ for (const [selector, field] of [
 }
 
 $("#sig-reset").addEventListener("click", resetZoom);
+$("#sig-colors-reset").addEventListener("click", resetColors);
 $("#sig-peaks-target").addEventListener("change", (event) => {
   sig.tableId = event.target.value;
   $("#sig-purity").hidden = true;
@@ -1500,44 +1607,64 @@ $("#open-form").addEventListener("submit", async (event) => {
   }, event.submitter);
 });
 
-/* Folder browser: walk the data folders the way the ChemStation tree does and open a sequence. */
+/* Folder panel: walk the data folders the way the ChemStation navigation tree does and open a
+   sequence with one click. The drive list jumps between drives (C:, D:, network drives) and on
+   macOS or Linux between home, / and mounted volumes; walking up alone never leaves a drive. */
+function setBrowserShown(shown) {
+  $("#browser").hidden = !shown;
+  $("#browse-open").hidden = shown;
+}
+
 async function browseTo(path) {
   await run(async () => {
     const data = await api("GET", `/api/browse?${new URLSearchParams({ path: path ?? "" })}`);
     $("#browse-path").textContent = data.path;
     $("#browse-up").disabled = !data.parent;
     $("#browse-up").onclick = () => browseTo(data.parent);
-    const item = (label, sequence, onclick) =>
+    const lower = (p) => p.toLowerCase();
+    const under = (root) => {
+      const r = lower(root.path).replace(/[\\/]+$/, "");
+      const p = lower(data.path);
+      return p === r || p.startsWith(`${r}/`) || p.startsWith(`${r}\\`) || r === "";
+    };
+    const current = data.roots.filter(under).sort((a, b) => b.path.length - a.path.length)[0];
+    $("#browse-root").replaceChildren(
+      ...data.roots.map((r) => el("option", { value: r.path, selected: r === current }, r.name)),
+    );
+    const item = (label, sequence, path, onclick) =>
       el(
         "li",
         {},
         el(
           "button",
-          { type: "button", className: `browser__item${sequence ? " browser__item--seq" : ""}`, onclick },
+          {
+            type: "button",
+            title: path,
+            className: `browser__item${sequence ? " browser__item--seq" : ""}${path === app.seqDir ? " browser__item--current" : ""}`,
+            onclick,
+          },
           label,
           sequence ? el("span", { className: "browser__tag" }, "sequence") : "",
         ),
       );
     const items = data.entries.map((e) =>
-      item(e.name, e.sequence, () => (e.sequence ? openSequence(e.path) : browseTo(e.path))),
+      item(e.name, e.sequence, e.path, () => (e.sequence ? openSequence(e.path) : browseTo(e.path))),
     );
-    if (data.sequence) items.unshift(item("Open this folder", true, () => openSequence(data.path)));
+    if (data.sequence) items.unshift(item("Open this folder", true, data.path, () => openSequence(data.path)));
     if (items.length === 0) items.push(el("li", { className: "browser__empty" }, "No sub-folders here."));
     $("#browse-list").replaceChildren(...items);
-    $("#browser").hidden = false;
   });
 }
 
 function openSequence(path) {
   $("#seq-path").value = path;
-  $("#browser").hidden = true;
   $("#open-form").requestSubmit();
 }
 
-$("#browse-open").addEventListener("click", () => browseTo($("#seq-path").value.trim()));
-$("#browse-close").addEventListener("click", () => {
-  $("#browser").hidden = true;
-});
+$("#browse-root").addEventListener("change", (event) => browseTo(event.target.value));
+$("#browse-open").addEventListener("click", () => setBrowserShown(true));
+$("#browse-close").addEventListener("click", () => setBrowserShown(false));
+browseTo("");
 
 /* Sample map: a CSV with one row per injection replaces names, conditions, roles,
    concentrations and include flags in one step. The server checks every row first and
