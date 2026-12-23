@@ -487,13 +487,79 @@ class AutosaveTest(SessionFlowCase):
         snap = self.call("POST", "/api/open", {"path": self.seq})
         offer = snap["session_offer"]
         self.assertIs(offer["autosave"], True)
-        # Editing first writes the new state over the autosave file; Restore still brings
-        # back what was offered.
-        self.edit(IDS[1], "condition", "typed now")
+        # A change confirmed over the offer writes the new state over the autosave file;
+        # Restore still brings back what was offered.
+        self.call(
+            "POST",
+            "/api/edit",
+            {
+                "injection_id": IDS[1],
+                "field": "condition",
+                "value": "typed now",
+                "discard": True,
+            },
+        )
         snap = self.call("POST", "/api/restore", {"path": offer["path"]})
         rows = self.rows(snap)
         self.assertEqual(rows[IDS[0]]["condition"], "from before")
         self.assertEqual(rows[IDS[1]]["condition"], "trp 0")
+
+    def test_a_change_before_restore_asks_before_it_replaces_the_offered_autosave(
+        self,
+    ) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        for injection_id in IDS[:3]:
+            self.edit(injection_id, "condition", f"kept {injection_id}")
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(snap["session_offer"]["changes"], 3)
+
+        # The first change while the 3 are on offer asks and changes nothing.
+        err = self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "sample_name", "value": "renamed now"},
+            expect=409,
+        )
+        self.assertEqual(err["confirm"], "discard")
+        self.assertEqual(err["changes"], 3)
+        self.assertIn("3 changes not saved", err["error"])
+        snap = self.call("GET", "/api/injections")
+        self.assertNotEqual(self.rows(snap)[IDS[0]]["sample_name"], "renamed now")
+        self.assertEqual(snap["unsaved_changes"], 0)
+        self.assertEqual(snap["edit_count"], 0)
+        kept = json.loads(autosave_path(self.seq).read_text(encoding="utf-8"))
+        self.assertEqual(kept["unsaved_changes"], 3)
+
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(snap["session_offer"]["changes"], 3)
+
+        # Confirmed, the change goes ahead (discard is not a statistics option) and
+        # replaces the autosave; later changes in this run are not asked about again.
+        snap = self.call("POST", "/api/statistics", {"enabled": True, "discard": True})
+        self.assertEqual(snap["unsaved_changes"], 1)
+        snap = self.edit(IDS[0], "sample_name", "renamed now")
+        self.assertEqual(snap["unsaved_changes"], 2)
+        self.restart()
+        snap = self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(snap["session_offer"]["changes"], 2)
+
+    def test_opening_another_sequence_starts_from_default_statistics(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.call(
+            "POST",
+            "/api/statistics",
+            {"enabled": True, "reference": "ctrl-from-A", "show_ns": True},
+        )
+        other_root = os.path.join(self.tmp, "other")
+        os.makedirs(other_root)
+        other = build_sequence(other_root)
+        snap = self.call("POST", "/api/open", {"path": other, "discard": True})
+        self.assertEqual(
+            self.server.state.statistics, server_module._default_statistics()
+        )
+        self.assertEqual(snap["edit_count"], 0)
 
 
 class OpenFolderTest(SessionFlowCase):

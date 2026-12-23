@@ -1045,7 +1045,17 @@ class PageTest(ServerCase):
             const shown = !field.hidden;
             const menu = document.querySelector("#fig-legend");
             menu.value = "inside";
-            menu.dispatchEvent(new Event("change"));
+            // The change handler posts at once; wait for that request, not for a tick.
+            const real = api;
+            let sent = null;
+            api = (method, path, body) => {
+              const reply = real(method, path, body);
+              if (path === "/api/figure-options") sent = reply;
+              return reply;
+            };
+            try { menu.dispatchEvent(new Event("change")); } finally { api = real; }
+            if (!sent) return { shown, kept: "no request", hiddenForQuant: field.hidden };
+            await sent;
             await settle();
             const snap = await api("GET", "/api/injections");
             document.querySelector('[data-kind="quant"]').click();
@@ -1317,6 +1327,38 @@ class PageTest(ServerCase):
             ),
             text,
         )
+
+    def test_a_change_over_the_offered_autosave_asks_and_cancel_keeps_it(self) -> None:
+        # The reload offers the change kept in the autosave; the first change after it asks
+        # before it replaces that autosave. Cancel changes nothing, OK sends it again.
+        self.load()
+        self.call("POST", "/api/open", {"path": self.seq, "discard": True})
+        body = {"injection_id": IDS[0], "field": "condition", "value": "typed now"}
+        state = self.js(
+            f"""
+            render(await api("GET", "/api/injections"));
+            const asked = [];
+            const original = window.confirm;
+            const attempt = async (answer) => {{
+              window.confirm = (message) => {{ asked.push(message); return answer; }};
+              try {{ await api("POST", "/api/edit", {json.dumps(body)}); return "changed"; }}
+              catch (error) {{ return error.message; }}
+              finally {{ window.confirm = original; }}
+            }};
+            const cancelled = await attempt(false);
+            const condition = app.snap.injections.find((r) => r.injection_id === {json.dumps(IDS[0])}).condition;
+            const confirmed = await attempt(true);
+            return {{ asked, cancelled, condition, confirmed }};
+            """
+        )
+        self.assertEqual(len(state["asked"]), 2)
+        self.assertTrue(state["asked"][0].startswith("Make this change? It replaces"))
+        self.assertTrue(
+            state["cancelled"].startswith("Not changed."), state["cancelled"]
+        )
+        self.assertNotEqual(state["condition"], "typed now")
+        self.assertEqual(state["confirmed"], "changed")
+        self.assertEqual(self.injection(IDS[0])["condition"], "typed now")
 
     def test_save_before_any_peak_says_only_the_session_was_written(self) -> None:
         self.call("POST", "/api/open", {"path": self.seq})

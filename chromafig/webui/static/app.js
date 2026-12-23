@@ -76,7 +76,16 @@ async function api(method, url, body) {
   app.changesInFlight += 1;
   renderUnsaved(app.snap || {});
   try {
-    return await fetchApi(method, url, body);
+    try {
+      return await fetchApi(method, url, body);
+    } catch (error) {
+      // The first change while an autosave is on offer and not restored would replace it:
+      // the server undid the change and asks. OK sends it again; Cancel keeps the offer.
+      if (error.status !== 409 || error.data.confirm !== "discard") throw error;
+      if (window.confirm(error.message)) return await fetchApi(method, url, { ...(body || {}), discard: true });
+      render(await fetchApi("GET", "/api/injections"));
+      throw new ApiFailure("Not changed. Your changes not saved are still offered: choose Restore to keep them.", 409, error.data);
+    }
   } finally {
     app.changesInFlight -= 1;
     renderUnsaved(app.snap || {});

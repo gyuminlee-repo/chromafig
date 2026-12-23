@@ -149,6 +149,20 @@ SAMPLE_MAP_FILE = "sample_map.csv"
 OUTPUT_FOLDERS_FILE = "output_folders.json"
 # Subfolder of the per-user config folder with one autosave file per sequence.
 AUTOSAVE_DIR = "autosave"
+# Requests that change what a session holds (app.js CHANGE_URLS); each is autosaved.
+CHANGE_PATHS = frozenset(
+    {
+        "/api/edit",
+        "/api/undo",
+        "/api/peaks",
+        "/api/calibration",
+        "/api/figure-options",
+        "/api/statistics",
+        "/api/unit",
+        "/api/levels",
+        "/api/map-apply",
+    }
+)
 # Peak names become file names, so keep them portable across Windows and Linux.
 _BAD_NAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -230,6 +244,9 @@ class AppState:
         # The offered session as read at open: a restore applies it even after later edits
         # have replaced the autosave file it came from.
         self._offer_data: dict | None = None
+        # Set once the user has let a change replace the autosave on offer: later changes
+        # in this run are not asked about again.
+        self._offer_replaced = False
         # Input fingerprints of the loaded sequence for the autosave. A thread takes them
         # when the sequence opens (seconds for a large folder on a slow disk), so the first
         # change is kept at once; the event is set once they are in.
@@ -690,6 +707,7 @@ class AppState:
             self.peak_units = {}
             self.error_bar = "sd"
             self.figure_options = _default_figure_options()
+            self.statistics = _default_statistics()
             self.warnings = notes
             self.acquisition = acquisition
             self.error = None
@@ -699,6 +717,7 @@ class AppState:
             self.unsaved_changes = 0
             self.last_saved_at = None
             self._offer_data = None
+            self._offer_replaced = False
             self._inputs = None
             self._autosave_needs_inputs = False
             ready = threading.Event()
@@ -724,15 +743,75 @@ class AppState:
     def _change_key(payload: dict) -> str:
         return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
 
-    def note_change(self) -> None:
+    def _change_fields(self) -> tuple:
+        return (
+            self.edits,
+            self.definitions,
+            self.calibrations,
+            self.zero_kept,
+            self.left_out,
+            self.concentration_unit,
+            self.peak_units,
+            self.error_bar,
+            self.figure_options,
+            self.statistics,
+            self.undo_stack,
+        )
+
+    def hold_offer(self, discard: bool) -> tuple | None:
+        """Before a request that may change the session: a copy of what it may change,
+        while an autosave is on offer and not restored and the user has not said its
+        changes may go (discard). note_change puts it back and asks instead of writing
+        the new state over that autosave."""
+        offer = self.session_offer
+        if discard or not offer or not offer["autosave"] or self._offer_replaced:
+            return None
+        return copy.deepcopy(self._change_fields())
+
+    def note_change(self, held: tuple | None = None) -> None:
         """After an accepted request: if it changed what a session holds, count it as a
-        change not saved yet and write the session to the sequence's autosave file."""
+        change not saved yet and write the session to the sequence's autosave file. With
+        held (see hold_offer) the change is undone and the user is asked first, so the
+        changes on offer are not replaced without a yes."""
         if self.seq_dir is None:
             return
         payload = self._autosave_payload()
         key = self._change_key(payload)
         if key == self._autosaved:
             return
+        offer = self.session_offer
+        if held is not None and offer is not None:
+            (
+                self.edits,
+                self.definitions,
+                self.calibrations,
+                self.zero_kept,
+                self.left_out,
+                self.concentration_unit,
+                self.peak_units,
+                self.error_bar,
+                self.figure_options,
+                self.statistics,
+                self.undo_stack,
+            ) = held
+            count = offer["changes"] or offer["edits"]
+            plural = "s" if count != 1 else ""
+            what = (
+                f"{count} change{plural} not saved"
+                if offer["changes"]
+                else f"{count} edit{plural}"
+            )
+            raise ApiError(
+                f"Make this change? It replaces the autosave of your {what}"
+                f" from {offer['saved_at']}, so they are no longer offered when you "
+                f"open {os.path.basename(self.seq_dir)} again. Cancel and choose "
+                "Restore to keep them.",
+                HTTPStatus.CONFLICT,
+                confirm="discard",
+                changes=count,
+            )
+        if offer is not None and offer["autosave"]:
+            self._offer_replaced = True
         self._autosaved = key
         self.unsaved_changes += 1
         # Until the fingerprints are in, the change is kept without them and the scan
@@ -4103,6 +4182,11 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and url.path.startswith("/api/"):
                 body = self._body()
                 with state.lock:
+                    held = (
+                        state.hold_offer(bool(body.pop("discard", False)))
+                        if url.path in CHANGE_PATHS
+                        else None
+                    )
                     if url.path == "/api/open":
                         state.open(
                             body.get("path"),
@@ -4128,18 +4212,18 @@ class Handler(BaseHTTPRequestHandler):
                             state.remember(
                                 f"{label} of {body.get('injection_id')}", before
                             )
-                        state.note_change()
+                        state.note_change(held)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/undo":
                         undone = state.undo()
-                        state.note_change()
+                        state.note_change(held)
                         self._json(
                             HTTPStatus.OK,
                             {"undone": undone, "snapshot": state.snapshot()},
                         )
                     elif url.path == "/api/peaks":
                         state.set_definitions(body.get("definitions"))
-                        state.note_change()
+                        state.note_change(held)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/calibration":
                         payload = state.calibration_of(
@@ -4149,25 +4233,25 @@ class Handler(BaseHTTPRequestHandler):
                             body.get("skip_zero"),
                             body.get("use_in_fit"),
                         )
-                        state.note_change()
+                        state.note_change(held)
                         self._json(HTTPStatus.OK, payload)
                     elif url.path == "/api/figure-options":
                         state.set_figure_options(body)
-                        state.note_change()
+                        state.note_change(held)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/statistics":
                         state.set_statistics(body)
-                        state.note_change()
+                        state.note_change(held)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/unit":
                         state.set_unit(body.get("unit"), body.get("peak"))
-                        state.note_change()
+                        state.note_change(held)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/levels":
                         before = state.copy_edits()
                         state.set_peak_levels(body.get("peak"), body.get("levels"))
                         state.remember(f"Levels of {body.get('peak')}", before)
-                        state.note_change()
+                        state.note_change(held)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/map-preview":
                         self._json(HTTPStatus.OK, state.map_preview(body.get("text")))
@@ -4184,7 +4268,7 @@ class Handler(BaseHTTPRequestHandler):
                             bool(body.get("anyway")),
                         )
                         state.remember("Sample map", before)
-                        state.note_change()
+                        state.note_change(held)
                         self._json(
                             HTTPStatus.OK,
                             {"report": report, "snapshot": state.snapshot()},

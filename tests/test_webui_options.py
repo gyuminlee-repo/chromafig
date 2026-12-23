@@ -225,8 +225,11 @@ class SampleMapExportTest(_OptionsCase):
         self.call("POST", "/api/open", {"path": self.seq, "discard": True})
         preview = self.call("POST", "/api/map-preview", {"text": text})
         self.assertEqual(preview["guess"]["key"], "injection_id")
+        # The reload offers the 5 changes again; applying the map over them is confirmed.
         res = self.call(
-            "POST", "/api/map-apply", {"text": text, "mapping": preview["guess"]}
+            "POST",
+            "/api/map-apply",
+            {"text": text, "mapping": preview["guess"], "discard": True},
         )
         after = [{k: r[k] for k in before[0]} for r in res["snapshot"]["injections"]]
         self.assertEqual(after, before)
