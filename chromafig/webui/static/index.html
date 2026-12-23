@@ -69,6 +69,8 @@
           <label class="btn" for="map-file">Import sample map (CSV)</label>
           <input id="map-file" type="file" accept=".csv,text/csv" hidden>
           <button type="button" class="btn" id="map-export" title="Write this table (seq, .D name, vial, sample name, condition, role, concentration, include) to sample_map.csv in the output folder of step 06. Edit it in Excel and import it again.">Export sample map (CSV)</button>
+          <button type="button" class="btn" id="table-undo" disabled>Undo last change</button>
+          <span class="hint map-bar__undo" id="undo-note" aria-live="polite"></span>
           <p class="hint map-bar__report" id="map-report" aria-live="polite" hidden></p>
         </div>
         <div class="panel map" id="map-panel" hidden>
@@ -108,7 +110,7 @@
           <button type="button" class="btn" id="bulk-fill" title="Read a number out of each condition (for example 2.5 from Trp2.5) and preview it as Conc. before anything changes. Works on the selected rows, or every row when none is selected.">Fill Conc. from condition</button>
           <button type="button" class="btn btn--ghost" id="bulk-clear" data-needs-selection>Clear selection</button>
         </div>
-        <p class="hint bulk__hint">Select rows with Overlay, Ctrl+click or Shift+click on an injection name, or pick a condition, then set role, condition, Conc. or Include for all of them at once.</p>
+        <p class="hint bulk__hint">Select rows with Overlay, Ctrl+click or Shift+click on an injection name, or pick a condition, then set role, condition, Conc. or Include for all of them at once. In the table, Enter and Shift+Enter go to the row below or above, and a column copied from Excel pastes down the rows from the cell you paste into.</p>
         <div class="panel fill" id="fill-panel" hidden>
           <div class="panel__head">
             <h3 class="panel__title">Fill Conc. from condition <span class="panel__sub" id="fill-scope"></span></h3>

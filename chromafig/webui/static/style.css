@@ -211,6 +211,7 @@ body {
 }
 .input--cell:hover { border-color: var(--color-rule); }
 .input--cell:focus { background: var(--color-surface); }
+.input--cell.is-invalid { border-color: var(--color-error); background: var(--color-error-soft); }
 
 .btn {
   padding: var(--space-2) var(--space-4);
@@ -545,6 +546,7 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 .browser__empty { padding: var(--space-2) var(--space-3); color: var(--color-ink-muted); }
 .map-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-bottom: var(--space-3); }
 .map-bar__report { margin: 0; }
+.map-bar__undo { margin: 0; }
 #injections select.input--cell { min-width: 7rem; }
 #injections .input--num { width: 6rem; }
 .map { margin-bottom: var(--space-4); }

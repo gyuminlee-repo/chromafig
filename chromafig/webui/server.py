@@ -86,6 +86,17 @@ STATIC_FILES = {
 }
 TEXT_FIELDS = ("sample_name", "condition")
 ROLES = samplemap.ROLES
+# Column names of the step 02 table, for the Undo button's label.
+FIELD_LABELS = {
+    "sample_name": "Sample name",
+    "condition": "Condition",
+    "role": "Role",
+    "include": "Include",
+    "concentration": "Conc.",
+    "color": "Colour",
+}
+# Table changes Undo can step back through.
+UNDO_DEPTH = 50
 FIGURE_KINDS = ("chromatogram", "quant")
 # Figures that need a fitted calibration of their peak.
 CALIBRATED_KINDS = ("calibration", "concentration")
@@ -158,6 +169,8 @@ class AppState:
         self.session_offer: dict | None = None
         # What the last restore applied, shown once on the page.
         self.restored: dict | None = None
+        # (label, edits before the change), newest last: what "Undo last change" puts back.
+        self.undo_stack: list[tuple[str, dict[str, Edit]]] = []
         # Output folder per sequence (normcase path), read from the config folder.
         self.output_dirs: dict[str, str] = _read_output_dirs()
         # DAD cubes load lazily on first use; None marks a .D folder without .UV.
@@ -467,6 +480,8 @@ class AppState:
                 f"have: {', '.join(unknown[:5])}. Their edits were skipped."
             )
         self.session_offer = None
+        # The restored session replaces the table, so earlier changes are no longer undone.
+        self.undo_stack = []
         self.restored = {
             "path": path,
             "saved_at": data.get("saved_at"),
@@ -542,6 +557,7 @@ class AppState:
             self.error = None
             self.session_offer = None
             self.restored = None
+            self.undo_stack = []
 
     def require_open(self) -> str:
         if self.seq_dir is None:
@@ -553,6 +569,18 @@ class AppState:
         if not isinstance(injection_id, str) or injection_id not in self.edits:
             raise ApiError(f"Unknown injection_id: {injection_id!r}")
         record = self.edits[injection_id]
+        try:
+            self._set_field(record, field, value)
+        except ApiError as exc:
+            # The banner names the row, so a refused value in a long table can be found.
+            raise ApiError(
+                f"{injection_id} ({record.sample_name or 'no sample name'}): {exc}",
+                injection_id=injection_id,
+                field=field,
+            ) from None
+
+    @staticmethod
+    def _set_field(record: Edit, field: object, value: object) -> None:
         if isinstance(field, str) and field in TEXT_FIELDS:
             if not isinstance(value, str):
                 raise ApiError(f"{field} must be text.")
@@ -594,7 +622,29 @@ class AppState:
                 )
         except ApiError as exc:
             self.edits = before
-            raise ApiError(f"No row was changed. {exc}") from None
+            raise ApiError(f"No row was changed. {exc}", **exc.extra) from None
+
+    def copy_edits(self) -> dict[str, Edit]:
+        return {k: dataclasses.replace(v) for k, v in self.edits.items()}
+
+    def remember(self, what: str, before: dict[str, Edit]) -> None:
+        """Keep the edits from before a change so Undo can put them back. A change that left
+        every row as it was is not kept, so Undo never steps over a no-op."""
+        changed = sum(1 for k, v in before.items() if self.edits.get(k) != v)
+        if not changed:
+            return
+        label = f"{what} ({changed} row{'s' if changed != 1 else ''})"
+        self.undo_stack = [*self.undo_stack, (label, before)][-UNDO_DEPTH:]
+
+    def undo(self) -> str:
+        """Put the table back as it was before the last edit, paste or sample map."""
+        self.require_open()
+        if not self.undo_stack:
+            raise ApiError("There is no table change to undo.")
+        label, before = self.undo_stack[-1]
+        self.undo_stack = self.undo_stack[:-1]
+        self.edits = before
+        return label
 
     def set_unit(self, unit: object, peak: object = None) -> None:
         """Set the unit of one peak, or the default unit when peak is empty. An empty unit
@@ -1548,6 +1598,7 @@ class AppState:
             "edit_count": self.edit_count(),
             "session_offer": self.session_offer,
             "restored": self.restored,
+            "undo": self.undo_stack[-1][0] if self.undo_stack else None,
             "acquisition": self.acquisition,
             "dad_default": self.dad_default,
             "warnings": self.warnings,
@@ -2507,15 +2558,27 @@ class Handler(BaseHTTPRequestHandler):
                         state.restore(body.get("path"))
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/edit":
+                        before = state.copy_edits()
                         if "edits" in body:
                             state.edit_many(body.get("edits"))
+                            state.remember("Edit of several cells", before)
                         else:
                             state.edit(
                                 body.get("injection_id"),
                                 body.get("field"),
                                 body.get("value"),
                             )
+                            label = FIELD_LABELS.get(str(body.get("field")), "Edit")
+                            state.remember(
+                                f"{label} of {body.get('injection_id')}", before
+                            )
                         self._json(HTTPStatus.OK, state.snapshot())
+                    elif url.path == "/api/undo":
+                        undone = state.undo()
+                        self._json(
+                            HTTPStatus.OK,
+                            {"undone": undone, "snapshot": state.snapshot()},
+                        )
                     elif url.path == "/api/peaks":
                         state.set_definitions(body.get("definitions"))
                         self._json(HTTPStatus.OK, state.snapshot())
@@ -2534,12 +2597,16 @@ class Handler(BaseHTTPRequestHandler):
                         state.set_unit(body.get("unit"), body.get("peak"))
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/levels":
+                        before = state.copy_edits()
                         state.set_peak_levels(body.get("peak"), body.get("levels"))
+                        state.remember(f"Levels of {body.get('peak')}", before)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/map-preview":
                         self._json(HTTPStatus.OK, state.map_preview(body.get("text")))
                     elif url.path == "/api/map-apply":
+                        before = state.copy_edits()
                         report = state.map_apply(body.get("text"), body.get("mapping"))
+                        state.remember("Sample map", before)
                         self._json(
                             HTTPStatus.OK,
                             {"report": report, "snapshot": state.snapshot()},

@@ -167,6 +167,7 @@ function render(snap) {
   renderUnassigned(snap);
   renderOverview(snap);
   renderTable(snap);
+  renderUndo(snap);
   renderDefinitions(snap.definitions);
   renderFigureOptions(snap);
   renderStatistics(snap);
@@ -1098,12 +1099,13 @@ function buildTable(snap, names) {
   $("#injections tbody").replaceChildren(...body);
 }
 
-function fillRow(tr, row, names) {
+/* force also refills the cell that has the cursor, which a refused edit must put back. */
+function fillRow(tr, row, names, force = false) {
   tr.classList.toggle("is-excluded", !row.include);
   tr.classList.toggle("is-unassigned", !row.condition);
   tr.querySelector(".unassigned-mark").hidden = Boolean(row.condition);
   for (const control of tr.querySelectorAll("[data-field]")) {
-    if (control === document.activeElement) continue;
+    if (control === document.activeElement && !force) continue;
     const field = control.dataset.field;
     if (field === "include") control.checked = row.include;
     else control.value = row[field] ?? "";
@@ -1648,10 +1650,46 @@ $("#calib-paste-apply").addEventListener("click", async (event) => {
   }
 });
 
+/* Marks the cell whose value was refused; typing in it again takes the mark off. */
+function markInvalid(id, field) {
+  const control = app.rows.get(id)?.querySelector(`[data-field="${CSS.escape(field)}"]`);
+  if (!control) return;
+  control.classList.add("is-invalid");
+  control.setAttribute("aria-invalid", "true");
+}
+
+function clearInvalid(control) {
+  control.classList.remove("is-invalid");
+  control.removeAttribute("aria-invalid");
+}
+
+/* The server kept its values, so the rows show them again, and the refused cell is marked. */
+function refuseEdit(ids, field, error) {
+  const names = (app.snap?.definitions || []).map((d) => d.name);
+  for (const id of ids) {
+    const row = rowOf(id);
+    if (row && app.rows.has(id)) fillRow(app.rows.get(id), row, names, true);
+  }
+  const bad = error.data?.injection_id;
+  if (bad && error.data.field) markInvalid(bad, error.data.field);
+  else if (ids.length === 1 && field) markInvalid(ids[0], field);
+}
+
+/* POST /api/edit; on a refusal the rows go back to the stored values. Returns true when stored. */
+async function postEdit(body, ids, field, button) {
+  return run(async () => {
+    try {
+      render(await api("POST", "/api/edit", body));
+    } catch (error) {
+      refuseEdit(ids, field, error);
+      throw error;
+    }
+    return true;
+  }, button);
+}
+
 async function sendEdit(injectionId, field, value) {
-  await run(async () => {
-    render(await api("POST", "/api/edit", { injection_id: injectionId, field, value }));
-  });
+  return postEdit({ injection_id: injectionId, field, value }, [injectionId], field);
 }
 
 /* Conc. is a text box so the typed text reaches this parser unchanged: a number box drops a comma
@@ -1681,10 +1719,12 @@ function parseConcentration(text) {
 async function editConcentration(id, input) {
   const parsed = parseConcentration(input.value);
   if (parsed.error) {
-    const previous = rowOf(id)?.concentration ?? null;
+    const row = rowOf(id);
+    const previous = row?.concentration ?? null;
     input.value = previous ?? "";
+    markInvalid(id, "concentration");
     const kept = previous === null ? "The cell stays empty." : `The previous value ${previous} is kept.`;
-    showError(`Conc. of ${id}: ${parsed.error} ${kept}`);
+    showError(`Conc. of ${id} (${row?.sample_name || "no sample name"}): ${parsed.error} ${kept}`);
     return;
   }
   await sendEdit(id, "concentration", parsed.value);
@@ -1785,11 +1825,119 @@ function selectCondition(condition) {
 
 async function sendEdits(edits, button) {
   if (edits.length === 0) return true;
-  return run(async () => {
-    render(await api("POST", "/api/edit", { edits }));
-    return true;
-  }, button);
+  const ids = [...new Set(edits.map((e) => e.injection_id))];
+  return postEdit({ edits }, ids, null, button);
 }
+
+/* Table cells that take pasted text, in the order of the table's columns. */
+const PASTE_FIELDS = ["sample_name", "condition", "role", "concentration", "include"];
+
+function parseInclude(text) {
+  const value = text.trim().toLowerCase();
+  if (["true", "yes", "y", "1", "x", "include", "included"].includes(value)) return { value: true };
+  if (["false", "no", "n", "0", "", "exclude", "excluded"].includes(value)) return { value: false };
+  return { error: `"${text.trim()}" is not yes or no.` };
+}
+
+/* Rows the table shows now, top to bottom (sort and condition filter applied). */
+function shownRows() {
+  return [...$("#injections tbody").rows].filter((tr) => !tr.hidden);
+}
+
+/* Cells pasted from Excel: one line per row from the cell down, tabs to the next columns.
+   Returns the edits, or {error} naming the line and the row; nothing is sent then. */
+function pastedEdits(text, id, field) {
+  const lines = text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+  const grid = lines.map((line) => line.split("\t"));
+  const first = PASTE_FIELDS.indexOf(field);
+  const width = Math.max(...grid.map((cells) => cells.length));
+  if (first + width > PASTE_FIELDS.length) {
+    const room = PASTE_FIELDS.length - first;
+    return { error: `The pasted block is ${plural(width, "column")} wide, but only ${plural(room, "column")} from this cell to Include take text. Nothing was changed.` };
+  }
+  const rows = shownRows();
+  const start = rows.findIndex((tr) => tr.dataset.id === id);
+  const below = rows.slice(start, start + grid.length);
+  if (below.length < grid.length) {
+    return { error: `${plural(grid.length, "line")} pasted, but the table shows only ${plural(below.length, "row")} from this row down. Nothing was changed.` };
+  }
+  const edits = [];
+  for (const [i, cells] of grid.entries()) {
+    const rowId = below[i].dataset.id;
+    for (const [j, cell] of cells.entries()) {
+      const target = PASTE_FIELDS[first + j];
+      let parsed = { value: cell.trim() };
+      if (target === "concentration") parsed = parseConcentration(cell);
+      else if (target === "include") parsed = parseInclude(cell);
+      else if (target === "role" && !app.snap.roles.includes(parsed.value.toLowerCase())) {
+        parsed = { error: `"${parsed.value}" is not a role; use ${app.snap.roles.join(", ")}.` };
+      } else if (target === "role") parsed = { value: parsed.value.toLowerCase() };
+      if (parsed.error) {
+        markInvalid(rowId, target);
+        const name = rowOf(rowId)?.sample_name || "no sample name";
+        return { error: `Line ${i + 1} of the paste, ${rowId} (${name}): ${TABLE_SORT_FIELDS[target]} ${parsed.error} Nothing was changed.` };
+      }
+      edits.push({ injection_id: rowId, field: target, value: parsed.value });
+    }
+  }
+  return { edits };
+}
+
+/* Enter and Shift+Enter go to the same cell of the next or previous shown row, as in Excel. */
+function moveInTable(event) {
+  if (event.key !== "Enter" || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+  const control = event.target.closest("[data-field]");
+  if (!control || control.type === "checkbox") return;
+  const rows = shownRows();
+  const next = rows[rows.indexOf(control.closest("tr")) + (event.shiftKey ? -1 : 1)];
+  const cell = next?.querySelector(`[data-field="${CSS.escape(control.dataset.field)}"]`);
+  if (!cell) return; // first or last row: Enter stores the value and the cursor stays
+  event.preventDefault();
+  cell.focus(); // leaving the cell stores what was typed
+  if (cell.select) cell.select();
+}
+
+async function pasteInTable(event) {
+  const control = event.target.closest("input[data-field]");
+  if (!control || control.type === "checkbox") return;
+  const text = event.clipboardData?.getData("text/plain") ?? "";
+  if (!/[\t\n\r]/.test(text.replace(/\r?\n$/, ""))) return; // one value: the browser pastes it
+  event.preventDefault();
+  const id = control.closest("tr").dataset.id;
+  const planned = pastedEdits(text, id, control.dataset.field);
+  if (planned.error) {
+    showError(planned.error);
+    return;
+  }
+  // The cell with the cursor is skipped by render, so it shows its pasted value now; a refused
+  // paste puts the stored value back.
+  const own = planned.edits.find((e) => e.injection_id === id && e.field === control.dataset.field);
+  control.value = own.value ?? "";
+  await sendEdits(planned.edits);
+}
+
+$("#injections").addEventListener("keydown", moveInTable);
+$("#injections").addEventListener("paste", pasteInTable);
+$("#injections").addEventListener("input", (event) => {
+  if (event.target.matches?.(".is-invalid")) clearInvalid(event.target);
+});
+
+function renderUndo(snap) {
+  const button = $("#table-undo");
+  button.disabled = !snap.undo;
+  button.title = snap.undo ? `Put the table back as it was before: ${snap.undo}` : "No table change to undo yet";
+  $("#undo-note").textContent = snap.undo ? `Last change: ${snap.undo}` : "";
+}
+
+$("#table-undo").addEventListener("click", async (event) => {
+  await run(async () => {
+    const res = await api("POST", "/api/undo", {});
+    for (const control of $("#injections").querySelectorAll(".is-invalid")) clearInvalid(control);
+    $("#map-report").textContent = `Undone: ${res.undone}.`;
+    $("#map-report").hidden = false;
+    render(res.snapshot);
+  }, event.currentTarget);
+});
 
 async function bulkSet(field, value, button) {
   const ids = selectedIds();
@@ -3649,7 +3797,8 @@ $("#map-apply").addEventListener("click", async (event) => {
   await run(async () => {
     const res = await api("POST", "/api/map-apply", { text: mapState.text, mapping: currentMapping() });
     $("#map-panel").hidden = true;
-    $("#map-report").textContent = mapReportText(res.report);
+    const back = res.snapshot.undo ? " Undo last change puts the table back as it was." : "";
+    $("#map-report").textContent = `${mapReportText(res.report)}${back}`;
     $("#map-report").hidden = false;
     render(res.snapshot);
   }, event.currentTarget);
