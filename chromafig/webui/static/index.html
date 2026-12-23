@@ -181,8 +181,9 @@
               </div>
               <label class="field">
                 <span class="field__label">Offset (mAU)</span>
-                <input id="sig-offset" class="input input--num" type="number" step="any" min="0" disabled>
+                <input id="sig-offset" class="input input--num" type="number" step="any" min="0" disabled title="Set from the tallest trace in the shown time window; follows the zoom until you type a value">
               </label>
+              <button type="button" id="sig-offset-fit" class="btn btn--ghost" disabled title="Set the offset from the tallest trace in the shown time window again; it then follows the zoom">Fit to view</button>
               <label class="toggle signal__toggle" title="Stack only: scale each lane to its own maximum in view, with a scale bar in mAU"><input type="checkbox" id="sig-normalize" disabled> Normalize lanes</label>
               <div class="field">
                 <span class="field__label">Plot tool</span>

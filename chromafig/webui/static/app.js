@@ -2272,7 +2272,6 @@ const sig = {
   key: "",
   series: [],
   peakCache: new Map(),
-  tableId: null,
   anchor: null,
   plot: null,
   zoomed: false,
@@ -2410,7 +2409,6 @@ function resetSignal(snap) {
   sig.checked.clear();
   sig.focus = null;
   sig.peakCache = new Map();
-  sig.tableId = null;
   sig.anchor = null;
   sig.series = [];
   sig.key = "";
@@ -2435,17 +2433,22 @@ function resetSignal(snap) {
   renderSpectra();
 }
 
-/* Shown traces: every ticked injection plus the focused one, in injection order.
-   In overlay the focused trace goes last so it is drawn on top. */
+/* Shown traces: every ticked injection plus the focused one, in injection order. The key, the
+   stack lanes and the saved legend keep this order; drawOrder puts the focused trace on top. */
 function shownIds() {
   if (!app.snap?.open) return [];
   const wanted = new Set(sig.checked);
   if (sig.focus) wanted.add(sig.focus);
-  const ids = app.snap.injections.map((row) => row.injection_id).filter((id) => wanted.has(id));
-  if (sig.layout === "overlay" && sig.focus && ids.length > 1) {
-    return [...ids.filter((id) => id !== sig.focus), sig.focus];
-  }
-  return ids;
+  return app.snap.injections.map((row) => row.injection_id).filter((id) => wanted.has(id));
+}
+
+/* Indices into sig.series in the order the plot draws them: in overlay the focused trace (every
+   wavelength of it) comes last, so it is drawn over the others. */
+function drawOrder() {
+  const order = sig.series.map((_, i) => i);
+  if (sig.layout !== "overlay") return order;
+  const focus = focusedId();
+  return [...order.filter((i) => sig.series[i].id !== focus), ...order.filter((i) => sig.series[i].id === focus)];
 }
 
 function signalKey(ids) {
@@ -2463,9 +2466,10 @@ function renderSignal() {
 
 function syncOverlayControls() {
   const ids = app.snap.injections.map((row) => row.injection_id);
+  const focus = focusedId();
   for (const [id, tr] of app.rows) {
     tr.querySelector("[data-overlay]").checked = sig.checked.has(id);
-    tr.classList.toggle("is-focused", id === sig.focus);
+    tr.classList.toggle("is-focused", id === focus);
   }
   const all = $("#overlay-all");
   if (!all) return;
@@ -2493,6 +2497,7 @@ function updateSourceControls() {
   $("#sig-rt-labels").disabled = sig.source !== "aia";
   $("#sig-normalize").disabled = sig.layout !== "stack";
   $("#sig-offset").disabled = sig.layout !== "stack" || sig.normalizeLanes;
+  $("#sig-offset-fit").disabled = $("#sig-offset").disabled;
 }
 
 function setOverlay(id, on) {
@@ -2508,13 +2513,14 @@ function setOverlayAll(on) {
 
 function focusInjection(id) {
   sig.focus = id;
-  sig.tableId = id;
   $("#sig-purity").hidden = true;
   renderSignal();
 }
 
 /* ChemStation-style row selection: a plain click focuses one injection,
-   Ctrl/Cmd+click toggles it in the overlay, Shift+click adds the run from the last clicked row. */
+   Ctrl/Cmd+click toggles it in the overlay, Shift+click adds the run from the last clicked row.
+   Only a plain click (or the peak table menu) changes the focus, so the bold trace, the peak
+   table, the RT labels, the readout and Alt+click spectra always belong to one injection. */
 function selectRow(id, event) {
   // Shift+click takes the rows between the two clicks as the table shows them (sorted, filtered).
   const ids = [...$("#injections tbody").rows].filter((tr) => !tr.hidden).map((tr) => tr.dataset.id);
@@ -2522,7 +2528,6 @@ function selectRow(id, event) {
   if (event.shiftKey && anchor >= 0) {
     const [a, b] = [anchor, ids.indexOf(id)].sort((x, y) => x - y);
     for (const k of ids.slice(a, b + 1)) sig.checked.add(k);
-    sig.tableId = id;
     renderSignal();
     return;
   }
@@ -2534,17 +2539,16 @@ function selectRow(id, event) {
       sig.checked.delete(id);
     } else if (sig.checked.has(id)) sig.checked.delete(id);
     else sig.checked.add(id);
-    sig.tableId = id;
     renderSignal();
     return;
   }
   focusInjection(id);
 }
 
-/* The peak table follows the chosen trace while it is shown, else the focused one, else the first. */
-function tableId() {
+/* The one focused injection: drawn bold and on top, listed in the peak table, labelled with its
+   RTs and the source of spectra. The clicked injection while it is shown, else the first shown. */
+function focusedId() {
   const ids = shownIds();
-  if (ids.includes(sig.tableId)) return sig.tableId;
   if (sig.focus && ids.includes(sig.focus)) return sig.focus;
   return ids[0] ?? null;
 }
@@ -2574,7 +2578,7 @@ async function loadSignal() {
         sig.series = data.series;
         sig.key = key;
         if (sig.source === "dad") acceptBand(data.series[0]?.wl_range);
-        if (!sig.offsetEdited) setDefaultOffset();
+        if (!sig.offsetEdited) setDefaultOffset(shownWindow());
       }
     }
     const missing = ids.filter((id) => !sig.peakCache.has(id));
@@ -2669,11 +2673,29 @@ function traceStyle(s) {
   return WAVELENGTH_STYLES[Math.max(0, sig.center.indexOf(s.wl))];
 }
 
-function setDefaultOffset() {
+/* The time window on screen while zoomed, else null (the whole run). */
+function shownWindow() {
+  return sig.zoomed && sig.plot ? [sig.plot.scales.x.min, sig.plot.scales.x.max] : null;
+}
+
+/* Largest |mAU| of the shown traces inside window ([min, max] min, null for the whole run). */
+function tallestIn(window) {
+  const [lo, hi] = window ?? [-Infinity, Infinity];
   let top = 0;
   for (const s of sig.series) {
-    for (const v of s.y) if (v !== null && Math.abs(v) > top) top = Math.abs(v);
+    s.t.forEach((t, k) => {
+      const v = s.y[k];
+      if (t >= lo && t <= hi && v !== null && Math.abs(v) > top) top = Math.abs(v);
+    });
   }
+  return top;
+}
+
+/* Stack offset from the tallest trace inside the time window, so a zoom on a small peak gives
+   lanes that show it rather than the offset of the solvent peak. It follows the zoom until a
+   value is typed; Fit to view brings that back. */
+function setDefaultOffset(window) {
+  const top = tallestIn(window);
   sig.offset = top > 0 ? Number((top * DEFAULT_OFFSET_FRACTION).toPrecision(2)) : 1;
   $("#sig-offset").value = sig.offset;
 }
@@ -2709,9 +2731,11 @@ function laneTransforms(window) {
   });
 }
 
+/* uPlot data in drawOrder; plot series k + 1 is sig.series[drawOrder()[k]]. */
 function laneData() {
   return uPlot.join(
-    sig.series.map((s, i) => {
+    drawOrder().map((i) => {
+      const s = sig.series[i];
       const { lift, scale } = sig.lanes[i];
       return [s.t, lift === 0 && scale === 1 ? s.y : s.y.map((v) => (v === null ? null : v * scale + lift))];
     }),
@@ -2817,7 +2841,7 @@ function renderReadout(u) {
     return `${traceName(s)}: ${v === null ? "--" : `${v.toFixed(2)} mAU`}`;
   };
   const parts = [`${t.toFixed(3)} min`];
-  const listed = sig.series.find((s) => s.id === tableId());
+  const listed = sig.series.find((s) => s.id === focusedId());
   if (listed) parts.push(text(listed));
   let near = null;
   let gap = Infinity;
@@ -2845,9 +2869,7 @@ function drawSignal() {
   holder.hidden = empty;
   $("#sig-empty").hidden = !empty;
   const lanesScaled = sig.layout === "stack" && sig.normalizeLanes;
-  const save = $("#sig-save");
-  save.disabled = empty || lanesScaled;
-  save.title = lanesScaled ? "Saved views keep the lanes in mAU; turn off Normalize lanes to save this view." : "";
+  $("#sig-save").disabled = empty;
   $("#sig-reset").disabled = empty;
   $("#sig-readout").hidden = empty;
   $("#sig-readout").textContent = READOUT_IDLE;
@@ -2857,11 +2879,13 @@ function drawSignal() {
   if (empty) return;
 
   sig.lanes = laneTransforms(keep);
-  const dim = sig.focus !== null && sig.series.length > 1;
+  const focus = focusedId();
+  const dim = sig.series.some((s) => s.id !== focus);
   const series = [
     { label: "Time (min)" },
-    ...sig.series.map((s) => {
-      const focused = s.id === sig.focus;
+    ...drawOrder().map((i) => {
+      const s = sig.series[i];
+      const focused = s.id === focus;
       return {
         label: s.label,
         stroke: colorOf(s.id),
@@ -2880,8 +2904,9 @@ function drawSignal() {
         ? `mAU at ${sig.center.join(", ")} nm, bw ${sig.bw} nm`
         : "mAU",
   );
-  // Normalised lanes have no common mAU scale; each lane carries its own scale bar instead.
-  if (lanesScaled) yAxis.values = (u, splits) => splits.map(() => "");
+  // Lifted lanes are not mAU values, so a stack has no y tick values; the scale bars in drawLanes
+  // give the mAU (one for the stack, or one per lane with Normalize lanes).
+  if (sig.layout === "stack") yAxis.values = (u, splits) => splits.map(() => "");
   sig.plot = new uPlot(
     {
       width: contentWidth(holder),
@@ -2919,19 +2944,23 @@ function yRange(u, min, max) {
   return sig.yLock ? [...sig.yLock] : paddedRange(u, min, max);
 }
 
-/* With Normalize lanes the lane scales follow the time window, so the data is rebuilt after a
-   change of x; the rebuild stops once the scales no longer change. */
+/* In a stack the lanes follow the time window: with Normalize lanes each lane scale, else the
+   default offset until one is typed (not under a y range set by a box zoom, which the lanes would
+   leave). The data is rebuilt after a change of x; the rebuild stops once the lanes no longer change. */
 function onPlotScale(u, key) {
   if (key !== "x") return;
   sig.zoomed = !isFullX(u);
-  if (!(sig.layout === "stack" && sig.normalizeLanes) || sig.refreshingLanes) return;
+  if (sig.layout !== "stack" || sig.refreshingLanes) return;
+  const fitOffset = !sig.normalizeLanes && !sig.offsetEdited && !sig.yLock;
+  if (!sig.normalizeLanes && !fitOffset) return;
   sig.refreshingLanes = true;
   queueMicrotask(() => {
     sig.refreshingLanes = false;
     if (sig.plot !== u) return;
     const window = [u.scales.x.min, u.scales.x.max];
+    if (fitOffset) setDefaultOffset(sig.zoomed ? window : null);
     const next = laneTransforms(window);
-    if (next.every((lane, i) => lane.scale === sig.lanes[i]?.scale)) return;
+    if (next.every((lane, i) => lane.scale === sig.lanes[i]?.scale && lane.lift === sig.lanes[i]?.lift)) return;
     sig.lanes = next;
     u.setData(laneData(), false);
     u.setScale("x", { min: window[0], max: window[1] });
@@ -3170,9 +3199,10 @@ function niceBelow(value) {
   return [5, 2, 1].map((m) => m * base).find((v) => v <= value * (1 + 1e-9));
 }
 
-/* Stack: the trace name above the left end of each lane baseline. With Normalize lanes a scale bar
-   at the right end of each lane reads in that lane's mAU. Both texts sit on a paper backdrop,
-   because a normalised trace can run through its own label. */
+/* Stack: the trace name above the left end of each lane baseline. The y axis of a stack has no
+   values, so a scale bar at the right end gives the mAU: one on the bottom lane for lanes Offset
+   apart, or with Normalize lanes one per lane in that lane's mAU. The texts sit on a paper
+   backdrop, because a trace can run through its own label. */
 function drawLanes(u) {
   if (sig.layout !== "stack") return;
   const { ctx } = u;
@@ -3191,6 +3221,19 @@ function drawLanes(u) {
     ctx.fillStyle = color;
     ctx.fillText(text, x, y);
   };
+  // A vertical bar at the right end from lift up by bar mAU (drawn as bar * scale), with its value.
+  const scaleBar = (bar, lift, scale, color) => {
+    const x = left + width - pad;
+    const base = u.valToPos(lift, "y", true);
+    const end = u.valToPos(lift + bar * scale, "y", true);
+    ctx.lineWidth = cssNumber("--scale-bar-width") * uPlot.pxRatio;
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x, base);
+    ctx.lineTo(x, end);
+    ctx.stroke();
+    label(`${Number(bar.toPrecision(3))} mAU`, x - pad, (base + end) / 2, "right", color);
+  };
   withPlotClip(u, () => {
     ctx.textBaseline = "middle";
     sig.series.forEach((s, i) => {
@@ -3198,18 +3241,12 @@ function drawLanes(u) {
       const base = u.valToPos(lift, "y", true);
       const color = colorOf(s.id);
       label(traceName(s), left + pad, base - pad - textHeight / 2, "left", color);
-      if (!top) return;
-      const bar = niceBelow(top / 2);
-      const x = left + width - pad;
-      const end = u.valToPos(lift + bar * scale, "y", true);
-      ctx.lineWidth = cssNumber("--scale-bar-width") * uPlot.pxRatio;
-      ctx.strokeStyle = color;
-      ctx.beginPath();
-      ctx.moveTo(x, base);
-      ctx.lineTo(x, end);
-      ctx.stroke();
-      label(`${Number(bar.toPrecision(3))} mAU`, x - pad, (base + end) / 2, "right", color);
+      if (top) scaleBar(niceBelow(top / 2), lift, scale, color);
     });
+    if (sig.normalizeLanes || sig.series.length === 0) return;
+    // The lanes share one mAU scale and stand Offset apart: one bar on the bottom lane gives it.
+    const bar = niceBelow((sig.offset > 0 ? sig.offset : tallestIn([u.scales.x.min, u.scales.x.max])) / 2);
+    if (bar) scaleBar(bar, 0, 1, cssVar("--color-ink-muted"));
   });
 }
 
@@ -3226,7 +3263,7 @@ function baselineAt(p, t) {
    zooming in brings it back. The peak picked in the peak table is shaded and labelled first. */
 function drawPeakMarks(u) {
   if (sig.source !== "aia") return;
-  const listed = tableId();
+  const listed = focusedId();
   const picked = sig.picked?.id === listed ? sig.picked : null;
   const traces = sig.series
     .map((trace, index) => ({
@@ -3348,7 +3385,7 @@ function drawRtLabel(u, { trace, lane, color }, p, placed) {
 }
 
 function renderPeaks() {
-  const id = tableId();
+  const id = focusedId();
   const data = id ? sig.peakCache.get(id) : null;
   const body = $("#sig-peaks tbody");
   const target = $("#sig-peaks-target");
@@ -3463,7 +3500,7 @@ function purityCell(data, p) {
 }
 
 async function purityAll(button) {
-  const id = tableId();
+  const id = focusedId();
   if (!id) return;
   await run(async () => {
     const res = await api("GET", `/api/purity-all?${new URLSearchParams({ id })}`);
@@ -3585,7 +3622,7 @@ function addSpectra(entries) {
 }
 
 async function addSpectrumAt(t) {
-  const id = sig.focus;
+  const id = focusedId();
   if (!id) {
     showError("Click an injection name first; spectra come from the focused injection.");
     return;
@@ -3747,7 +3784,8 @@ async function saveView(button) {
   const body = {
     name: $("#sig-view-name").value.trim(),
     rt_labels: sig.source === "aia" ? sig.rtLabels : "none",
-    focus: tableId(),
+    focus: focusedId(),
+    normalize_lanes: sig.layout === "stack" && sig.normalizeLanes,
     legend: $("#sig-legend").value,
     width_mm: width ? Number(width) : null,
     // One id per injection; a DAD extract at several wavelengths has one trace (and colour) per
@@ -3809,6 +3847,13 @@ $("#sig-offset").addEventListener("input", (event) => {
   if (!Number.isFinite(value) || value < 0) return;
   sig.offset = value;
   sig.offsetEdited = true;
+  dropYZoom();
+  drawSignal();
+});
+
+$("#sig-offset-fit").addEventListener("click", () => {
+  sig.offsetEdited = false;
+  setDefaultOffset(shownWindow());
   dropYZoom();
   drawSignal();
 });
@@ -3876,10 +3921,9 @@ for (const selector of ["#peak-lo", "#peak-hi"]) {
 $("#sig-colors-reset").addEventListener("click", resetColors);
 $("#sig-purity-all").addEventListener("click", (event) => purityAll(event.currentTarget));
 $("#sig-peaks-target").addEventListener("change", (event) => {
-  sig.tableId = event.target.value;
-  $("#sig-purity").hidden = true;
-  renderPeaks();
-  sig.plot?.redraw(false);
+  // The menu lists drawn traces only; the one focused so far stays in the overlay.
+  if (sig.focus) sig.checked.add(sig.focus);
+  focusInjection(event.target.value);
 });
 $("#sig-rt-labels").addEventListener("change", (event) => {
   sig.rtLabels = event.target.value;

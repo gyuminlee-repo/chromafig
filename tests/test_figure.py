@@ -361,7 +361,14 @@ class FigureTests(FigureCase):
         self.assertEqual([t.get_text() for t in labels], ["a", "b", "c"])
         self.assertEqual([t.xy for t in labels], [(2.0, 0.0), (2.0, 5.0), (2.0, 10.0)])
         self.assertEqual([to_hex(t.get_color()) for t in labels], colors)
-        self.assertFalse(any("mAU" in t.get_text() for t in ax.texts))
+        # RA-15: lifted lanes are not mAU values, so no y ticks and one shared scale bar of
+        # a round value near half the offset, standing on the bottom lane.
+        self.assertEqual(list(ax.get_yticks()), [])
+        bars = [t for t in ax.texts if t.get_text().endswith("mAU")]
+        self.assertEqual([t.get_text() for t in bars], ["2 mAU"])
+        segments = [seg for c in ax.collections for seg in c.get_segments()]
+        self.assertEqual(len(segments), 1)
+        np.testing.assert_allclose([segments[0][0][1], segments[0][1][1]], [0.0, 2.0])
         overlay = figure.view_signals(self._signal_series(["a", "b"]), (2.0, 8.0))
         self.assertEqual(len(overlay.axes[0].texts), 0)
         self.assertIsNotNone(overlay.axes[0].get_legend())
@@ -582,6 +589,47 @@ class SavedViewMarksTest(FigureCase):
         )
         baseline = fig.axes[0].lines[2]
         np.testing.assert_allclose(baseline.get_ydata(), [5.0, 5.1])
+
+    def test_dense_rt_labels_at_a_journal_width_never_overlap(self):
+        # RA-06: six traces with seven close peaks each, every trace labelled, at 85 mm.
+        time = np.linspace(0.0, 10.0, 4001)
+        rts = [1.23, 1.30, 1.40, 1.48, 1.56, 1.62, 2.086]
+        series = []
+        for i in range(6):
+            values = sum(
+                (40.0 + 25.0 * k)
+                * (1.0 + 0.2 * i)
+                * np.exp(-((time - rt) ** 2) / 0.0004)
+                for k, rt in enumerate(rts)
+            )
+            series.append((f"Trace {i + 1}", time, values))
+        peaks = [[_marked_peak(rt) for rt in rts] for _ in series]
+        fig = figure.view_signals(
+            series,
+            (0.0, 10.0),
+            peaks=peaks,
+            labelled=[True] * len(series),
+            width_mm=85,
+        )
+        self.assert_no_text_overlap(fig)
+        written = [t.get_text() for t in fig.axes[0].texts]
+        # Some labels are left out, but the first trace keeps a label at each separated peak.
+        self.assertLess(len(written), len(series) * len(rts))
+        self.assertIn("1.230", written)
+        self.assertIn("2.086", written)
+
+    def test_focused_trace_on_top_keeps_the_legend_in_series_order(self):
+        # RA-27: the focused (on_top) trace is drawn over the others, not moved in the legend.
+        series = self._series(["a", "b", "c"])
+        fig = figure.view_signals(series, (0.0, 10.0), on_top=[False, True, False])
+        ax = fig.axes[0]
+        self.assertEqual(
+            [t.get_text() for t in ax.get_legend().get_texts()], ["a", "b", "c"]
+        )
+        orders = [line.get_zorder() for line in ax.lines]
+        self.assertGreater(orders[1], max(orders[0], orders[2]))
+        plain = figure.view_signals(series, (0.0, 10.0))
+        self.assertEqual(len({line.get_zorder() for line in plain.axes[0].lines}), 1)
 
     def test_legend_position_and_width(self):
         series = self._series(["a", "b"])

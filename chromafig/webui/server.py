@@ -37,8 +37,8 @@ Endpoints:
     GET  /api/purity-all?id=<injection>  purity of every peak of one injection
     POST /api/purity-defined    {}  purity of every detected defined peak (step 05 column)
     POST /api/view-figure       {ids, source, center?, bw?, x_range, y_range?, mode,
-                                 offset, output_dir, overwrite?, name?, rt_labels?,
-                                 focus?, legend?, width_mm?}  into <output_dir>/views
+                                 offset, normalize_lanes?, output_dir, overwrite?, name?,
+                                 rt_labels?, focus?, legend?, width_mm?}  into <output_dir>/views
     POST /api/spectra-figure    {items: [{id, t, label, ref?, index?}], normalize, output_dir,
                                  overwrite?, name?}  into <output_dir>/views
 """
@@ -1956,6 +1956,10 @@ class AppState:
         if rt_labels not in RT_LABEL_CHOICES:
             raise ApiError(f"rt_labels must be one of {', '.join(RT_LABEL_CHOICES)}.")
         focus = body.get("focus")
+        # Normalize lanes scales each stack lane to its maximum in view, with a scale bar per lane.
+        normalize_lanes = mode == "stack" and bool(body.get("normalize_lanes"))
+        # The legend keeps the injection order; the focused trace is drawn over the others.
+        on_top = [mode == "overlay" and s["id"] == focus for s in series]
         legend = body.get("legend", "outside")
         if legend not in figure.LEGEND_POSITIONS:
             raise ApiError(
@@ -1983,6 +1987,7 @@ class AppState:
                 body.get("label"),
                 mode,
                 offset,
+                normalize_lanes,
                 y_range,
                 colors,
                 rt_labels,
@@ -2006,11 +2011,13 @@ class AppState:
                 offset,
                 y_label,
                 colors,
+                normalize_lanes,
                 peaks=marks,
                 labelled=labelled,
                 legend=legend,
                 width_mm=width_mm,
                 styles=styles,
+                on_top=on_top,
             ),
             export.build_trace_rows("time_min", "mAU", shown),
         )

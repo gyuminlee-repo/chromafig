@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import os
+from unittest import mock
 
+from chromafig import figure
 from tests.test_webui import IDS
 from tests.test_webui_figure_options import _FigureCase, _width_mm
 
@@ -33,6 +35,47 @@ class _ViewCase(_FigureCase):
         files = self.save_view(overwrite=True, **change)["files"]
         with open(files[0], encoding="utf-8") as fh:
             return fh.read()
+
+
+class SavedViewLanesTest(_ViewCase):
+    """RA-14 and RA-27: Normalize lanes and the focused trace reach the saved view."""
+
+    def drawn_with(self, **change) -> dict:
+        with mock.patch.object(
+            figure, "view_signals", wraps=figure.view_signals
+        ) as spy:
+            self.save_view(overwrite=True, **change)
+        args, kwargs = spy.call_args
+        return {"labels": [label for label, _, _ in args[0]], "args": args, **kwargs}
+
+    def test_normalize_lanes_is_saved_in_a_stack_only(self) -> None:
+        lanes = self.drawn_with(mode="stack", offset=0.5, normalize_lanes=True)
+        self.assertTrue(lanes["args"][7])
+        svg = self.view_svg(mode="stack", offset=0.5, normalize_lanes=True)
+        self.assertIn("Normalized absorbance (each lane)", svg)
+        plain = self.view_svg(mode="stack", offset=0.5)
+        self.assertNotIn("Normalized absorbance", plain)
+        # A different drawing is a different file, not an overwrite of the plain stack.
+        stems = {
+            os.path.basename(
+                self.save_view(overwrite=True, mode="stack", offset=0.5, **c)["files"][
+                    0
+                ]
+            )
+            for c in ({}, {"normalize_lanes": True})
+        }
+        self.assertEqual(len(stems), 2)
+        overlay = self.drawn_with(normalize_lanes=True)
+        self.assertFalse(overlay["args"][7])
+
+    def test_focused_trace_is_drawn_on_top_in_injection_order(self) -> None:
+        drawn = self.drawn_with(focus=IDS[1])
+        series = self.server.state.signal_series([IDS[0], IDS[1]], "aia", None, None)
+        self.assertEqual(drawn["labels"], [s["label"] for s in series])
+        self.assertEqual(drawn["on_top"], [False, True])
+        self.assertEqual(
+            self.drawn_with(focus=IDS[1], mode="stack")["on_top"], [False, False]
+        )
 
 
 class SavedViewNameTest(_ViewCase):
@@ -192,7 +235,13 @@ class SavedViewMarksTest(_ViewCase):
         focused = self.view_svg(rt_labels="focused", focus=IDS[0])
         self.assertIn(">2.000<", focused)
         self.assertNotIn(">2.017<", focused)
-        every = self.view_svg(rt_labels="all", focus=IDS[0])
+        # 0.017 min apart, the two labels overlap over 1.5 to 2.5 min, so the later is left
+        # out (RA-06); zoomed to 1.9 to 2.1 min both fit, as on screen.
+        crowded = self.view_svg(rt_labels="all", focus=IDS[0])
+        self.assertIn(">2.000<", crowded)
+        self.assertNotIn(">2.017<", crowded)
+        every = self.view_svg(rt_labels="all", focus=IDS[0], x_range=[1.9, 2.1])
+        self.assertIn(">2.000<", every)
         self.assertIn(">2.017<", every)
         none = self.view_svg(rt_labels="none")
         self.assertNotIn(">2.000<", none)

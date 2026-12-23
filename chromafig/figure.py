@@ -23,6 +23,7 @@ from matplotlib.font_manager import FontProperties
 import matplotlib.transforms as mtransforms
 import numpy as np
 from matplotlib.axes import Axes
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from scipy import stats
@@ -62,9 +63,8 @@ LEGEND_POSITIONS = ("outside", "inside", "none")
 _MEAN_RANGE_ALPHA = 0.25
 # A saved view leaves this share of the y span above the data for RT labels, as on screen.
 _RT_LABEL_HEADROOM = 0.25
-# Two RT labels closer than this share of the axes in x and y would overlap; the later is left out.
-_RT_LABEL_GAP_X = 0.015
-_RT_LABEL_GAP_Y = 0.12
+# Room kept between two drawn RT labels, in points; a label closer to one already placed is left out.
+_RT_LABEL_GAP_PT = 1.0
 _MARK_WIDTH = 0.6
 # One legend row takes about this many legend font sizes (text plus spacing); a legend
 # with more rows than fit in 90 % of the figure height is split into columns.
@@ -91,6 +91,12 @@ _LANE_PITCH = 1.25
 _LANE_TEXT_PAD_PT = 2.0
 # The scale bar stands this share of the time window inside the right edge.
 _SCALE_BAR_INSET = 0.01
+# The one scale bar of a stack in mAU belongs to no trace, so it is drawn in ink grey.
+_STACK_BAR_COLOR = "#333333"
+# Signal lines draw at matplotlib's line z-order; the focused trace goes above them and
+# below the peak marks (z-order 3).
+_LINE_ZORDER = 2.0
+_ON_TOP_ZORDER = 2.5
 _LANE_LABEL_BACKDROP_ALPHA = 0.85
 
 
@@ -502,25 +508,23 @@ def _draw_peak_marks(
 
 
 def _place_rt_labels(
-    ax: Axes, labels: Sequence[tuple[float, float, str]], x_range: tuple[float, float]
+    fig: Figure,
+    ax: Axes,
+    labels: Sequence[tuple[float, float, str]],
+    x_range: tuple[float, float],
 ) -> None:
     """Write each (rt, apex y, colour) as the RT with 3 decimals above the apex, reading
-    upwards; a label that would overlap one already placed is left out, as on screen."""
+    upwards; a label that would overlap one already placed is left out, as on screen.
+
+    Overlap is tested on the drawn text boxes at the figure's final size and layout, so a
+    narrow journal width leaves labels out instead of printing them on top of each other.
+    The limits of ax must be final before this is called."""
     x_lo, x_hi = x_range
-    y_lo, y_hi = ax.get_ylim()
-    placed: list[tuple[float, float]] = []
+    drawn = []
     for rt, apex, color in labels:
         if not x_lo <= rt <= x_hi:
             continue
-        fx = (rt - x_lo) / (x_hi - x_lo)
-        fy = (apex - y_lo) / ((y_hi - y_lo) or 1.0)
-        if any(
-            abs(fx - px) < _RT_LABEL_GAP_X and abs(fy - py) < _RT_LABEL_GAP_Y
-            for px, py in placed
-        ):
-            continue
-        placed.append((fx, fy))
-        ax.annotate(
+        text = ax.annotate(
             f"{rt:.3f}",
             xy=(rt, apex),
             xytext=(0, _LANE_TEXT_PAD_PT),
@@ -532,6 +536,26 @@ def _place_rt_labels(
             fontsize="x-small",
             annotation_clip=True,
         )
+        # The labels sit inside the axes; leaving them out of the layout keeps the axes where
+        # they are when some are removed below.
+        text.set_in_layout(False)
+        drawn.append(text)
+    if not drawn:
+        return
+    canvas = FigureCanvasAgg(fig)
+    fig.draw_without_rendering()
+    renderer = canvas.get_renderer()
+    gap = _RT_LABEL_GAP_PT * fig.dpi / 72.0
+    placed: list[mtransforms.Bbox] = []
+    for text in drawn:
+        box = text.get_window_extent(renderer)
+        box = mtransforms.Bbox.from_extents(
+            box.x0 - gap, box.y0 - gap, box.x1 + gap, box.y1 + gap
+        )
+        if any(box.overlaps(other) for other in placed):
+            text.remove()
+            continue
+        placed.append(box)
 
 
 def view_signals(
@@ -549,6 +573,7 @@ def view_signals(
     legend: str = "outside",
     width_mm: float | None = None,
     styles: Sequence[str] | None = None,
+    on_top: Sequence[bool] | None = None,
 ) -> Figure:
     """Zoomed view of signals; only data inside x_range is drawn.
 
@@ -557,13 +582,16 @@ def view_signals(
     labels. legend is one of LEGEND_POSITIONS (overlay only); width_mm fixes the width.
 
     mode 'stack' adds i*offset to series i in list order and writes each label at the
-    left end of its lane baseline instead of a legend. With normalize (stack only) each
-    series is scaled to its largest |value| inside x_range and the lanes stand one lane
-    pitch apart, offset unused; a scale bar at the right end of each lane reads in that
-    lane's mAU and the y axis has no ticks. y_range None autoscales on the visible
+    left end of its lane baseline instead of a legend. The lifted values are not data, so
+    a stack has no y ticks and one scale bar in mAU at the right end of the bottom lane.
+    With normalize (stack only) each series is scaled to its largest |value| inside
+    x_range and the lanes stand one lane pitch apart, offset unused; a scale bar at the
+    right end of each lane reads in that lane's mAU. y_range None autoscales on the visible
     (offset) data. Repeated labels are drawn as given. colors, one per series, match the
     on-screen traces; None uses the style cycle. styles, one matplotlib line style per
     series, tells apart the extract wavelengths of one injection; None draws solid lines.
+    on_top, one flag per series, draws the flagged series over the others (the focused
+    trace on screen) while the legend keeps the order of series.
     """
     if mode not in ("overlay", "stack"):
         raise ValueError(f"mode must be 'overlay' or 'stack', got {mode!r}")
@@ -599,6 +627,7 @@ def view_signals(
             label=label,
             color=colors[i] if colors else None,
             linestyle=styles[i] if styles else "solid",
+            zorder=_ON_TOP_ZORDER if on_top and on_top[i] else _LINE_ZORDER,
         )
         if mask.any():
             y_in_view.append(drawn[mask])
@@ -621,19 +650,25 @@ def view_signals(
         pad = (y_max - y_min) * 0.05 or 1.0
         above = (y_max - y_min) * _RT_LABEL_HEADROOM if rt_labels else 0.0
         ax.set_ylim(y_min - pad, y_max + max(pad, above))
-    _place_rt_labels(ax, rt_labels, (x_lo, x_hi))
     ax.set_xlabel("Time (min)")
     ax.set_ylabel("Normalized absorbance (each lane)" if lanes_scaled else y_label)
-    if lanes_scaled:
-        ax.set_yticks([])
     if stack:
+        ax.set_yticks([])
         _label_lanes(ax, lanes, (x_lo, x_hi))
+    if stack and not lanes_scaled and y_in_view:
+        # One bar for every lane: the lanes share the mAU scale and stand offset apart.
+        tallest = max(float(np.max(np.abs(v))) for v in y_in_view)
+        bar = _nice_below((offset if offset > 0 else tallest) / 2)
+        if bar > 0:
+            bar_x = x_hi - (x_hi - x_lo) * _SCALE_BAR_INSET
+            _draw_scale_bar(ax, bar_x, 0.0, bar, bar, _STACK_BAR_COLOR)
     elif series and outside:
         ax.legend(
             loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns
         )
     elif series and legend == "inside":
         ax.legend(loc="best", frameon=False)
+    _place_rt_labels(fig, ax, rt_labels, (x_lo, x_hi))
     return fig
 
 
@@ -655,13 +690,7 @@ def _label_lanes(
     near half its top at the right end."""
     x_lo, x_hi = x_range
     bar_x = x_hi - (x_hi - x_lo) * _SCALE_BAR_INSET
-    # A normalised trace can run through its own label; the axes colour behind the text keeps it legible.
-    backdrop = {
-        "boxstyle": "square,pad=0.1",
-        "facecolor": ax.get_facecolor(),
-        "edgecolor": "none",
-        "alpha": _LANE_LABEL_BACKDROP_ALPHA,
-    }
+    backdrop = _lane_backdrop(ax)
     for label, lift, scale, top, color in lanes:
         ax.annotate(
             label,
@@ -677,29 +706,38 @@ def _label_lanes(
             bbox=backdrop,
         )
         bar = _nice_below(top / 2)
-        if bar <= 0:
-            continue
-        end = lift + bar * scale
-        ax.vlines(
-            bar_x,
-            lift,
-            end,
-            colors=color,
-            linewidth=matplotlib.rcParams["lines.linewidth"],
-        )
-        ax.annotate(
-            f"{bar:g} mAU",
-            xy=(bar_x, (lift + end) / 2),
-            xytext=(-_LANE_TEXT_PAD_PT, 0),
-            textcoords="offset points",
-            ha="right",
-            va="center",
-            color=color,
-            fontsize="small",
-            annotation_clip=False,
-            clip_on=True,
-            bbox=backdrop,
-        )
+        if bar > 0:
+            _draw_scale_bar(ax, bar_x, lift, lift + bar * scale, bar, color)
+
+
+def _lane_backdrop(ax: Axes) -> dict:
+    """Box in the axes colour behind lane texts: a trace can run through its own label."""
+    return {
+        "boxstyle": "square,pad=0.1",
+        "facecolor": ax.get_facecolor(),
+        "edgecolor": "none",
+        "alpha": _LANE_LABEL_BACKDROP_ALPHA,
+    }
+
+
+def _draw_scale_bar(
+    ax: Axes, x: float, lo: float, hi: float, value: float, color: str
+) -> None:
+    """Vertical bar at x from lo to hi (drawn y) with its length, value mAU, to its left."""
+    ax.vlines(x, lo, hi, colors=color, linewidth=matplotlib.rcParams["lines.linewidth"])
+    ax.annotate(
+        f"{value:g} mAU",
+        xy=(x, (lo + hi) / 2),
+        xytext=(-_LANE_TEXT_PAD_PT, 0),
+        textcoords="offset points",
+        ha="right",
+        va="center",
+        color=color,
+        fontsize="small",
+        annotation_clip=False,
+        clip_on=True,
+        bbox=_lane_backdrop(ax),
+    )
 
 
 def view_spectra(

@@ -427,14 +427,154 @@ class PlotPageTest(ServerCase):
             """
         )
         self.assertTrue(state["enabled"])
-        self.assertEqual(state["plain"], state["names"])
+        # A plain stack has one shared scale bar (RA-15) after the lane names.
+        self.assertEqual(state["plain"][: len(state["names"])], state["names"])
+        self.assertEqual(len(state["plain"]), len(state["names"]) + 1)
+        self.assertTrue(state["plain"][-1].endswith(" mAU"))
         for top in state["tops"]:
             self.assertAlmostEqual(top, 1.0, places=6)
         bars = [t for t in state["texts"] if t.endswith(" mAU")]
         self.assertEqual(len(bars), len(state["names"]))
         self.assertEqual([t for t in state["texts"] if t not in bars], state["names"])
         self.assertTrue(state["offset"])
-        self.assertTrue(state["save"])
+        # RA-14: a view with normalised lanes can be saved, and the request says so.
+        self.assertFalse(state["save"])
+        body = self.js(
+            """
+            let sent = null;
+            const original = postWithOverwrite;
+            postWithOverwrite = async (url, body) => { sent = body; return null; };
+            try { await saveView(document.querySelector("#sig-save")); }
+            finally { postWithOverwrite = original; }
+            return sent;
+            """
+        )
+        self.assertTrue(body["normalize_lanes"])
+        self.assertEqual(body["mode"], "stack")
+
+    def test_one_focused_trace_after_ctrl_and_shift_click(self):
+        # RA-02: Ctrl/Shift+click only add traces; the focus moves with a plain click or the
+        # peak table menu, and the bold trace, table, readout and spectra follow it together.
+        self.show(IDS[:1])
+        state = self.js(
+            f"""
+            const ids = {json.dumps(list(IDS))};
+            selectRow(ids[0], {{}});
+            selectRow(ids[1], {{ ctrlKey: true }});
+            selectRow(ids[2], {{ shiftKey: true }});
+            clearTimeout(sig.timer);
+            await loadSignal();
+            const spectra = [];
+            // The fixture has no .UV files; the stub below stands in for the spectrum request.
+            for (const row of app.snap.injections) row.has_dad = true;
+            const original = fetchSpectrum;
+            fetchSpectrum = async (id, t) => {{
+              spectra.push(id);
+              return {{ key: spectra.length, id, t, label: id, wl: [200, 300], a: [1, 2] }};
+            }};
+            const look = () => {{
+              const widths = Object.fromEntries(
+                sig.plot.series.slice(1).map((s, k) => [sig.series[drawOrder()[k]].id, s.width]));
+              return {{ focus: focusedId(), menu: document.querySelector("#sig-peaks-target").value,
+                       bold: Object.keys(widths).filter((id) => widths[id] === Math.max(...Object.values(widths))),
+                       row: [...document.querySelectorAll("#injections tbody tr.is-focused")].map((tr) => tr.dataset.id),
+                       shown: sig.series.map((s) => s.id) }};
+            }};
+            try {{
+              const before = look();
+              await addSpectrumAt(2.0);
+              const menu = document.querySelector("#sig-peaks-target");
+              menu.value = ids[1];
+              menu.dispatchEvent(new Event("change"));
+              clearTimeout(sig.timer);
+              await loadSignal();
+              const after = look();
+              await addSpectrumAt(2.0);
+              return {{ before, after, spectra }};
+            }} finally {{ fetchSpectrum = original; }}
+            """
+        )
+        before, after = state["before"], state["after"]
+        self.assertEqual(before["shown"], list(IDS[:3]))
+        for look, focus in ((before, IDS[0]), (after, IDS[1])):
+            self.assertEqual(look["focus"], focus)
+            self.assertEqual(look["menu"], focus)
+            self.assertEqual(look["bold"], [focus])
+            self.assertEqual(look["row"], [focus])
+        self.assertEqual(state["spectra"], [IDS[0], IDS[1]])
+        # The injection focused by a plain click stays drawn when the menu focuses another.
+        self.assertEqual(after["shown"], list(IDS[:3]))
+
+    def test_overlay_keeps_injection_order_and_draws_the_focus_on_top(self):
+        # RA-27: key, saved legend and request follow injection order; only the drawing
+        # order puts the focused trace last, on top.
+        self.show(IDS[:3])
+        state = self.js(
+            f"""
+            focusInjection({json.dumps(IDS[1])});
+            clearTimeout(sig.timer);
+            await loadSignal();
+            let sent = null;
+            const original = postWithOverwrite;
+            postWithOverwrite = async (url, body) => {{ sent = body; return null; }};
+            try {{ await saveView(document.querySelector("#sig-save")); }}
+            finally {{ postWithOverwrite = original; }}
+            return {{ series: sig.series.map((s) => s.id),
+                     chips: [...document.querySelectorAll("#sig-headers li")].map((li) => li.textContent),
+                     names: sig.series.map(traceName),
+                     top: sig.plot.series.at(-1).label,
+                     focusLabel: sig.series.find((s) => s.id === {json.dumps(IDS[1])}).label,
+                     ids: sent.ids, focus: sent.focus }};
+            """
+        )
+        self.assertEqual(state["series"], list(IDS[:3]))
+        self.assertEqual(state["chips"], state["names"])
+        self.assertEqual(state["ids"], list(IDS[:3]))
+        self.assertEqual(state["focus"], IDS[1])
+        self.assertEqual(state["top"], state["focusLabel"])
+
+    def test_stack_offset_fits_the_zoomed_window_until_one_is_typed(self):
+        # RA-08: a tall solvent peak at 0.5 min must not flatten a zoom on a 10 mAU peak at 2 min.
+        # RA-15: the stack y axis has no tick values; one scale bar gives the mAU.
+        self.show(IDS[:2])
+        state = self.js(
+            SETTLE
+            + f"""
+            const t = Array.from({{ length: 401 }}, (_, k) => k * 0.01);
+            const peak = (at, h) => (x) => h * Math.exp(-((x - at) ** 2) / 0.002);
+            sig.series = {json.dumps(list(IDS[:2]))}.map((id, i) => ({{
+              id, label: `T${{i}}`, t, y: t.map((x) => peak(0.5, 1000)(x) + peak(2, 10 * (i + 1))(x)) }}));
+            document.querySelector('[data-layout="stack"]').click();
+            clearTimeout(sig.timer);
+            setDefaultOffset(null);
+            drawSignal();
+            const whole = sig.offset;
+            const ticks = sig.plot.axes[1].values(sig.plot, [0, 50, 100]);
+            sig.plot.setScale("x", {{ min: 1.5, max: 2.5 }});
+            await settle();
+            const zoomed = {{ offset: sig.offset, input: document.querySelector("#sig-offset").value,
+                             lift: sig.lanes[1].lift }};
+            const input = document.querySelector("#sig-offset");
+            input.value = "7";
+            input.dispatchEvent(new Event("input"));
+            sig.plot.setScale("x", {{ min: 1.0, max: 3.0 }});
+            await settle();
+            const typed = sig.offset;
+            sig.plot.setScale("x", {{ min: 1.5, max: 2.5 }});
+            document.querySelector("#sig-offset-fit").click();
+            await settle();
+            return {{ whole, ticks, zoomed, typed, fit: sig.offset,
+                     fitDisabled: document.querySelector("#sig-offset-fit").disabled }};
+            """
+        )
+        self.assertEqual(state["whole"], 100)
+        self.assertEqual(state["ticks"], ["", "", ""])
+        self.assertEqual(state["zoomed"]["offset"], 2)
+        self.assertEqual(state["zoomed"]["input"], "2")
+        self.assertEqual(state["zoomed"]["lift"], 2)
+        self.assertEqual(state["typed"], 7)
+        self.assertEqual(state["fit"], 2)
+        self.assertFalse(state["fitDisabled"])
 
 
 if __name__ == "__main__":

@@ -150,6 +150,9 @@ The chromatogram panel works like the ChemStation signal view.
 - Click an injection name to focus it. Ctrl+click (Cmd+click on a Mac) adds or removes
   an injection from the overlay, and Shift+click adds every row since the last click,
   as in the ChemStation sequence table. The Overlay column does the same with ticks.
+  Neither moves the focus: one focused injection is drawn bold and on top, listed in
+  the peak table, labelled with its RTs and the source of spectra. Without a clicked
+  one the first shown injection is focused.
 - Every drawn trace gets its own default colour from its position among the shown
   traces in injection order, so the same set of traces always gets the same colours:
   the first ten use the matplotlib default palette and each further trace takes the
@@ -170,8 +173,8 @@ The chromatogram panel works like the ChemStation signal view.
   the same colours, and so does the per-peak chromatogram figure when Traces in step
   04 is set to Each injection; otherwise it is coloured by condition. Reset colours
   clears only the colours you picked; the other traces keep theirs.
-- The peak table lists one drawn injection at a time; pick it from the menu above the
-  table. It includes the ChemStation peak Type (BB, BV, VV, VB).
+- The peak table lists the focused injection; picking another one in the menu above
+  the table focuses it. It includes the ChemStation peak Type (BB, BV, VV, VB).
 - Drag a box to zoom. A nearly flat drag zooms time only and keeps the y axis on the
   data; a box that sets y keeps that y range through the mouse wheel, panning and
   redraws. The mouse wheel zooms time. Shift+drag or a middle-button drag pans, and
@@ -183,8 +186,13 @@ The chromatogram panel works like the ChemStation signal view.
   recorded mAU.
 - Switch between overlay (one axis) and stack (one trace per row). Each stacked lane
   carries its label at the left end of its baseline. Offset sets the lane spacing in
-  mAU; Normalize lanes instead scales each lane to its own maximum in the time window
-  so small traces are not flat, with a scale bar in mAU at the right of each lane.
+  mAU. It starts at a tenth of the tallest trace in the shown time window and follows
+  the zoom, so a zoom on a small peak is not flattened by the solvent peak, until you
+  type a value; Fit to view sets it from the window again. A stacked y axis has no
+  values, since the lifted lanes are not mAU; one scale bar in mAU at the right of
+  the bottom lane gives the scale. Normalize lanes instead scales each lane to its own
+  maximum in the time window so small traces are not flat, with a scale bar in mAU at
+  the right of each lane.
 - Save this view writes the current range in the figure formats of step 06, with a
   CSV of the shown data, into the `views` subfolder of the output folder; the line
   next to the button shows that folder. Without a File name the name holds the time
@@ -193,8 +201,10 @@ The chromatogram panel works like the ChemStation signal view.
   other. The saved view keeps the RT labels chosen above the plot (focused trace,
   all traces or none) and the ChemStation baselines and drop lines of the recorded
   signal. Legend puts the overlay legend outside right, inside the plot or nowhere,
-  and Width fixes the final width. A stack is saved with its lane labels. A view with
-  Normalize lanes on cannot be saved yet: the saved figure keeps the lanes in mAU.
+  and Width fixes the final width. The legend follows injection order and the
+  focused trace is drawn on top. RT labels that would overlap at the saved width are
+  left out, as on screen; zoom in to keep more of them. A stack is saved with its lane
+  labels and scale bars, with Normalize lanes on or off.
 - Alt+click a time point (Option+click on a Mac), or click it with the Spectrum tool,
   to see the DAD spectrum there; a plain click does nothing, so focusing the plot
   adds no stray spectra. A dashed line in the colour of the spectrum marks its time on the
