@@ -66,6 +66,7 @@ import sys
 import threading
 import warnings
 from collections import Counter
+from collections.abc import Sequence
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1255,6 +1256,13 @@ class AppState:
                     f"overlay must be one of {', '.join(figure.OVERLAY_MODES)}."
                 )
             new["overlay"] = body["overlay"]
+        if "chromatogram_legend" in body:
+            if body["chromatogram_legend"] not in figure.LEGEND_POSITIONS:
+                raise ApiError(
+                    "chromatogram_legend must be one of "
+                    f"{', '.join(figure.LEGEND_POSITIONS)}."
+                )
+            new["chromatogram_legend"] = body["chromatogram_legend"]
         if "axis_labels" in body:
             new["axis_labels"] = _axis_labels(body["axis_labels"])
         if "annotate" in body:
@@ -2303,7 +2311,9 @@ class AppState:
                 styles=styles,
                 on_top=on_top,
             ),
-            export.build_trace_rows("time_min", "mAU", shown),
+            export.build_trace_rows(
+                "time_min", "mAU", shown, [s["id"] for s in series]
+            ),
         )
 
     def spectra_figure(self, body: dict) -> list[str]:
@@ -2313,6 +2323,8 @@ class AppState:
         triples = []
         quiet = []
         styles = []
+        sources = []
+        parts = []
         subtracted = False
         for n, item in enumerate(items, start=1):
             if not isinstance(item, dict):
@@ -2332,6 +2344,8 @@ class AppState:
             triples.append((label.strip(), _array(spec["wl"]), _array(spec["a"])))
             quiet.append(spec["wl_quiet"])
             styles.append(style)
+            sources.append(spec["id"])
+            parts.append(_spectrum_parts(item, spec))
         given = [item.get("color") for item in items]
         colors = (
             None if all(c is None for c in given) else _color_list(given, len(given))
@@ -2375,12 +2389,13 @@ class AppState:
             if subtracted
             else figure.ABSORBANCE_LABEL
         )
+        legend_labels, title = _spectra_legend(parts, [t[0] for t in triples])
         return self._write_figure(
             body.get("output_dir"),
             bool(body.get("overwrite")),
             _view_stem(body.get("name"), f"spectra_{len(triples)}_{key}"),
             lambda: figure.view_spectra(
-                triples,
+                [(short, wl, a) for short, (_, wl, a) in zip(legend_labels, triples)],
                 normalize,
                 colors,
                 y_label,
@@ -2390,8 +2405,10 @@ class AppState:
                 normalize_ranges=quiet,
                 legend=legend,
                 width_mm=width_mm,
+                title=title,
             ),
-            # Measured absorbance even when the figure is normalized, in the shown range.
+            # Measured absorbance even when the figure is normalized, in the shown range;
+            # the columns keep the full label and name the injection.
             export.build_trace_rows(
                 "wavelength_nm",
                 "mAU",
@@ -2405,6 +2422,7 @@ class AppState:
                     )
                     for label, wl, a in triples
                 ],
+                sources,
             ),
         )
 
@@ -2678,6 +2696,7 @@ class AppState:
                 **self.axis_labels_of(definition.name, "chromatogram"),
                 "reference": reference,
                 "overlay": self.figure_options["overlay"],
+                "legend": self.figure_options["chromatogram_legend"],
                 "trace_colors": trace_colors,
                 "trace_labels": trace_labels,
             },
@@ -3251,6 +3270,8 @@ def _default_figure_options() -> dict:
         "formats": ["svg", "png"],
         "font": "",
         "overlay": "condition",
+        # Legend of the <peak>_chromatogram figure: right of the axes, inside them or none.
+        "chromatogram_legend": "outside",
         # peak name -> figure kind -> {"x": text, "y": text}; empty text is the default.
         "axis_labels": {},
         # What a not detected injection counts as in means, error bars, points, statistics,
@@ -3387,6 +3408,7 @@ def _figure_option_edits(options: dict) -> int:
             "formats",
             "font",
             "overlay",
+            "chromatogram_legend",
             "not_detected",
             "annotate",
             "below_loq",
@@ -3457,6 +3479,60 @@ def _content_key(parts: list) -> str:
     """Short hash of what a saved view draws, so two different views never share a file name."""
     text = json.dumps(parts, sort_keys=True, default=str)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:_VIEW_KEY_CHARS]
+
+
+def _spectrum_parts(item: dict, spec: dict) -> dict | None:
+    """What a saved spectrum's legend is made of: the injection name the page shows, the
+    purity role, the time and what was subtracted. None when the page sent no name."""
+    name = item.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    role = item.get("role")
+    ref = spec["ref"]
+    return {
+        "name": name.strip(),
+        "what": " ".join(
+            p
+            for p in (role if isinstance(role, str) else "", f"{spec['t']:.3f} min")
+            if p
+        ),
+        "ref": ref["text"]
+        if ref
+        else (f"raw: {spec['ref_note']}" if spec["ref_note"] else ""),
+    }
+
+
+def _spectra_legend(
+    parts: Sequence[dict | None], labels: list[str]
+) -> tuple[list[str], str | None]:
+    """Legend entries and title of saved spectra: what all spectra share (the injection,
+    the subtracted baseline) is said once in the title and each entry keeps the rest,
+    such as 'up 4.292 min', so a narrow figure does not spend its width on repeats.
+    Spectra without parts keep their full label and the figure gets no title."""
+    if not parts or any(p is None for p in parts):
+        return labels, None
+    shared = {
+        key: all(p[key] == parts[0][key] for p in parts)  # type: ignore[index]
+        for key in ("name", "ref")
+    }
+    entries = []
+    for p in parts:
+        assert p is not None
+        text = p["what"] if shared["name"] else f"{p['name']} {p['what']}"
+        if not shared["ref"] and p["ref"]:
+            text = f"{text}, {p['ref']}"
+        entries.append(text)
+    first = parts[0]
+    assert first is not None
+    title = ", ".join(
+        t
+        for t in (
+            first["name"] if shared["name"] else "",
+            first["ref"] if shared["ref"] else "",
+        )
+        if t
+    )
+    return entries, title or None
 
 
 def _view_stem(name: object, default: str) -> str:

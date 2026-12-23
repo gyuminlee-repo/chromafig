@@ -13,6 +13,7 @@ from unittest import mock
 import numpy as np
 
 from chromafig import export, figure, spectra
+from chromafig.webui import server as webui_server
 from chromafig.webui.server import create_server
 from tests.test_webui import IDS, ServerCase, _query, _start, _stop
 
@@ -116,8 +117,65 @@ class MultiWavelengthTest(DadToolsCase):
         with open(csv_path, encoding="utf-8-sig", newline="") as fh:
             header = next(csv.reader(fh))
         self.assertEqual(len(header), 3)
-        self.assertTrue(header[1].endswith("220 nm (mAU)"), header)
-        self.assertTrue(header[2].endswith("280 nm (mAU)"), header)
+        self.assertTrue(header[1].endswith(f"220 nm [{IDS[0]}] (mAU)"), header)
+        self.assertTrue(header[2].endswith(f"280 nm [{IDS[0]}] (mAU)"), header)
+
+    def test_saved_spectra_say_the_shared_injection_once(self) -> None:
+        # R3-10: the injection the three spectra share goes into the title once; the legend
+        # keeps the role and time, and the CSV keeps the full label with the injection.
+        out = os.path.join(self.tmp, "out")
+        items = [
+            {
+                "id": IDS[0],
+                "t": t,
+                "label": f"trp 0 {role} @ {t:.3f} min",
+                "name": "trp 0",
+                "role": role,
+            }
+            for role, t in (("up", 1.9), ("apex", 2.0), ("down", 2.1))
+        ]
+        captured = {}
+        real = figure.view_spectra
+
+        def spy(*args, **kwargs):
+            captured.update(kwargs, labels=[label for label, _, _ in args[0]])
+            return real(*args, **kwargs)
+
+        with mock.patch.object(figure, "view_spectra", side_effect=spy):
+            files = self.call(
+                "POST", "/api/spectra-figure", {"items": items, "output_dir": out}
+            )["files"]
+        self.assertEqual(captured["title"], "trp 0")
+        self.assertEqual(len(captured["labels"]), 3)
+        self.assertTrue(captured["labels"][0].startswith("up "), captured["labels"])
+        self.assertTrue(captured["labels"][1].startswith("apex "), captured["labels"])
+        self.assertNotIn("trp 0", " ".join(captured["labels"]))
+        csv_path = next(p for p in files if p.endswith(".csv"))
+        with open(csv_path, encoding="utf-8-sig", newline="") as fh:
+            header = next(csv.reader(fh))
+        self.assertEqual(header[1], f"trp 0 up @ 1.900 min [{IDS[0]}] (mAU)")
+
+    def test_spectra_legend_keeps_what_differs(self) -> None:
+        parts = [
+            {
+                "name": "A",
+                "what": "up 1.000 min",
+                "ref": "minus baseline 0.9 to 1.2 min",
+            },
+            {
+                "name": "B",
+                "what": "apex 1.100 min",
+                "ref": "minus baseline 0.9 to 1.2 min",
+            },
+        ]
+        entries, title = webui_server._spectra_legend(parts, ["full a", "full b"])
+        self.assertEqual(entries, ["A up 1.000 min", "B apex 1.100 min"])
+        self.assertEqual(title, "minus baseline 0.9 to 1.2 min")
+        # Without the parts (an older page) the full labels stay and there is no title.
+        self.assertEqual(
+            webui_server._spectra_legend([None, parts[1]], ["full a", "full b"]),
+            (["full a", "full b"], None),
+        )
 
     def test_figure_draws_the_given_line_styles(self) -> None:
         t = np.linspace(0.0, 1.0, 50)

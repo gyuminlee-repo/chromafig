@@ -331,6 +331,8 @@ def chromatogram_overlay(
     (each trace in options['trace_colors'][id], labelled options['trace_labels'][id]) or
     'mean' (the mean trace of each condition with its min-max range shaded).
     options['x_label'] and options['y_label'] replace the axis labels.
+    options['legend'] is one of LEGEND_POSITIONS (default 'outside', right of the axes);
+    'inside' and 'none' give the axes the whole width.
     """
     options = options or {}
     mode = options.get("overlay", "condition")
@@ -338,6 +340,13 @@ def chromatogram_overlay(
         raise ValueError(
             f"options['overlay'] must be one of {', '.join(OVERLAY_MODES)}, got {mode!r}"
         )
+    legend = options.get("legend", "outside")
+    if legend not in LEGEND_POSITIONS:
+        raise ValueError(
+            f"options['legend'] must be one of {', '.join(LEGEND_POSITIONS)}, "
+            f"got {legend!r}"
+        )
+    outside = legend == "outside"
     trace_colors = options.get("trace_colors") or {}
     trace_labels = options.get("trace_labels") or {}
     margin = float(options.get("margin", _DEFAULT_MARGIN_MIN))
@@ -381,10 +390,11 @@ def chromatogram_overlay(
         entries = {key: f"{shown[key[0]]} (n={len(g)})" for key, g in groups.items()}
     else:
         entries = {key: shown[key[0]] for key in groups}
-    longest = max((len(s) for s in entries.values()), default=0)
-    columns = _legend_columns(len(entries), _FIG_HEIGHT_IN)
+    # An inner or no legend takes no room beside the axes.
+    longest = max((len(s) for s in entries.values()), default=0) if outside else 0
+    columns = _legend_columns(len(entries), _FIG_HEIGHT_IN) if outside else 1
     fig = _new_figure(width_mm, _legend_width_in(longest, columns))
-    if width_mm is not None:
+    if width_mm is not None and outside:
         columns = _legend_columns(len(entries), fig.get_figheight())
         # The legend may take about a third of a fixed width, shared by its columns.
         chars = _wrap_chars(fig.get_figwidth() * 0.35 / columns, "legend.fontsize")
@@ -484,10 +494,12 @@ def chromatogram_overlay(
         ax.set_ylim(y_min - pad * 0.3, y_max + pad)
     ax.set_xlabel(options.get("x_label") or TIME_LABEL)
     ax.set_ylabel(options.get("y_label") or ABSORBANCE_LABEL)
-    if conditions:
+    if conditions and outside:
         ax.legend(
             loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns
         )
+    elif conditions and legend == "inside":
+        ax.legend(loc="best", frameon=False)
     return fig
 
 
@@ -791,6 +803,7 @@ def view_spectra(
     normalize_ranges: Sequence[Sequence[float] | None] | None = None,
     legend: str = "outside",
     width_mm: float | None = None,
+    title: str | None = None,
 ) -> Figure:
     """Overlay of spectra; normalize scales each series to max |value| = 1.
 
@@ -800,13 +813,21 @@ def view_spectra(
     and y_range fixes the y axis, as the screen shows them. normalize_ranges, one
     (low, high) nm or None per series, is where normalize takes the maximum and where an
     unset y_range is fitted: the quiet channels, so solvent noise at low wavelengths does
-    not set the scale. legend is one of LEGEND_POSITIONS; width_mm fixes the width.
+    not set the scale. Without an x_range the axis starts at the lowest quiet channel, so
+    the noisy short-wavelength channels are not drawn as a block of lines off the axes.
+    legend is one of LEGEND_POSITIONS; width_mm fixes the width. title, what all spectra
+    share (their injection, the subtracted baseline), is written once above the axes.
     """
     if legend not in LEGEND_POSITIONS:
         raise ValueError(
             f"legend must be one of {', '.join(LEGEND_POSITIONS)}, got {legend!r}"
         )
     outside = legend == "outside"
+    lows = [q[0] for q in normalize_ranges or () if q]
+    if x_range is None and lows and normalize_ranges and all(normalize_ranges):
+        top = max(float(np.nanmax(np.asarray(wl, dtype=float))) for _, wl, _ in series)
+        if top > min(lows):
+            x_range = (min(lows), top)
     fig, ax, columns, legend_text = _series_figure(
         [label for label, _, _ in series] if outside else [], width_mm
     )
@@ -861,6 +882,18 @@ def view_spectra(
             y_text, _wrap_chars(fig.get_figheight() * 0.8, "xtick.labelsize")
         )
     ax.set_ylabel(y_text)
+    if title:
+        # Over the whole figure from its left edge, at the legend size, so it wraps to the width.
+        if width_mm is not None:
+            title = _wrap(
+                title, _wrap_chars(fig.get_figwidth() * 0.9, "legend.fontsize")
+            )
+        fig.suptitle(
+            title,
+            x=0.01,
+            ha="left",
+            fontsize=matplotlib.rcParams["legend.fontsize"],
+        )
     if series and outside:
         ax.legend(
             loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns

@@ -325,6 +325,7 @@
             </div>
             <ul class="spectra-list" id="spec-list"></ul>
             <div class="signal__plot signal__plot--spectra" id="spec-plot" aria-label="Spectra plot"></div>
+            <p class="hint" id="spec-quiet-note" hidden></p>
             <p class="viewer__empty panel__empty" id="spec-empty">Alt+click the signal plot, or click it with the Spectrum tool, to add the focused injection's spectrum at that time.</p>
           </div>
         </div>
@@ -427,6 +428,14 @@
                 <option value="condition">One colour per condition</option>
                 <option value="injection">Each injection (step 03 colours)</option>
                 <option value="mean">Mean per condition, range shaded</option>
+              </select>
+            </label>
+            <label class="field" id="fig-legend-field">
+              <span class="field__label">Legend</span>
+              <select id="fig-legend" class="input" title="Where the chromatogram figure puts its legend. Inside or None gives the axes the whole width, which helps at 85 mm. Kept in the session.">
+                <option value="outside">Outside right</option>
+                <option value="inside">Inside</option>
+                <option value="none">None</option>
               </select>
             </label>
           </div>

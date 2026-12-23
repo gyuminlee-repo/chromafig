@@ -276,8 +276,14 @@ class FigureTests(FigureCase):
         # R3-16: the area figure uses n.d. as the concentration figure does.
         injections = [_injection(f"{i}.D", "5") for i in "abc"]
         peak = Peak(
-            index=0, rt=4.85, start=4.8, end=4.9, width=0.05, area=100.0,
-            height=50.0, symmetry=1.0,
+            index=0,
+            rt=4.85,
+            start=4.8,
+            end=4.9,
+            width=0.05,
+            area=100.0,
+            height=50.0,
+            symmetry=1.0,
         )
         hits = [
             PeakHit("a.D", "PeakA", True, peak, 1, None),
@@ -288,7 +294,8 @@ class FigureTests(FigureCase):
         self.assertEqual((row["n_missing"], row["n_not_detected"]), (2, 1))
         ax = figure.quant_bar([row], "PeakA").axes[0]
         self.assertEqual(
-            [t.get_text() for t in ax.get_xticklabels()], ["5\nn=1 +1 n.d. +1 no signal"]
+            [t.get_text() for t in ax.get_xticklabels()],
+            ["5\nn=1 +1 n.d. +1 no signal"],
         )
 
     def test_quant_bar_text_does_not_overlap_with_nine_long_conditions(self):
@@ -503,6 +510,48 @@ class FigureTests(FigureCase):
             self.assertLessEqual(box.x1, page.x1 + 1, text.get_text())
             self.assertGreaterEqual(box.y0, page.y0 - 1, text.get_text())
             self.assertLessEqual(box.y1, page.y1 + 1, text.get_text())
+
+    def test_view_spectra_start_at_the_quiet_channels_with_the_shared_part_as_title(
+        self,
+    ):
+        # R3-09: without a wavelength zoom the noisy channels below the quiet range are not
+        # drawn; R3-10: the shared injection and baseline are said once above the axes.
+        wl = np.arange(190.0, 402.0, 2.0)
+        noise = np.where(
+            wl < 226.0, 40.0 * np.where(np.arange(wl.size) % 2, 1, -1), 0.0
+        )
+        series = [
+            ("up 4.292 min", wl, noise + 1.0),
+            ("apex 4.385 min", wl, noise + 2.0),
+        ]
+        fig = figure.view_spectra(
+            series,
+            normalize_ranges=[(226.0, 400.0)] * 2,
+            width_mm=85.0,
+            title="Trp0 (#7), minus baseline 4.078 to 4.519 min",
+        )
+        ax = fig.axes[0]
+        self.assertEqual(ax.get_xlim(), (226.0, 400.0))
+        for line in ax.lines:
+            self.assertGreaterEqual(float(np.min(line.get_xdata())), 226.0)
+
+        legend = ax.get_legend()
+        assert legend is not None
+        self.assertEqual(
+            [t.get_text() for t in legend.get_texts()],
+            ["up 4.292 min", "apex 4.385 min"],
+        )
+        renderer = _draw(fig)
+        titles = [
+            t
+            for t in fig.get_children()
+            if isinstance(t, Text) and t.get_text().startswith("Trp0 (#7)")
+        ]
+        self.assertEqual(len(titles), 1)
+        self.assertLessEqual(titles[0].get_window_extent(renderer).x1, fig.bbox.x1 + 1)
+        # A spectrum without a quiet range keeps every channel.
+        whole = figure.view_spectra(series, normalize_ranges=[None, (226.0, 400.0)])
+        self.assertLessEqual(whole.axes[0].get_xlim()[0], 190.0)
 
     def test_view_figures_text_does_not_overlap_with_nine_long_labels(self):
         series = self._signal_series(_LONG_CONDITIONS)
@@ -769,6 +818,34 @@ class OverlayModeTest(FigureCase):
         ).axes[0]
         drawn = [to_hex(line.get_color()) for line in by_condition.lines]
         self.assertEqual(drawn[0], drawn[1])
+
+    def test_legend_inside_or_none_gives_the_axes_the_width(self):
+        # R3-11: at 85 mm an outside legend takes much of the width; inside or none do not.
+        def drawn(legend: str):
+            fig = figure.chromatogram_overlay(
+                self.injections,
+                self.definition,
+                self.ids,
+                {"width_mm": 85.0, "legend": legend},
+            )
+            renderer = _draw(fig)
+            ax = fig.axes[0]
+            return ax.get_window_extent(renderer).width / fig.bbox.width, ax, renderer
+
+        outside, _, _ = drawn("outside")
+        inside, ax, renderer = drawn("inside")
+        none, bare, _ = drawn("none")
+        self.assertGreater(inside, outside + 0.1)
+        self.assertGreater(none, outside + 0.1)
+        legend = ax.get_legend()
+        assert legend is not None
+        box, frame = legend.get_window_extent(renderer), ax.get_window_extent(renderer)
+        self.assertTrue(box.x0 >= frame.x0 - 1 and box.x1 <= frame.x1 + 1)
+        self.assertIsNone(bare.get_legend())
+        with self.assertRaises(ValueError):
+            figure.chromatogram_overlay(
+                self.injections, self.definition, self.ids, {"legend": "left"}
+            )
 
     def test_mean_per_condition_with_the_range_shaded(self):
         fig = figure.chromatogram_overlay(

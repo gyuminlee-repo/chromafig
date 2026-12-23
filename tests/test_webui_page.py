@@ -928,6 +928,17 @@ class PageTest(ServerCase):
             await settle();
             const u = () => sig.specPlot;
             const raw = [u().scales.y.min, u().scales.y.max];
+            // R3-09: the plot starts at the quiet channels and says so; Save sends no x range.
+            const start = [u().scales.x.min, u().scales.x.max];
+            const note = document.querySelector("#spec-quiet-note");
+            const quietNote = note.hidden ? "" : note.textContent;
+            const realApi = api;
+            let unzoomed = null;
+            api = async (method, path, body) => {
+              if (path === "/api/spectra-figure") { unzoomed = body; return { files: [] }; }
+              return realApi(method, path, body);
+            };
+            try { await saveSpectra(document.querySelector("#spec-save")); } finally { api = realApi; }
             sig.normalize = true;
             renderSpectra();
             await settle();
@@ -949,9 +960,17 @@ class PageTest(ServerCase):
               return real(method, path, body);
             };
             try { await saveSpectra(document.querySelector("#spec-save")); } finally { api = real; }
-            return { raw, normalizedTop, normalizedY, zoomed, sent };
+            return { raw, normalizedTop, normalizedY, zoomed, sent, start, quietNote, unzoomed };
             """
             % IDS[0]
+        )
+        self.assertEqual(state["start"], [230, 400])
+        self.assertIn("230 nm", state["quietNote"])
+        self.assertIn("CSV keeps every channel", state["quietNote"])
+        self.assertIsNone(state["unzoomed"]["x_range"])
+        # name and role go with each spectrum, so the saved legend can say the injection once.
+        self.assertEqual(
+            [item["role"] for item in state["unzoomed"]["items"]], ["up", "apex"]
         )
         # The noise below 224 nm no longer sets the y range or the Normalize divisor.
         lo, hi = state["raw"]
@@ -968,6 +987,75 @@ class PageTest(ServerCase):
         self.assertEqual(sent["y_range"], [0, 2])
         self.assertEqual(sent["width_mm"], 85)
         self.assertEqual(sent["legend"], "inside")
+
+    def test_second_purity_click_takes_its_spectra_out_instead_of_adding_them_twice(
+        self,
+    ) -> None:
+        # R3-08: the purity spectra of a peak are added once; a second click removes them and
+        # a third shows them again. A spectrum already in the list is not added again.
+        self.load()
+        state = self.js(
+            SETTLE
+            + """
+            const id = "%s";
+            const real = api;
+            api = async (method, path, body) => {
+              if (path.startsWith("/api/purity")) {
+                return { index: 1, rt: 2.0, start: 1.9, end: 2.1, up_match: 999, down_match: 998,
+                         up_time: 1.95, apex_time: 2.0, down_time: 2.05, wl_range: [200, 400], wl_used: null };
+              }
+              if (path.startsWith("/api/spectrum")) {
+                const q = new URLSearchParams(path.split("?")[1]);
+                return { id, t: Number(q.get("t")), wl: [200, 300, 400], a: [1, 2, 1], wl_quiet: null,
+                         ref: { kind: "baseline", start: 1.9, end: 2.1, text: "minus baseline 1.900 to 2.100 min" },
+                         ref_note: null };
+              }
+              return real(method, path, body);
+            };
+            const counts = [];
+            try {
+              sig.spectra = [];
+              for (let n = 0; n < 3; n++) {
+                await runPurity(id, { index: 1, rt: 2.0 }, null);
+                counts.push(sig.spectra.length);
+              }
+              const one = sig.spectra[0];
+              addSpectra([{ ...one, key: 99 }]);
+              counts.push(sig.spectra.length);
+            } finally { api = real; }
+            await settle();
+            return { counts, roles: sig.spectra.map((s) => s.role),
+                     names: sig.spectra.map((s) => s.name), box: document.querySelector("#sig-purity").textContent };
+            """
+            % IDS[0]
+        )
+        self.assertEqual(state["counts"], [3, 0, 3, 3])
+        self.assertEqual(state["roles"], ["up", "apex", "down"])
+        self.assertEqual(len(set(state["names"])), 1)
+
+    def test_chromatogram_kind_has_a_legend_choice_kept_in_the_options(self) -> None:
+        # R3-11: the Legend menu shows for the Chromatogram kind only and goes to the server.
+        self.load()
+        state = self.js(
+            SETTLE
+            + """
+            const field = document.querySelector("#fig-legend-field");
+            document.querySelector('[data-kind="chromatogram"]').click();
+            await settle();
+            const shown = !field.hidden;
+            const menu = document.querySelector("#fig-legend");
+            menu.value = "inside";
+            menu.dispatchEvent(new Event("change"));
+            await settle();
+            const snap = await api("GET", "/api/injections");
+            document.querySelector('[data-kind="quant"]').click();
+            await settle();
+            return { shown, kept: snap.figure_options.chromatogram_legend, hiddenForQuant: field.hidden };
+            """
+        )
+        self.assertTrue(state["shown"])
+        self.assertEqual(state["kept"], "inside")
+        self.assertTrue(state["hiddenForQuant"])
 
     def narrow(self) -> None:
         """A window at about half of a 1920 px screen, next to ChemStation."""

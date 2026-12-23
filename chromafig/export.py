@@ -414,16 +414,24 @@ STATS_COLUMNS = [
 
 
 def build_trace_rows(
-    axis: str, unit: str, traces: list[tuple[str, np.ndarray, np.ndarray]]
+    axis: str,
+    unit: str,
+    traces: list[tuple[str, np.ndarray, np.ndarray]],
+    sources: Sequence[str] | None = None,
 ) -> tuple[list[str], list[list]]:
     """The x/y table behind a saved view or spectrum set: one row per x value, the axis
     column first, then one column per trace headed '<label> (<unit>)'.
 
-    Traces sampled on different axes get an axis column each, rows padded with blanks.
-    Non-finite values are written as blanks. Repeated labels get ' 2', ' 3' appended."""
+    sources, one injection (.D) name per trace, goes into the header as
+    '<label> [<source>] (<unit>)', so a column can be traced to its injection when
+    several share a display label. Traces sampled on different axes get an axis column
+    each, rows padded with blanks. Non-finite values are written as blanks. Repeated
+    headers get ' 2', ' 3' appended."""
     headers: list[str] = []
     seen: Counter[str] = Counter()
-    for label, _, _ in traces:
+    for n, (label, _, _) in enumerate(traces):
+        if sources is not None:
+            label = f"{label} [{sources[n]}]"
         seen[label] += 1
         headers.append(label if seen[label] == 1 else f"{label} {seen[label]}")
     shared = all(

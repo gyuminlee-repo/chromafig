@@ -126,7 +126,7 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    Preview the figures and choose calibration settings in the same step. The
    Conditions list next to the preview sets the order, display name, colour and
    visibility of each condition, and Width sets the final width of saved figures. Font,
-   Traces (chromatogram only) and the X and Y axis label fields are next to Width (see
+   Traces and Legend (chromatogram only) and the X and Y axis label fields are next to Width (see
    Figure conditions and width below).
 5. Review the live Results tables for peaks, condition summaries and calibrated concentrations. Filter rows, sort columns or copy a table into Excel or Prism without saving files. Copy for Prism copies one peak as a Prism Column table in the order and with the display names of the Conditions list, hidden conditions left out; Prism values picks Area or Concentration for a calibrated peak and starts at what the figure preview draws.
    For a calibrated peak the note under Copy for Prism also says how many copied values
@@ -214,14 +214,17 @@ The chromatogram panel works like the ChemStation signal view.
   data; a box that sets y keeps that y range through the mouse wheel, panning and
   redraws. The mouse wheel zooms time. Shift+drag or a middle-button drag pans, and
   the Left and Right keys pan by a tenth of the window once the plot has been
-  clicked. Previous zoom or Backspace steps back one zoom; Reset zoom or a
-  double-click shows the whole run with y on the data again.
+  clicked. Previous zoom or Backspace steps back one zoom: each box zoom, each pan drag
+  and each wheel or arrow-key gesture (turns or presses close together) is one step.
+  Reset zoom or a double-click shows the whole run with y on the data again. A defined
+  peak band that starts left of the view keeps its name at the left edge of the plot.
 - The readout line above the plot shows the time under the pointer, the signal of
   the trace listed in the peak table and that of the trace nearest the pointer, in
   recorded mAU.
 - Switch between overlay (one axis) and stack (one trace per row). Each stacked lane
   carries its label at the left end of its baseline. Offset sets the lane spacing in
-  mAU. It starts at a tenth of the tallest trace in the shown time window and follows
+  mAU. It starts at 1.1 times the largest range (highest minus lowest point) of one
+  trace in the shown time window, so no peak runs into the lanes above it, and follows
   the zoom, so a zoom on a small peak is not flattened by the solvent peak, until you
   type a value; Fit to view sets it from the window again. A stacked y axis has no
   values, since the lifted lanes are not mAU; one scale bar in mAU at the right of
@@ -230,7 +233,9 @@ The chromatogram panel works like the ChemStation signal view.
   the right of each lane.
 - Save this view writes the current range in the figure formats of step 06, with a
   CSV of the shown data, into the `views` subfolder of the output folder; the line
-  next to the button shows that folder. Without a File name the name holds the time
+  next to the button shows that folder. Each CSV column names its injection after the
+  label, for example `Trp2.5 [015-P2-B9-#9.D] (mAU)`, so injections with the same
+  label stay apart; the figure legend keeps the label alone. Without a File name the name holds the time
   range, the layout, the number of traces and a short key of everything else drawn
   (y range, colours, offset, labels), so two different views never overwrite each
   other. The saved view keeps the RT labels chosen above the plot (focused trace,
@@ -238,7 +243,8 @@ The chromatogram panel works like the ChemStation signal view.
   signal. Legend puts the overlay legend outside right, inside the plot or nowhere,
   and Width fixes the final width. The legend follows injection order and the
   focused trace is drawn on top. RT labels that would overlap at the saved width are
-  left out, as on screen; zoom in to keep more of them. A stack is saved with its lane
+  left out, as on screen, where labels of different traces also keep a gap so two never
+  read as one number; zoom in to keep more of them. A stack is saved with its lane
   labels and scale bars, with Normalize lanes on or off.
 - Alt+click a time point (Option+click on a Mac), or click it with the Spectrum tool,
   to see the DAD spectrum there; a plain click does nothing, so focusing the plot
@@ -246,12 +252,18 @@ The chromatogram panel works like the ChemStation signal view.
   chromatogram. Several spectra can be overlaid, optionally normalized. Spectra of one
   injection share its colour and differ in line style (purity up dashed, apex solid,
   down dotted). Normalize and the starting y range use only the channels purity
-  compares, so solvent noise at low wavelengths does not flatten a small peak. Subtract takes
+  compares, so solvent noise at low wavelengths does not flatten a small peak, and the
+  wavelength axis starts at the first of those channels (a note under the plot says
+  where), so the noisy short-wavelength channels are not drawn as a block of lines. Subtract takes
   a background off the spectra you add: the spectrum at the start of the peak that
   holds the time, the straight baseline from the start to the end of that peak (the one
   purity uses), or the spectrum at a time you enter. A spectrum outside every peak
   stays raw and its label says so. Save spectra writes the spectra as shown: their line
   styles, the zoomed wavelength and y range, and the Legend and Width of the save bar.
+  Without a wavelength zoom the figure starts at the same channel as the plot and the
+  CSV keeps every channel. What all saved spectra share, such as the injection and the
+  subtracted baseline, is written once above the plot and each legend entry keeps the
+  rest (`up 4.292 min`); the CSV columns keep the full label and the injection.
 - DAD extract re-extracts the chromatogram at another wavelength. Center takes one
   wavelength or up to four separated by commas (`220, 280`): each injection gets one
   trace per wavelength in its own colour, and the wavelengths differ in line style
@@ -261,7 +273,8 @@ The chromatogram panel works like the ChemStation signal view.
 - The Purity column of the peak table compares the spectra of one peak (click Purity
   in its row) or of every peak of the listed injection (Purity for all peaks). A click
   on a value adds the up-slope, apex and down-slope spectra with the peak baseline
-  subtracted, which are the spectra that were compared. Purity for defined peaks in
+  subtracted, which are the spectra that were compared; a second click takes them out
+  again, and a spectrum already in the list is never added twice. Purity for defined peaks in
   step 05 does the same for every detected defined peak; the Peaks table and
   `peaks.csv` then carry `purity_up`, `purity_down` and `purity_note`.
 
@@ -339,6 +352,9 @@ that reaches half height only at the edge of the peak window.
   condition (the default), each injection in its step 03 colour with its own legend
   entry, or the mean trace of each condition with its lowest to highest value shaded
   and `n` in the legend.
+- Legend (chromatogram only) puts the legend of `<peak>_chromatogram` outside right
+  (the default), inside the plot or nowhere; inside or none gives the axes the whole
+  width, which helps at 85 mm.
 - X axis label and Y axis label replace the axis labels of the figure kind on show for
   that peak, for example `IAA (µM)` or `A280 (mAU)`; an empty field uses the default
   shown in it. Text between two `$` is read as math, so `A$_{280}$` gives a subscript.
@@ -348,7 +364,7 @@ that reaches half height only at the edge of the peak window.
   production checks such as PLOS ask. SVG and PNG are on by default.
 - Error bars is kept with the other figure options as soon as it changes, so a reload
   shows the choice and a later Save writes it.
-- Font, Traces, axis labels and formats are saved in the session with the other
+- Font, Traces, Legend, axis labels and formats are saved in the session with the other
   settings.
 
 ## Statistics

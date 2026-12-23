@@ -180,6 +180,27 @@ class FigureWidthTest(_FigureCase):
         self.options(size="auto")
         self.assertGreater(_width_mm(self.svg()), 120.0)
 
+    def test_chromatogram_legend_choice_reaches_the_figure_and_the_session(
+        self,
+    ) -> None:
+        # R3-11: outside (default), inside or none; a change counts and Save keeps it.
+        self.assertIn("trp 0", self.svg("chromatogram"))
+        before = self.call("GET", "/api/injections")["edit_count"]
+        self.assertIn(
+            "chromatogram_legend must be one of",
+            self.options(expect=400, chromatogram_legend="left")["error"],
+        )
+        snap = self.options(chromatogram_legend="none")
+        self.assertEqual(snap["figure_options"]["chromatogram_legend"], "none")
+        self.assertEqual(snap["edit_count"], before + 1)
+        self.assertNotIn("trp 0", self.svg("chromatogram"))
+        out = self.save()
+        with open(os.path.join(out, "Peak A_chromatogram.svg"), encoding="utf-8") as fh:
+            self.assertNotIn("trp 0", fh.read())
+        self.call("POST", "/api/open", {"path": self.seq, "discard": True})
+        restored = self.call("POST", "/api/restore", {"path": out})["figure_options"]
+        self.assertEqual(restored["chromatogram_legend"], "none")
+
 
 class ConcentrationFigureTest(_FigureCase):
     def setUp(self) -> None:

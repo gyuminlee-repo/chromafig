@@ -180,8 +180,15 @@ class PlotPageTest(ServerCase):
         self.assertEqual(redrawn["y"], boxed["y"])
         self.assertAlmostEqual(redrawn["x"][0], wheeled["x"][0])
 
-        # Backspace on the plot goes back one zoom: the flat zoom with y following the data.
+        # The wheel zoom is a step of its own (R3-18): Backspace on the plot goes back to the
+        # box zoom, then to the flat zoom with y following the data.
+        self.assertEqual(wheeled["stack"], 3)
         self.click(left + w * 0.5, top + h * 0.5)
+        self.key("Backspace", 8)
+        unwheeled = self.scales()
+        self.assertAlmostEqual(unwheeled["x"][0], boxed["x"][0])
+        self.assertAlmostEqual(unwheeled["x"][1], boxed["x"][1])
+        self.assertEqual(unwheeled["lock"], boxed["lock"])
         self.key("Backspace", 8)
         back = self.scales()
         self.assertAlmostEqual(back["x"][0], flat["x"][0])
@@ -211,7 +218,8 @@ class PlotPageTest(ServerCase):
         shifted = self.scales()
         self.assertAlmostEqual(shifted["x"][1] - shifted["x"][0], span)
         self.assertLess(shifted["x"][0], zoomed["x"][0])
-        self.assertEqual(shifted["stack"], zoomed["stack"])
+        # One pan drag is one step of Previous zoom (R3-18).
+        self.assertEqual(shifted["stack"], zoomed["stack"] + 1)
 
         self.drag(
             (left + w * 0.6, top + h * 0.5),
@@ -225,6 +233,98 @@ class PlotPageTest(ServerCase):
         right = self.scales()
         self.assertAlmostEqual(right["x"][0] - middle["x"][0], span * 0.1, places=6)
         self.assertAlmostEqual(right["x"][1] - right["x"][0], span)
+        self.assertEqual(right["stack"], middle["stack"] + 1)
+        # Backspace steps back over the arrow pan to the view after the middle drag.
+        self.key("Backspace", 8)
+        back = self.scales()
+        self.assertAlmostEqual(back["x"][0], middle["x"][0], places=6)
+
+    def test_one_wheel_gesture_is_one_step_of_previous_zoom(self):
+        # R3-18: box A, box B, a wheel zoom of several turns, then Previous zoom goes to B.
+        box = self.show(IDS[:1])
+        left, top, w, h = box["left"], box["top"], box["width"], box["height"]
+        self.drag((left + w * 0.1, top + h * 0.5), (left + w * 0.8, top + h * 0.5 + 5))
+        self.drag((left + w * 0.2, top + h * 0.5), (left + w * 0.7, top + h * 0.5 + 5))
+        b = self.scales()
+        # Three wheel turns dispatched in one task: no timer can end the gesture between them.
+        state = self.js(
+            SETTLE
+            + """
+            const over = sig.plot.over;
+            const r = over.getBoundingClientRect();
+            for (let n = 0; n < 3; n++) {
+              over.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, clientX: r.left + r.width / 2,
+                clientY: r.top + r.height / 2, bubbles: true, cancelable: true }));
+            }
+            await settle();
+            const wheeled = { x: [sig.plot.scales.x.min, sig.plot.scales.x.max], stack: sig.zoomStack.length };
+            previousZoom();
+            await settle();
+            return { wheeled, x: [sig.plot.scales.x.min, sig.plot.scales.x.max], stack: sig.zoomStack.length };
+            """
+        )
+        self.assertEqual(state["wheeled"]["stack"], b["stack"] + 1)
+        self.assertLess(
+            state["wheeled"]["x"][1] - state["wheeled"]["x"][0], b["x"][1] - b["x"][0]
+        )
+        self.assertAlmostEqual(state["x"][0], b["x"][0])
+        self.assertAlmostEqual(state["x"][1], b["x"][1])
+        self.assertEqual(state["stack"], b["stack"])
+
+    def test_rt_labels_of_two_traces_never_touch_end_to_end(self):
+        # R3-13: a label whose box only touches another one end to end (4.3884.387) is left
+        # out, while one a few label widths away is drawn.
+        self.show(IDS[:1])
+        state = self.js(
+            SETTLE
+            + """
+            await settle();
+            const u = sig.plot;
+            const trace = { t: [4.38, 4.388, 4.396], y: [0, 5, 0] };
+            const lane = { scale: 1, lift: 0 };
+            u.setScale("x", { min: 4.3, max: 4.5 });
+            u.setScale("y", { min: -1, max: 10 });
+            await settle();
+            const x = u.valToPos(4.388, "x", true);
+            const anchorY = u.valToPos(5, "y", true) - remPx("--space-1") * uPlot.pxRatio;
+            const thick = remPx("--text-xs") * uPlot.pxRatio;
+            const width = u.ctx.measureText("4.388").width;
+            // Another trace's label right above this one, its bottom on this label's top.
+            const above = { left: x - thick / 2, right: x + thick / 2, top: anchorY - 2 * width, bottom: anchorY - width };
+            const touching = [above];
+            drawRtLabel(u, { trace, lane, color: "#000" }, { rt: 4.388 }, touching);
+            const apart = [{ ...above, left: above.left - 4 * thick, right: above.right - 4 * thick }];
+            drawRtLabel(u, { trace, lane, color: "#000" }, { rt: 4.388 }, apart);
+            return { touching: touching.length, apart: apart.length };
+            """
+        )
+        self.assertEqual(state["touching"], 1)
+        self.assertEqual(state["apart"], 2)
+
+    def test_defined_peak_band_keeps_its_name_when_it_starts_left_of_the_view(self):
+        # R3-17: Peak A spans 1.9 to 2.1 min; zoomed to start at 2.0 min its name stays at
+        # the left edge of the plot, and a sliver narrower than the name goes unnamed.
+        self.show(IDS[:1])
+        state = self.js(
+            SETTLE
+            + """
+            const u = sig.plot;
+            const names = async (min) => {
+              u.setScale("x", { min, max: min + 1 });
+              await settle();
+              const proto = CanvasRenderingContext2D.prototype;
+              const fill = proto.fillText;
+              const texts = [];
+              proto.fillText = function (text, x, ...rest) { texts.push([text, x]); return fill.call(this, text, x, ...rest); };
+              try { drawWindowBands(u); } finally { proto.fillText = fill; }
+              return texts.filter(([text]) => text === "Peak A").map(([, x]) => x);
+            };
+            return { left: u.bbox.left, cut: await names(2.0), sliver: await names(2.095) };
+            """
+        )
+        self.assertEqual(len(state["cut"]), 1)
+        self.assertGreaterEqual(state["cut"][0], state["left"])
+        self.assertEqual(state["sliver"], [])
 
     def test_peak_window_tool_fills_from_and_to_and_draws_the_bands(self):
         box = self.show(IDS[:1])
@@ -567,13 +667,15 @@ class PlotPageTest(ServerCase):
                      fitDisabled: document.querySelector("#sig-offset-fit").disabled }};
             """
         )
-        self.assertEqual(state["whole"], 100)
+        # R3-12: the default offset is the tallest single trace's range in view times 1.1, so
+        # lanes never cross: 1000 mAU solvent peak -> 1100; zoomed, the 20 mAU peak -> 22.
+        self.assertEqual(state["whole"], 1100)
         self.assertEqual(state["ticks"], ["", "", ""])
-        self.assertEqual(state["zoomed"]["offset"], 2)
-        self.assertEqual(state["zoomed"]["input"], "2")
-        self.assertEqual(state["zoomed"]["lift"], 2)
+        self.assertEqual(state["zoomed"]["offset"], 22)
+        self.assertEqual(state["zoomed"]["input"], "22")
+        self.assertEqual(state["zoomed"]["lift"], 22)
         self.assertEqual(state["typed"], 7)
-        self.assertEqual(state["fit"], 2)
+        self.assertEqual(state["fit"], 22)
         self.assertFalse(state["fitDisabled"])
 
 

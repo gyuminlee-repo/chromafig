@@ -1470,6 +1470,7 @@ function renderFigureOptions(snap) {
     ? `${font.name} is not installed on this computer: SVG and PDF name ${font.name}, so they show it where it is installed; this preview, PNG and TIFF use DejaVu Sans.`
     : "";
   $("#fig-overlay").value = options.overlay;
+  $("#fig-legend").value = options.chromatogram_legend;
   renderAxisFields();
   $("#fig-size-note").textContent =
     options.width_mm === null
@@ -1557,6 +1558,9 @@ $("#fig-custom").addEventListener("change", (event) =>
 $("#cond-show-n").addEventListener("change", (event) => postFigureOptions({ show_n: event.target.checked }));
 $("#fig-font").addEventListener("change", (event) => postFigureOptions({ font: event.target.value }));
 $("#fig-overlay").addEventListener("change", (event) => postFigureOptions({ overlay: event.target.value }));
+$("#fig-legend").addEventListener("change", (event) =>
+  postFigureOptions({ chromatogram_legend: event.target.value }),
+);
 for (const box of document.querySelectorAll("#fig-formats [data-format]")) {
   box.addEventListener("change", () => {
     const formats = [...document.querySelectorAll("#fig-formats [data-format]")]
@@ -1585,6 +1589,7 @@ function renderAxisFields() {
     if (document.activeElement !== input) input.value = typed[axis] ?? "";
   }
   $("#fig-overlay-field").hidden = kind !== "chromatogram";
+  $("#fig-legend-field").hidden = kind !== "chromatogram";
 }
 
 function postAxisLabel(axis, text) {
@@ -2561,7 +2566,12 @@ const WHEEL_ZOOM_IN = 0.8;
 // The arrow keys pan by this fraction of the time window.
 const PAN_KEY_FRACTION = 0.1;
 const ZOOM_STACK_CAP = 20;
-const DEFAULT_OFFSET_FRACTION = 0.1;
+// Wheel turns and arrow-key presses closer together than this are one gesture: one step of
+// Previous zoom.
+const GESTURE_GAP_MS = 400;
+// The default stack offset is the tallest single trace's range in view times this, so a peak
+// stays inside its lane.
+const DEFAULT_OFFSET_FACTOR = 1.1;
 // Normalised lanes are one unit high; the pitch adds a quarter lane of gap between them.
 const LANE_PITCH = 1.25;
 // Above this many overlaid traces the colours stop telling traces apart; Stack reads better.
@@ -2618,6 +2628,8 @@ const sig = {
   yLock: null,
   // Earlier views, newest last, for Previous zoom: {x: [min, max], y: yLock}.
   zoomStack: [],
+  // Set while a wheel or arrow-key gesture runs, so it adds one step to zoomStack.
+  gestureTimer: null,
   // Stack only: each lane scaled to its own maximum in view, with a scale bar.
   normalizeLanes: false,
   // Trace key shows every chip, or one line with a count.
@@ -3019,12 +3031,31 @@ function tallestIn(window) {
   return top;
 }
 
-/* Stack offset from the tallest trace inside the time window, so a zoom on a small peak gives
-   lanes that show it rather than the offset of the solvent peak. It follows the zoom until a
-   value is typed; Fit to view brings that back. */
+/* Largest range (max minus min, mAU) of one shown trace inside window, null for the whole run. */
+function laneSpanIn(window) {
+  const [lo, hi] = window ?? [-Infinity, Infinity];
+  let span = 0;
+  for (const s of sig.series) {
+    let min = Infinity;
+    let max = -Infinity;
+    s.t.forEach((t, k) => {
+      const v = s.y[k];
+      if (t < lo || t > hi || v === null) return;
+      min = Math.min(min, v);
+      max = Math.max(max, v);
+    });
+    if (max >= min) span = Math.max(span, max - min);
+  }
+  return span;
+}
+
+/* Stack offset from the tallest single trace inside the time window, a little more than its
+   range, so no peak runs into the lanes above it and a zoom on a small peak gives lanes that
+   show it rather than the offset of the solvent peak. It follows the zoom until a value is
+   typed; Fit to view brings that back. */
 function setDefaultOffset(window) {
-  const top = tallestIn(window);
-  sig.offset = top > 0 ? Number((top * DEFAULT_OFFSET_FRACTION).toPrecision(2)) : 1;
+  const span = laneSpanIn(window);
+  sig.offset = span > 0 ? Number((span * DEFAULT_OFFSET_FACTOR).toPrecision(2)) : 1;
   $("#sig-offset").value = sig.offset;
 }
 
@@ -3323,6 +3354,16 @@ function pushZoom(u) {
   syncZoomControls();
 }
 
+/* Wheel turns and arrow-key pans: the view before the first of a run of them goes on the zoom
+   stack once, so Previous zoom steps back over the whole gesture. */
+function pushZoomOnce(u) {
+  if (!sig.gestureTimer) pushZoom(u);
+  clearTimeout(sig.gestureTimer);
+  sig.gestureTimer = setTimeout(() => {
+    sig.gestureTimer = null;
+  }, GESTURE_GAP_MS);
+}
+
 function previousZoom() {
   const u = sig.plot;
   const last = sig.zoomStack.at(-1);
@@ -3406,7 +3447,9 @@ function bindPlotGestures(u) {
       const factor = event.deltaY < 0 ? WHEEL_ZOOM_IN : 1 / WHEEL_ZOOM_IN;
       const lo = Math.max(xs[0], at - (at - min) * factor);
       const hi = Math.min(xs[xs.length - 1], at + (max - at) * factor);
-      if (hi > lo) u.setScale("x", { min: lo, max: hi });
+      if (!(hi > lo) || (lo === min && hi === max)) return;
+      pushZoomOnce(u);
+      u.setScale("x", { min: lo, max: hi });
     },
     { passive: false },
   );
@@ -3424,6 +3467,8 @@ function bindPlotHolder(holder) {
       if (!u || !(event.button === 1 || (event.button === 0 && event.shiftKey))) return;
       event.preventDefault();
       event.stopPropagation();
+      // One drag is one step of Previous zoom.
+      pushZoom(u);
       const start = { x: event.clientX, y: event.clientY, xs: [u.scales.x.min, u.scales.x.max], lock: sig.yLock };
       const box = u.over.getBoundingClientRect();
       const move = (e) => {
@@ -3449,6 +3494,7 @@ function bindPlotHolder(holder) {
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
       const step = (u.scales.x.max - u.scales.x.min) * PAN_KEY_FRACTION;
+      pushZoomOnce(u);
       panTo(u, u.scales.x.min + (event.key === "ArrowLeft" ? -step : step));
     } else if (event.key === "Backspace") {
       event.preventDefault();
@@ -3483,7 +3529,7 @@ function drawWindowBands(u) {
   if (pending) bands.push({ ...pending, name: "New peak", fill: cssVar("--window-fill"), ink: cssVar("--color-accent") });
   if (bands.length === 0) return;
   const { ctx } = u;
-  const { top, height } = u.bbox;
+  const { left, top, width, height } = u.bbox;
   const pad = remPx("--space-1") * uPlot.pxRatio;
   withPlotClip(u, () => {
     ctx.textBaseline = "top";
@@ -3492,8 +3538,13 @@ function drawWindowBands(u) {
       const x1 = u.valToPos(band.hi, "x", true);
       ctx.fillStyle = band.fill;
       ctx.fillRect(x0, top, x1 - x0, height);
+      // A band that starts left of the view keeps its name at the left edge of the plot; only
+      // a cut band whose visible part is narrower than the name goes unnamed.
+      const from = Math.max(x0, left);
+      const visible = Math.min(x1, left + width) - from;
+      if (x0 < left && visible < ctx.measureText(band.name).width + 2 * pad) continue;
       ctx.fillStyle = band.ink;
-      ctx.fillText(band.name, x0 + pad, top + pad);
+      ctx.fillText(band.name, from + pad, top + pad);
     }
   });
 }
@@ -3694,12 +3745,15 @@ function drawRtLabel(u, { trace, lane, color }, p, placed) {
   const anchorX = u.valToPos(p.rt, "x", true);
   const anchorY = u.valToPos(apex * lane.scale + lane.lift, "y", true) - remPx("--space-1") * uPlot.pxRatio;
   const thickness = remPx("--text-xs") * uPlot.pxRatio;
-  // The label is rotated to read upwards, so it covers its text width above the anchor.
+  // The label is rotated to read upwards, so it covers its text width above the anchor. The box
+  // keeps half a text height of gap on every side, so labels of two traces never touch end to
+  // end and read as one number (4.3884.387), as _RT_LABEL_GAP_PT keeps them apart when saved.
+  const gap = thickness / 2;
   const box = {
-    left: anchorX - thickness / 2,
-    right: anchorX + thickness / 2,
-    top: anchorY - ctx.measureText(text).width,
-    bottom: anchorY,
+    left: anchorX - thickness / 2 - gap,
+    right: anchorX + thickness / 2 + gap,
+    top: anchorY - ctx.measureText(text).width - gap,
+    bottom: anchorY + gap,
   };
   const covers = (o) => o.left < box.right && box.left < o.right && o.top < box.bottom && box.top < o.bottom;
   if (placed.some(covers)) return;
@@ -3932,6 +3986,7 @@ async function fetchSpectrum(id, t, role = "", index = null) {
     index,
     ref,
     subtracted: Boolean(res.ref),
+    name: seriesLabel(id),
     label: `${seriesLabel(id)}${role ? ` ${role}` : ""} @ ${res.t.toFixed(3)} min${subtracted}`,
     wl: res.wl,
     a: res.a,
@@ -3945,9 +4000,21 @@ async function refreshSpectra() {
   renderSpectra();
 }
 
+/* Same injection, time, purity role and subtraction: the same spectrum. */
+function sameSpectrum(a, b) {
+  return a.id === b.id && a.t === b.t && a.role === b.role && a.ref === b.ref && a.index === b.index;
+}
+
+/* Adds the spectra not shown yet; one already in the list is not added a second time. */
 function addSpectra(entries) {
-  sig.spectra = [...sig.spectra, ...entries].slice(-SPECTRA_CAP);
+  const fresh = entries.filter((s, i) => !sig.spectra.some((o) => sameSpectrum(o, s)) && entries.findIndex((o) => sameSpectrum(o, s)) === i);
+  sig.spectra = [...sig.spectra, ...fresh].slice(-SPECTRA_CAP);
   renderSpectra();
+}
+
+/* The up, apex and down spectra of one peak's purity, in the list. */
+function puritySpectra(id, index) {
+  return sig.spectra.filter((s) => s.role && s.id === id && s.index === index);
 }
 
 async function addSpectrumAt(t) {
@@ -3963,7 +4030,17 @@ async function addSpectrumAt(t) {
   await run(async () => addSpectra([await fetchSpectrum(id, t)]));
 }
 
+/* A purity value clicked while its three spectra are in the list takes them out again. */
 async function runPurity(id, peak, button) {
+  const shown = puritySpectra(id, peak.index);
+  if (shown.length > 0 && sig.purity.has(purityKey(id, peak.index))) {
+    sig.spectra = sig.spectra.filter((s) => !shown.includes(s));
+    renderSpectra();
+    const box = $("#sig-purity");
+    box.hidden = false;
+    box.textContent = `Purity spectra of the peak at ${formatNumber(peak.rt, 3)} min removed; click its purity value again to show them.`;
+    return;
+  }
   await run(async () => {
     const res = await api("GET", `/api/purity?${new URLSearchParams({ id, index: peak.index })}`);
     sig.purity.set(purityKey(id, peak.index), res);
@@ -4002,6 +4079,17 @@ function shownValues(s) {
     if (v !== null && inQuiet(s, i) && Math.abs(v) > top) top = Math.abs(v);
   });
   return top > 0 ? s.a.map((v) => (v === null ? null : v / top)) : s.a;
+}
+
+/* Wavelength range the spectra plot starts with: from the lowest quiet channel to the last
+   channel, so the noisy short-wavelength channels are not drawn as a block of vertical lines;
+   null when a spectrum has no quiet range or the quiet channels start at the first one. */
+function spectraXRange() {
+  if (sig.spectra.length === 0 || sig.spectra.some((s) => !s.quiet)) return null;
+  const lo = Math.min(...sig.spectra.map((s) => s.quiet[0]));
+  const first = Math.min(...sig.spectra.map((s) => s.wl[0]));
+  const hi = Math.max(...sig.spectra.map((s) => s.wl[s.wl.length - 1]));
+  return lo > first && hi > lo ? [lo, hi] : null;
 }
 
 /* y range of the shown spectra over their quiet channels, padded by 5 %; null without data. */
@@ -4086,6 +4174,12 @@ function renderSpectra() {
   holder.hidden = empty;
   $("#spec-empty").hidden = !empty;
   $("#spec-save").disabled = empty;
+  const start = empty ? null : spectraXRange();
+  const note = $("#spec-quiet-note");
+  note.hidden = !start;
+  note.textContent = start
+    ? `The plot and Save spectra start at ${formatNumber(start[0], 0)} nm: shorter wavelengths carry solvent noise that purity leaves out. The saved CSV keeps every channel.`
+    : "";
   if (empty) return;
   const digits = sig.normalize ? 3 : 2;
   sig.specPlot = new uPlot(
@@ -4106,7 +4200,19 @@ function renderSpectra() {
       ],
       // Auto-ranging (first draw, double-click) fits y to the quiet channels; a box zoom sets
       // its own range.
-      scales: { x: { time: false }, y: { range: (u, min, max) => spectraYRange() ?? [min, max] } },
+      scales: {
+        // Only the whole-span auto range (first draw, double-click) starts at the quiet channels;
+        // a box zoom keeps its own range.
+        x: {
+          time: false,
+          range: (u, min, max) => {
+            const xs = u.data?.[0] ?? [];
+            const whole = xs.length > 0 && min <= xs[0] && max >= xs[xs.length - 1];
+            return (whole && spectraXRange()) || [min, max];
+          },
+        },
+        y: { range: (u, min, max) => spectraYRange() ?? [min, max] },
+      },
       legend: { markers: { dash: (u, i) => (i > 0 ? styles[i - 1].style : "solid") } },
       axes: [
         axis("Wavelength (nm)"),
@@ -4172,18 +4278,25 @@ async function saveSpectra(button) {
   const u = sig.specPlot;
   const styles = spectrumStyles(sig.spectra);
   const width = $("#sig-view-width").value;
+  // A wavelength range the user zoomed to is sent; the starting range is not, so the server
+  // starts the figure at the quiet channels and writes every channel into the CSV.
+  const start = spectraXRange() ?? (u ? [u.data[0][0], u.data[0][u.data[0].length - 1]] : null);
+  const zoomedX = u && start && (u.scales.x.min !== start[0] || u.scales.x.max !== start[1]);
   const body = {
-    items: sig.spectra.map(({ id, t, label, ref, index }, i) => ({
+    // name and role let the saved legend say the shared injection and baseline once.
+    items: sig.spectra.map(({ id, t, label, ref, index, name, role }, i) => ({
       id,
       t,
       label,
+      name,
+      role,
       ref,
       index,
       color: styles[i].color,
       style: styles[i].style,
     })),
     normalize: sig.normalize,
-    x_range: u ? [u.scales.x.min, u.scales.x.max] : null,
+    x_range: zoomedX ? [u.scales.x.min, u.scales.x.max] : null,
     y_range: u ? [u.scales.y.min, u.scales.y.max] : null,
     legend: $("#sig-legend").value,
     width_mm: width ? Number(width) : null,

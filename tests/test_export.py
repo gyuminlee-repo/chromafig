@@ -241,6 +241,24 @@ class TraceRowsTest(unittest.TestCase):
         )
         self.assertEqual(rows, [[200.0, 1.0, 200.0, 5.0], [202.0, 2.0, None, None]])
 
+    def test_sources_name_the_injection_of_each_column(self) -> None:
+        # R3-05: five injections may share the label Trp2.5; the .D name tells them apart.
+        t = np.array([1.0, 2.0])
+        columns, _ = export.build_trace_rows(
+            "time_min",
+            "mAU",
+            [("Trp2.5", t, t), ("Trp2.5", t, t)],
+            ["015-P2-B9-#9.D", "016-P2-B10-#10.D"],
+        )
+        self.assertEqual(
+            columns,
+            [
+                "time_min",
+                "Trp2.5 [015-P2-B9-#9.D] (mAU)",
+                "Trp2.5 [016-P2-B10-#10.D] (mAU)",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

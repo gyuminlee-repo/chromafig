@@ -705,12 +705,14 @@ class SignalApiTest(ServerCase):
         self.assertEqual(set(os.listdir(os.path.join(out, "views"))), names)
         for path in files:
             self.assertGreater(os.path.getsize(path), 0)
-        # The CSV holds the shown time range, without the stack offset.
+        # The CSV holds the shown time range, without the stack offset; each column names
+        # its injection, so injections sharing a display label stay apart (R3-05).
         series = self.server.state.signal_series([IDS[0], IDS[2]], "aia", None, None)
         with open(files[2], encoding="utf-8-sig", newline="") as fh:
             table = list(csv.reader(fh))
         self.assertEqual(
-            table[0], ["time_min"] + [f"{s['label']} (mAU)" for s in series]
+            table[0],
+            ["time_min"] + [f"{s['label']} [{s['id']}] (mAU)" for s in series],
         )
         shown = [
             (t, y0, y2)
@@ -906,12 +908,13 @@ class ReferenceDadApiTest(_Client):
         # Measured absorbance per wavelength, even though the figure is normalized.
         with open(files[2], encoding="utf-8-sig", newline="") as fh:
             table = list(csv.reader(fh))
+        source = _reference_id(self.server)
         self.assertEqual(
             table[0],
             [
                 "wavelength_nm",
-                "Condition A @ 1.250 min (mAU)",
-                "Condition A @ 2.000 min (mAU)",
+                f"Condition A @ 1.250 min [{source}] (mAU)",
+                f"Condition A @ 2.000 min [{source}] (mAU)",
             ],
         )
         first = self.server.state.spectrum(_reference_id(self.server), 1.25)
