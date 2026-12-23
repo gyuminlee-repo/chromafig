@@ -600,6 +600,30 @@ class PageTest(ServerCase):
         self.assertEqual(state["copied"], "trp 0\ttrp 5\n100.0\t0.000\n120.0\t")
         self.assertIn("1 not detected counted as 0.", state["note"])
 
+    def test_error_bar_choice_survives_a_reload(self) -> None:
+        self.load()
+        self.js(
+            """
+            let done = null;
+            const original = postFigureOptions;
+            postFigureOptions = (body) => (done = original(body));
+            const select = document.querySelector("#view-error");
+            select.disabled = false;
+            select.value = "ci95";
+            select.dispatchEvent(new Event("change"));
+            await done;
+            """
+        )
+        self.assertEqual(self.call("GET", "/api/injections")["error_bar"], "ci95")
+        self.chrome.navigate(self.page, self.server.url)
+        state = self.js(
+            """
+            render(await api('GET', '/api/injections'));
+            return { shown: document.querySelector("#view-error").value, view: app.view.error };
+            """
+        )
+        self.assertEqual(state, {"shown": "ci95", "view": "ci95"})
+
     def test_condition_list_reorders_hides_and_sets_the_width(self) -> None:
         self.load()
         state = self.js(

@@ -144,6 +144,27 @@ class ErrorBarTest(_OptionsCase):
             self.assertIn(text, self.svg(error)[1])
         self.assertIn("error_bar must be one of", self.svg("se", expect=400)[1])
 
+    def test_choice_is_a_figure_option_the_server_keeps(self) -> None:
+        snap = self.call("POST", "/api/figure-options", {"error_bar": "ci95"})
+        self.assertEqual(snap["error_bar"], "ci95")
+        # A reload reads the snapshot again, and a figure without error= draws the choice.
+        self.assertEqual(self.call("GET", "/api/injections")["error_bar"], "ci95")
+        self.assertIn("Mean ± 95 % CI", self.svg("")[1])
+        out = os.path.join(self.tmp, "out")
+        self.call("POST", "/api/save", {"output_dir": out})
+        with open(os.path.join(out, "chromafig.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["figure"]["error_bar"], "ci95")
+        bad = self.call(
+            "POST",
+            "/api/figure-options",
+            {"error_bar": "se", "show_n": False},
+            expect=400,
+        )
+        self.assertIn("error_bar must be one of", bad["error"])
+        snap = self.call("GET", "/api/injections")
+        self.assertEqual(snap["error_bar"], "ci95")
+        self.assertTrue(snap["figure_options"]["show_n"])
+
     def test_save_writes_the_choice_and_restore_brings_it_back(self) -> None:
         self.assertEqual(self.call("GET", "/api/injections")["error_bar"], "sd")
         out = os.path.join(self.tmp, "out")

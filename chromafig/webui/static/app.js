@@ -19,7 +19,7 @@ const app = {
   snap: null,
   tableShape: "",
   rows: new Map(),
-  view: { peak: null, kind: "chromatogram", error: "sd", errorFrom: null },
+  view: { peak: null, kind: "chromatogram", error: "sd" },
   figureTicket: 0,
   figureTimer: null,
   outDirFor: null,
@@ -155,13 +155,9 @@ function render(snap) {
     app.outDirShown = snap.output_dir;
   }
   renderSaveTarget();
-  // The server's error bar changes on open and restore; between those the choice on screen stays.
-  const errorFrom = JSON.stringify([snap.seq_dir, snap.restored?.path ?? null, snap.restored?.saved_at ?? null]);
-  if (app.view.errorFrom !== errorFrom) {
-    app.view.errorFrom = errorFrom;
-    app.view.error = snap.error_bar;
-    $("#view-error").value = snap.error_bar;
-  }
+  // The error bar is a figure option the server keeps, so a reload shows the choice made.
+  app.view.error = snap.error_bar;
+  if (document.activeElement !== $("#view-error")) $("#view-error").value = snap.error_bar;
   renderSession(snap);
   renderAcquisition(snap);
   renderWarnings(snap.warnings);
@@ -1254,10 +1250,17 @@ async function fetchSvg(kind, peak) {
   return document.importNode(svg, true);
 }
 
+// A fixed-width figure whose labels had to stand upright says so in its SVG description.
+function showFitNote(text) {
+  $("#fig-fit-note").textContent = text;
+  $("#fig-fit-note").hidden = !text;
+}
+
 async function loadFigure() {
   const canvas = $("#figure");
   if (!app.view.peak) {
     canvas.replaceChildren();
+    showFitNote("");
     return;
   }
   const ticket = ++app.figureTicket;
@@ -1266,8 +1269,11 @@ async function loadFigure() {
     const svg = await fetchSvg(app.view.kind, app.view.peak);
     if (ticket !== app.figureTicket) return;
     canvas.replaceChildren(svg);
+    const description = svg.getElementsByTagNameNS("http://purl.org/dc/elements/1.1/", "description")[0];
+    showFitNote(description ? description.textContent.trim() : "");
   } catch (error) {
     if (ticket !== app.figureTicket) return;
+    showFitNote("");
     canvas.replaceChildren(el("p", { className: "viewer__empty" }, error.message));
   } finally {
     if (ticket === app.figureTicket) canvas.classList.remove("is-loading");
@@ -1320,7 +1326,7 @@ function renderFigureOptions(snap) {
   $("#fig-size-note").textContent =
     options.width_mm === null
       ? "Auto: each figure is sized to its content, so its print width varies."
-      : `Saved figures are ${options.width_mm} mm (${(options.width_mm / 25.4).toFixed(2)} in) wide; text stays at the style size in points. Long labels wrap.`;
+      : `Saved figures are ${options.width_mm} mm (${(options.width_mm / 25.4).toFixed(2)} in) wide; text stays at the style size in points. Long labels wrap at spaces; labels too wide for their bar stand upright.`;
   const conditions = snap.figure_conditions;
   const shape = JSON.stringify(conditions);
   if (shape === app.conditionShape) return;
@@ -1352,9 +1358,8 @@ function renderFigureOptions(snap) {
       el("input", {
         type: "color",
         className: "cond__color",
-        value: c.color || "#cccccc",
-        disabled: c.hidden,
-        title: c.hidden ? "Hidden conditions take no colour" : `Colour of ${name}`,
+        value: c.color,
+        title: c.hidden ? `Colour of ${name}, kept while it is hidden` : `Colour of ${name}`,
         "aria-label": `Colour of ${c.condition}`,
         onchange: (event) => postFigureOptions({ colors: { ...options.colors, [c.condition]: event.target.value } }),
       }),
@@ -4575,8 +4580,9 @@ for (const button of document.querySelectorAll("#viewer [data-kind]")) {
   button.addEventListener("click", () => selectKind(button.dataset.kind));
 }
 
-$("#view-error").addEventListener("change", (event) => {
+$("#view-error").addEventListener("change", async (event) => {
   app.view.error = event.target.value;
+  await postFigureOptions({ error_bar: event.target.value });
   scheduleFigure();
 });
 

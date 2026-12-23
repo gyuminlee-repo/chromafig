@@ -72,6 +72,28 @@ class ConditionListTest(_FigureCase):
                 [r["condition"] for r in csv.DictReader(fh)], ["trp 5", "trp 0"]
             )
 
+    def test_hiding_a_condition_leaves_the_other_colours_alone(self) -> None:
+        before = {
+            c["condition"]: c["color"]
+            for c in self.call("GET", "/api/injections")["figure_conditions"]
+        }
+        snap = self.options(hidden=["trp 0"])
+        after = {c["condition"]: c["color"] for c in snap["figure_conditions"]}
+        self.assertEqual(after, before)
+        # trp 5 has no peak in the fixture, so only its trace shows its colour.
+        chromatogram = self.svg("chromatogram")
+        self.assertIn(before["trp 5"], chromatogram)
+        for svg in (self.svg(), chromatogram):
+            self.assertNotIn(before["trp 0"], svg)
+
+    def test_narrow_preview_carries_the_fit_note(self) -> None:
+        self.assertNotIn("<dc:description>", self.svg())
+        self.options(size="custom", custom_mm=40)
+        match = re.search(r"<dc:description>([^<]+)</dc:description>", self.svg())
+        assert match is not None
+        self.assertIn("stand upright; from ", match.group(1))
+        self.assertIn(" mm they lie level.", match.group(1))
+
     def test_hide_name_colour_and_n_line(self) -> None:
         self.assertIn("not detected", self.svg())
         snap = self.options(
@@ -84,7 +106,8 @@ class ConditionListTest(_FigureCase):
         self.assertIn("#00aa00", svg)
         self.assertIn("n=2", svg)
         self.assertEqual(snap["figure_conditions"][0]["color"], "#00aa00")
-        self.assertIsNone(snap["figure_conditions"][1]["color"])
+        # A hidden condition keeps its default colour for when it is shown again.
+        self.assertEqual(snap["figure_conditions"][1]["color"], "#d62728")
         chromatogram = self.svg("chromatogram")
         self.assertIn("Control", chromatogram)
         self.assertNotIn("trp 5", chromatogram)

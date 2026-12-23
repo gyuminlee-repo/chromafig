@@ -848,8 +848,17 @@ class AxisLabelAndFormatTest(FigureCase):
                 self.assertEqual(fh.read(5), b"%PDF-")
             with Image.open(files[3]) as image:
                 self.assertAlmostEqual(image.info["dpi"][0], 600, places=0)
+                self.assertEqual(image.info["compression"], "tiff_lzw")
+                self.assertEqual(image.mode, "RGB")
             with Image.open(files[2]) as image:
                 self.assertAlmostEqual(image.info["dpi"][0], 300, places=0)
+                self.assertEqual(image.mode, "RGB")
+            # A transparent canvas is flattened onto white, not onto black.
+            fig.patch.set_alpha(0.0)
+            for path in figure.save(fig, out, "clear", ["png", "tiff"]):
+                with Image.open(path) as image:
+                    self.assertEqual(image.mode, "RGB")
+                    self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
             with self.assertRaises(ValueError):
                 figure.save(fig, out, "q", ["eps"])
             with self.assertRaises(ValueError):

@@ -15,7 +15,14 @@ from matplotlib.collections import PathCollection
 from matplotlib.colors import to_hex
 
 from chromafig import calibration, figure, peaks
-from tests.test_figure import _LONG_CONDITIONS, FigureCase, _injection, _row
+from tests.test_figure import (
+    _LONG_CONDITIONS,
+    FigureCase,
+    _draw,
+    _injection,
+    _overlap_px,
+    _row,
+)
 
 _MM_PER_PT = 25.4 / 72
 
@@ -57,6 +64,115 @@ class ConditionOptionsTest(FigureCase):
         assert legend is not None
         self.assertEqual([t.get_text() for t in legend.get_texts()], ["0", "Trp 5 mM"])
         self.assertEqual(to_hex(ax.lines[0].get_color()), "#abcdef")
+
+
+_PAPER_CONDITIONS = ["Medium blank", "Trp0", "Trp0.2", "Trp2.5"]
+
+
+def _all_pairs_figure(width_mm):
+    """Quant figure of four conditions with a bracket over each of the six pairs."""
+    rows = [
+        _row(c, 3, 0, mean, 4.0)
+        for c, mean in zip(_PAPER_CONDITIONS, (100.0, 97.0, 103.0, 101.0))
+    ]
+    brackets = [
+        {"a": a, "b": b, "text": "ns"}
+        for i, a in enumerate(_PAPER_CONDITIONS)
+        for b in _PAPER_CONDITIONS[i + 1 :]
+    ]
+    return figure.quant_bar(
+        rows, "PeakA", options={"width_mm": width_mm, "brackets": brackets}
+    )
+
+
+class SignificanceBracketTest(FigureCase):
+    def test_labels_clear_the_brackets_above_and_the_error_bar_note(self):
+        for width in (180.0, 85.0, 40.0, None):
+            with self.subTest(width_mm=width):
+                fig = _all_pairs_figure(width)
+                renderer = _draw(fig)
+                ax = fig.axes[0]
+                lines = [line for line in ax.lines if line.get_zorder() == 4]
+                labels = [t for t in ax.texts if t.get_text() == "ns"]
+                note = next(t for t in ax.texts if t.get_text().startswith("Mean"))
+                self.assertEqual((len(lines), len(labels)), (6, 6))
+                frame = ax.get_window_extent(renderer)
+                clashes = []
+                for i, label in enumerate(labels):
+                    box = label.get_window_extent(renderer)
+                    self.assertLessEqual(box.y1, frame.y1 + 0.5)
+                    others = [(f"bracket {j}", lines[j]) for j in range(6) if j != i]
+                    for name, artist in [*others, ("note", note)]:
+                        dx, dy = _overlap_px(box, artist.get_window_extent(renderer))
+                        if dx > 1 and dy > 0:
+                            clashes.append((i, name, round(dx, 1), round(dy, 1)))
+                self.assertEqual(clashes, [])
+
+    def test_too_many_brackets_keep_the_bars_readable_and_say_so(self):
+        # One high point and six levels of brackets in a 40 mm panel: the labels cannot
+        # all fit, and the bars must not be squashed to make room.
+        names = [*_PAPER_CONDITIONS, "Trp5"]
+        rows = [_row(c, 3, 0, 100.0, 4.0) for c in names]
+        brackets = [
+            {"a": a, "b": b, "text": "ns"}
+            for i, a in enumerate(names)
+            for b in names[i + 1 :]
+        ]
+        fig = figure.quant_bar(
+            rows, "PeakA", options={"width_mm": 40.0, "brackets": brackets}
+        )
+        ax = fig.axes[0]
+        self.assertLessEqual(1 - 104.0 / ax.get_ylim()[1], 0.8 + 1e-6)
+        self.assertIn("10 significance brackets do not fit", figure.fit_note(fig))
+        self.assertEqual(figure.fit_note(_all_pairs_figure(85.0)), "")
+
+
+class NarrowWidthTest(FigureCase):
+    def rows(self):
+        return [_row(c, 3, 1, 100.0 + i, 4.0) for i, c in enumerate(_PAPER_CONDITIONS)]
+
+    def test_narrow_labels_keep_words_whole_stand_upright_and_say_from_which_width(
+        self,
+    ):
+        words = {w for c in _PAPER_CONDITIONS for w in c.split()}
+        words |= {"n=3", "+1", "missing", "(n=3", "missing)"}
+        fig = figure.quant_bar(self.rows(), "PeakA", options={"width_mm": 40.0})
+        ticks = fig.axes[0].get_xticklabels()
+        self.assertEqual({t.get_rotation() for t in ticks}, {90.0})
+        self.assertLessEqual({w for t in ticks for w in t.get_text().split()}, words)
+        self.assert_no_text_overlap(fig)
+        note = figure.fit_note(fig)
+        # Two upright lines do not fit in a 40 mm slot, so the note says the n line is out.
+        self.assertIn("the n line is left out", note)
+        match = re.search(r"from (\d+) mm they lie level", note)
+        assert match is not None, note
+        level = float(match.group(1))
+        self.assertGreater(level, 40.0)
+
+        wide = figure.quant_bar(self.rows(), "PeakA", options={"width_mm": level})
+        self.assertEqual(figure.fit_note(wide), "")
+        self.assertTrue(
+            all(t.get_rotation() == 0 for t in wide.axes[0].get_xticklabels())
+        )
+        self.assert_no_text_overlap(wide)
+        self.assertEqual(figure.fit_note(figure.quant_bar(self.rows(), "PeakA")), "")
+
+    def test_labels_that_cannot_fit_upright_say_so(self):
+        rows = [_row(f"Condition {i}", 3, 0, 100.0, 4.0) for i in range(12)]
+        fig = figure.quant_bar(rows, "PeakA", options={"width_mm": 40.0})
+        self.assertIn("do not fit even standing upright", figure.fit_note(fig))
+
+    def test_long_y_label_wraps_instead_of_being_clipped(self):
+        fig = figure.quant_bar(
+            self.rows(),
+            "PeakA",
+            options={
+                "width_mm": 40.0,
+                "y_label": "Indole-3-acetic acid peak area (mAU s)",
+            },
+        )
+        self.assertIn("\n", fig.axes[0].get_ylabel())
+        self.assert_no_text_overlap(fig)
 
 
 class FixedWidthTest(FigureCase):

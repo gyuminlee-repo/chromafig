@@ -253,7 +253,10 @@ that reaches half height only at the edge of the peak window.
 - The colour square sets the colour of a condition in the chromatogram, quantification
   and concentration figures; the arrow-circle button returns it to the default.
 - Hide leaves a condition out of the figures, so a group without the peak does not take
-  axis space. Hidden conditions stay in the CSV files.
+  axis space. Hidden conditions stay in the CSV files. The default colour of a
+  condition comes from its place in the whole list, hidden ones included, so hiding a
+  group leaves the colours of the others as they were and two figures of one paper
+  use the same colour for the same condition.
 - Show n under labels adds the line `n=5 +1 missing` under each bar label, or leaves
   it out. In the Concentration figure the line counts not detected injections and
   concentrations below 0 apart, for example `n=3 +6 n.d. +2 <0`.
@@ -280,8 +283,14 @@ that reaches half height only at the edge of the peak window.
 - Width fixes the final width of every saved figure: 85 mm (one column), 130 mm
   (1.5 column), 180 mm (two columns, the default) or a custom width of 40 to 260 mm.
   Text keeps the style size in points (9 pt tick labels), so a figure placed at that
-  width in the journal layout is not scaled. Long labels wrap to the width of their bar
-  instead of widening the figure. Auto (fit content) sizes each figure to its content.
+  width in the journal layout is not scaled. Long labels wrap at spaces to the width of
+  their bar instead of widening the figure, and a word is never cut. When a word is
+  wider than its bar, as with four conditions at 40 mm, the labels stand upright (with
+  the n line only when it fits beside them) and a note under the preview gives the
+  width from which they lie level. A long y label wraps to the height of the axes.
+  Significance brackets are spaced by the height of their labels; when there are more
+  levels than the axes can hold at the text size, the bars keep a fifth of the height
+  and the note says so. Auto (fit content) sizes each figure to its content.
 - Font sets the font family of every figure: the default DejaVu Sans, Arial,
   Helvetica, Liberation Sans or Times New Roman. A font that is not installed is
   marked so; SVG and PDF still name it first, so they show it on a computer that has
@@ -295,7 +304,10 @@ that reaches half height only at the edge of the peak window.
   shown in it. Text between two `$` is read as math, so `A$_{280}$` gives a subscript.
 - Figure formats in step 06 choose the files of every saved figure: SVG with editable
   text, PDF with the font embedded as TrueType, PNG at 300 dpi and TIFF at 600 dpi
-  (LZW compressed). SVG and PNG are on by default.
+  (LZW compressed). PNG and TIFF are RGB on white with no alpha channel, as journal
+  production checks such as PLOS ask. SVG and PNG are on by default.
+- Error bars is kept with the other figure options as soon as it changes, so a reload
+  shows the choice and a later Save writes it.
 - Font, Traces, axis labels and formats are saved in the session with the other
   settings.
 

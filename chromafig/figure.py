@@ -9,9 +9,12 @@ is empty belong to the unassigned group and are left out of every figure.
 from __future__ import annotations
 
 import functools
+import io
 import logging
+import math
 import os
 import textwrap
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
@@ -26,6 +29,8 @@ from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
+from matplotlib.textpath import TextPath
+from PIL import Image
 from scipy import stats
 
 from chromafig.models import Injection, Peak, PeakDefinition, PeakHit
@@ -86,6 +91,22 @@ _FIXED_AXIS_ROOM_IN = 0.9
 # Average glyph width of the sans style as a share of the font size.
 _GLYPH_WIDTH_EM = 0.6
 _MIN_WRAP_CHARS = 4
+# Significance labels: line box height in em, gap to the bracket above in points, and the
+# rounds that look for the level step that fits them.
+_BRACKET_LINE_EM = 1.25
+_BRACKET_GAP_PT = 1.5
+_BRACKET_ITERATIONS = 50
+_BRACKET_LAYOUT_PASSES = 4
+# Share of the y range the brackets may take, so the bars stay readable.
+_BRACKET_MAX_SHARE = 0.8
+# Share of the figure height an upright condition label may take.
+_UPRIGHT_SHARE = 0.45
+# Line height of a tick label in em, for deciding whether upright labels fit side by side.
+_TICK_LINE_EM = 1.2
+# Space kept between neighbouring condition labels.
+_TICK_GAP_PT = 3.0
+# Notes of fixed-width figures whose labels had to stand upright (see fit_note).
+_FIT_NOTES: "weakref.WeakKeyDictionary[Figure, str]" = weakref.WeakKeyDictionary()
 # A figure built at a fixed width carries this label, so save writes it uncropped.
 _FIXED_LABEL = "chromafig:fixed-width"
 # Normalised stack lanes are one unit high; the pitch adds a quarter lane of gap, as on screen.
@@ -253,12 +274,17 @@ def _legend_width_in(longest: int, columns: int) -> float:
 
 
 def _wrap(text: str, chars: int) -> str:
-    """Wrap at spaces; a word is cut only when it is far longer than a line, because
-    'Trp2. / 5' reads worse than a word a little wider than its bar."""
-    lines = textwrap.wrap(text, chars, break_long_words=False)
-    if any(len(line) > chars * 1.5 for line in lines):
-        lines = textwrap.wrap(text, chars)
+    """Wrap at spaces and never inside a word: 'Trp2. / 5' or 'm / issi / ng' misreads,
+    while a word a little wider than its line does not."""
+    lines = textwrap.wrap(text, chars, break_long_words=False, break_on_hyphens=False)
     return "\n".join(lines) or text
+
+
+def fit_note(fig: Figure) -> str:
+    """What a bar figure had to give up to fit its labels at its width: condition labels
+    standing upright, with the width from which they lie level, or significance brackets
+    too many for the axes height. Empty when nothing was given up."""
+    return _FIT_NOTES.get(fig, "")
 
 
 def save_rc(fig: Figure) -> dict:
@@ -954,23 +980,14 @@ def _condition_bars(
         ax.set_xticklabels(
             ticks, rotation=_QUANT_TICK_ROTATION_DEG, ha="right", rotation_mode="anchor"
         )
-    else:
-        # At a fixed width long labels wrap to the width of one bar slot instead of
-        # growing the canvas.
-        slot = (fig.get_figwidth() - _FIXED_AXIS_ROOM_IN) / max(len(entries), 1)
-        chars = _wrap_chars(slot, "xtick.labelsize")
-        ticks = [
-            _wrap(n, chars) + (f"\n{_wrap(e['count'], chars)}" if show_n else "")
-            for n, e in zip(names, entries)
-        ]
-        ax.set_xticks(range(len(entries)))
-        ax.set_xticklabels(ticks)
     ax.set_xlim(-0.6, max(len(entries) - 0.4, 0.6))
     ax.set_ylim(bottom=0)
-    _draw_brackets(ax, position, tops, options.get("brackets") or ())
     ax.set_ylabel(y_label)
     if options.get("x_label"):
         ax.set_xlabel(options["x_label"])
+    if width_mm is not None:
+        # After the axis labels, so the measured layout is the one the figure keeps.
+        _fixed_ticks(ax, names, [e["count"] for e in entries] if show_n else None)
     # A paper figure has to say what its error bars are, and what a not detected
     # replicate counts as when it enters the mean.
     note = _ERROR_TEXT[error]
@@ -985,14 +1002,102 @@ def _condition_bars(
         va="bottom",
         fontsize="small",
     )
+    # Last, so the axes height the brackets are spaced by is the one of the final layout.
+    _draw_brackets(ax, position, tops, options.get("brackets") or ())
     return fig, ax
+
+
+def _text_width_in(text: str, prop: FontProperties) -> float:
+    """Drawn width of one line of text in inches, from the glyph outlines of the font."""
+    return TextPath((0, 0), text, prop=prop).get_extents().width / 72
+
+
+def _wrap_to(text: str, width_in: float, prop: FontProperties) -> str:
+    """Wrap at spaces so each line is at most width_in wide as drawn; a word wider than
+    that keeps a line of its own and is never cut."""
+    lines: list[str] = []
+    for word in text.split():
+        trial = f"{lines[-1]} {word}" if lines else word
+        if lines and _text_width_in(trial, prop) <= width_in:
+            lines[-1] = trial
+        else:
+            lines.append(word)
+    return "\n".join(lines) or text
+
+
+def _fixed_ticks(ax: Axes, names: list[str], counts: list[str] | None) -> None:
+    """Condition labels and y label of a fixed-width bar figure, measured in the laid-out
+    figure. Labels wrap at spaces to the distance between bars and lie level when their
+    widest word fits it. Otherwise they stand upright, with the n line only when two
+    lines fit side by side, and fit_note says so with the width from which they lie
+    level again. The y label wraps to the height of the axes so it is never clipped."""
+    fig = ax.get_figure()
+    assert isinstance(fig, Figure)
+    count = max(len(names), 1)
+    prop = FontProperties(size=matplotlib.rcParams["xtick.labelsize"])
+    points = prop.get_size_in_points()
+    ax.set_xticks(range(len(names)))
+    ax.set_xticklabels(names)
+    fig.draw_without_rendering()
+    axes_in = ax.get_position().width * fig.get_figwidth()
+    span = ax.get_xlim()[1] - ax.get_xlim()[0]
+    spacing = axes_in / span
+    gap_in = _TICK_GAP_PT / 72
+    words = [w for text in (*names, *(counts or ())) for w in text.split()]
+    widest = max((_text_width_in(w, prop) for w in words), default=0.0)
+    if widest <= spacing - gap_in:
+        ax.set_xticklabels(
+            [
+                _wrap_to(n, spacing - gap_in, prop)
+                + (f"\n{_wrap_to(c, spacing - gap_in, prop)}" if counts else "")
+                for n, c in zip(names, counts or names)
+            ]
+        )
+    else:
+        line_in = points * _TICK_LINE_EM / 72
+        keep_n = counts is not None and spacing >= 2 * line_in + gap_in
+        ticks = [f"{n}\n{c}" for n, c in zip(names, counts or ())] if keep_n else names
+        ax.set_xticklabels(
+            ticks, rotation=90, ha="center", va="top", rotation_mode="default"
+        )
+        # Width at which the widest word fits between bars, with the room beside the
+        # axes as laid out now; one more mm covers the rounding of the layout.
+        room_in = fig.get_figwidth() - axes_in
+        level_mm = math.ceil(((widest + gap_in) * span + room_in) * _MM_PER_IN) + 1
+        width_mm = fig.get_figwidth() * _MM_PER_IN
+        upright_in = max(_text_width_in(n, prop) for n in names)
+        if spacing < line_in or upright_in > fig.get_figheight() * _UPRIGHT_SHARE:
+            _FIT_NOTES[fig] = (
+                f"At {width_mm:.0f} mm the {count} condition labels do not fit even "
+                f"standing upright; from {level_mm} mm they lie level, or use fewer or "
+                "shorter names."
+            )
+        elif counts is not None and not keep_n:
+            _FIT_NOTES[fig] = (
+                f"At {width_mm:.0f} mm the condition labels stand upright and the n "
+                f"line is left out, as it does not fit beside them; from {level_mm} mm "
+                "they lie level with the n line."
+            )
+        else:
+            _FIT_NOTES[fig] = (
+                f"At {width_mm:.0f} mm the condition labels do not fit side by side, "
+                f"so they stand upright; from {level_mm} mm they lie level."
+            )
+    fig.draw_without_rendering()
+    height_in = ax.get_position().height * fig.get_figheight()
+    label_prop = FontProperties(size=matplotlib.rcParams["axes.labelsize"])
+    ax.set_ylabel(_wrap_to(ax.get_ylabel().replace("\n", " "), height_in, label_prop))
 
 
 def _draw_brackets(
     ax: Axes, position: dict[str, int], tops: list[float], brackets: Sequence[dict]
 ) -> None:
     """Significance brackets over the bars, the shortest pairs lowest. Each bracket holds a,
-    b (conditions) and text; pairs with a condition that is not drawn are skipped."""
+    b (conditions) and text; pairs with a condition that is not drawn are skipped.
+
+    The step between levels is the larger of a tenth of the tallest bar and what the
+    label needs: a label sits on its line and must end below the end ticks of the
+    bracket above it, 1.3 steps higher, at the drawn height of the axes."""
     pairs = []
     for b in brackets:
         if b["a"] in position and b["b"] in position and b["a"] != b["b"]:
@@ -1001,10 +1106,79 @@ def _draw_brackets(
     if not pairs:
         return
     pairs.sort(key=lambda p: (p[0][1] - p[0][0], p[0][0]))
-    step = 0.09 * (max(tops) or 1.0)
-    level = list(tops)
-    for (lo, hi), text in pairs:
-        y = max(level[lo : hi + 1]) + step * 0.5
+
+    # An asterisk is drawn small and high in most fonts; stars get a larger size.
+    def size_of(text: str) -> str:
+        return "large" if set(text) == {"*"} else "small"
+
+    def levels(step: float) -> list[tuple[int, int, str, float]]:
+        level = list(tops)
+        placed = []
+        for (lo, hi), text in pairs:
+            y = max(level[lo : hi + 1]) + step * 0.5
+            placed.append((lo, hi, text, y))
+            for k in range(lo, hi + 1):
+                level[k] = y + step
+        return placed
+
+    fig = ax.get_figure()
+    assert isinstance(fig, Figure)
+    label_pt = max(
+        FontProperties(size=size_of(text)).get_size_in_points() for _, text in pairs
+    )
+    least = 0.09 * (max(tops) or 1.0)
+
+    def top_at(step: float) -> float:
+        return max(y for *_, y in levels(step)) + step * 1.3
+
+    def share_at(step: float) -> float:
+        return 1 - max(max(tops), 0.0) / top_at(step)
+
+    def step_at(axes_in: float) -> tuple[float, bool]:
+        """Step that fits the labels, and whether it had to be held back so the bars
+        keep their part of the axes."""
+        # Line box of the label plus a gap, as a fraction of the axes height.
+        need = (label_pt * _BRACKET_LINE_EM + _BRACKET_GAP_PT) / 72 / max(axes_in, 1e-6)
+        step = least
+        # The y range grows with the step, so the step that fits is found by iteration;
+        # it converges while the levels need less than the whole axes height.
+        for _ in range(_BRACKET_ITERATIONS):
+            wanted = max(least, need * top_at(step) / 1.3)
+            if wanted <= step * (1 + 1e-6) or share_at(wanted) > _BRACKET_MAX_SHARE:
+                break
+            step = wanted
+        else:
+            return step, False
+        if wanted <= step * (1 + 1e-6):
+            return step, False
+        # Too many levels for this axes height: the largest step that leaves the bars
+        # their share, found by bisection since the share grows with the step.
+        lo, hi = step, wanted
+        for _ in range(_BRACKET_ITERATIONS):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if share_at(mid) <= _BRACKET_MAX_SHARE else (lo, mid)
+        return lo, True
+
+    # The y range changes the tick labels and so the layout; measure the axes again
+    # after setting it, until the height settles.
+    step, crowded = least, False
+    for _ in range(_BRACKET_LAYOUT_PASSES):
+        fig.draw_without_rendering()
+        new, crowded = step_at(ax.get_position().height * fig.get_figheight())
+        settled = abs(new - step) <= step * 0.01
+        step = new if crowded else max(step, new)
+        ax.set_ylim(0, top_at(step))
+        if settled:
+            break
+    if crowded:
+        note = (
+            f"At {fig.get_figwidth() * _MM_PER_IN:.0f} mm the {len(pairs)} significance "
+            "brackets do not fit above the bars at the text size, so their labels may "
+            "touch; use a wider figure, fewer pairs or Show ns pairs off."
+        )
+        _FIT_NOTES[fig] = " ".join(filter(None, (_FIT_NOTES.get(fig), note)))
+    placed = levels(step)
+    for lo, hi, text, y in placed:
         ax.plot(
             [lo, lo, hi, hi],
             [y - step * 0.2, y, y, y - step * 0.2],
@@ -1012,12 +1186,10 @@ def _draw_brackets(
             lw=0.8,
             zorder=4,
         )
-        # An asterisk is drawn small and high in most fonts; stars get a larger size.
-        size = "large" if set(text) == {"*"} else "small"
-        ax.text((lo + hi) / 2, y, text, ha="center", va="bottom", fontsize=size)
-        for k in range(lo, hi + 1):
-            level[k] = y + step
-    ax.set_ylim(0, max(level) + step * 0.3)
+        ax.text(
+            (lo + hi) / 2, y, text, ha="center", va="bottom", fontsize=size_of(text)
+        )
+    ax.set_ylim(0, max(y for *_, y in placed) + step * 1.3)
 
 
 def quant_bar(
@@ -1285,7 +1457,8 @@ def save(
 ) -> list[str]:
     """Write <stem>.<format> into out_dir for each of formats, in FORMATS order: SVG, PDF,
     PNG at 300 dpi and TIFF at 600 dpi (LZW). Return absolute paths. A figure built at a
-    fixed width is written at exactly that width."""
+    fixed width is written at exactly that width. PNG and TIFF are RGB on white with no
+    alpha channel, which journal production checks (PLOS among them) require."""
     wanted = set(formats)
     unknown = wanted - set(FORMATS)
     if unknown or not wanted:
@@ -1296,11 +1469,23 @@ def save(
     with matplotlib.rc_context(save_rc(fig)):
         for fmt in (f for f in FORMATS if f in wanted):
             path = out / f"{stem}.{fmt}"
-            kwargs: dict = {}
             if fmt in _RASTER_DPI:
-                kwargs["dpi"] = _RASTER_DPI[fmt]
-            if fmt == "tiff":
-                kwargs["pil_kwargs"] = {"compression": "tiff_lzw"}
-            fig.savefig(path, format=fmt, **kwargs)
+                _save_raster(fig, path, fmt, _RASTER_DPI[fmt])
+            else:
+                fig.savefig(path, format=fmt)
             written.append(str(path))
     return written
+
+
+def _save_raster(fig: Figure, path: Path, fmt: str, dpi: int) -> None:
+    """Write fig as an RGB PNG or LZW TIFF at dpi: the RGBA canvas of matplotlib is
+    flattened onto white so the file has no alpha channel."""
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi)
+    buf.seek(0)
+    with Image.open(buf) as rgba:
+        rgba = rgba.convert("RGBA")
+        flat = Image.new("RGB", rgba.size, "white")
+        flat.paste(rgba, mask=rgba.getchannel("A"))
+    extra = {"compression": "tiff_lzw"} if fmt == "tiff" else {}
+    flat.save(path, format=fmt.upper(), dpi=(dpi, dpi), **extra)

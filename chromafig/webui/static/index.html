@@ -368,7 +368,7 @@
             </label>
             <label class="field">
               <span class="field__label">Error bars</span>
-              <select id="view-error" class="input" disabled title="Error bars of the quantification figure. Save writes this choice into the figures and the session.">
+              <select id="view-error" class="input" disabled title="Error bars of the quantification and concentration figures. Kept with the other figure options; Save writes this choice into the figures and the session.">
                 <option value="sd">SD</option>
                 <option value="sem">SEM</option>
                 <option value="ci95">95 % CI</option>
@@ -430,6 +430,7 @@
           <p class="hint signal__note--warn" id="fig-unit-note" hidden></p>
           <div class="viewer__body">
             <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
+            <p class="hint signal__note--warn" id="fig-fit-note" hidden></p>
             <aside class="conds" id="conds" aria-labelledby="h-conds">
               <h3 class="conds__title" id="h-conds">Conditions</h3>
               <p class="hint conds__hint">Drag a row or use the arrows to reorder. Order, names, colours and Hide apply to every figure; the order also sets summary.csv.</p>

@@ -21,10 +21,11 @@ Endpoints:
                                 reset: true}]}  concentrations of one peak, all or none
     POST /api/figure-options    {order?, labels?, colors?, hidden?, show_n?, size?,
                                 custom_mm?, formats?, font?, overlay?, axis_labels?,
-                                not_detected?}
+                                not_detected?, error_bar?}
                                 condition list, width, file formats, font, chromatogram
-                                overlay, axis labels of the figures and what a not
-                                detected injection counts as (omit, zero, lod_half)
+                                overlay, axis labels of the figures, what a not
+                                detected injection counts as (omit, zero, lod_half) and
+                                the error bar of the bar figures (sd, sem, ci95)
     POST /api/save              {output_dir, overwrite?}
     GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm[,nm...]>&bw=<nm>
                                 a DAD extract draws one trace per injection and wavelength
@@ -1024,9 +1025,10 @@ class AppState:
         self.require_open()
         if not isinstance(body, dict):
             raise ApiError("Figure options must be a JSON object.")
-        unknown = sorted(set(body) - set(self.figure_options))
+        unknown = sorted(set(body) - set(self.figure_options) - {"error_bar"})
         if unknown:
             raise ApiError(f"Unknown figure option(s): {', '.join(unknown)}.")
+        error_bar = self.error_bar_of(body.get("error_bar"))
         new = copy.deepcopy(self.figure_options)
         for key in ("order", "hidden"):
             if key in body:
@@ -1102,6 +1104,7 @@ class AppState:
                 )
             new["not_detected"] = body["not_detected"]
         self.figure_options = new
+        self.error_bar = error_bar
 
     def fill_of(self, payload: dict | None = None) -> tuple[float | None, str, str]:
         """What a not detected injection counts as: the value (None leaves it out), the
@@ -1339,7 +1342,8 @@ class AppState:
 
     def figure_conditions(self) -> list[dict]:
         """Sample conditions the figures draw, in figure order, with display name, colour
-        and hidden flag. A hidden condition takes no colour from the palette."""
+        and hidden flag. The default colour comes from the place in the whole list, hidden
+        conditions included, so hiding one leaves the colours of the others alone."""
         seen = dict.fromkeys(
             self.edits[i].condition
             for i in self.included()
@@ -1349,13 +1353,9 @@ class AppState:
         hidden = set(options["hidden"])
         colors = figure.palette()
         out = []
-        slot = 0
-        for condition in sorted(seen, key=self.figure_rank):
+        for slot, condition in enumerate(sorted(seen, key=self.figure_rank)):
             custom = options["colors"].get(condition)
-            default = None
-            if condition not in hidden:
-                default = colors[slot % len(colors)]
-                slot += 1
+            default = colors[slot % len(colors)]
             out.append(
                 {
                     "condition": condition,
@@ -3477,8 +3477,12 @@ def render_svg(
     with state.lock, state.styled():
         fig = state.build_figure(kind, peak_name, show_standards, annotate, error_bar)
         buf = io.BytesIO()
+        # The page shows the fit note of a narrow figure under the preview.
+        note = figure.fit_note(fig)
         with matplotlib.rc_context(figure.save_rc(fig)):
-            fig.savefig(buf, format="svg")
+            fig.savefig(
+                buf, format="svg", metadata={"Description": note} if note else None
+            )
     return buf.getvalue()
 
 
