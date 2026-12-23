@@ -371,6 +371,14 @@
               </select>
             </label>
             <label class="field">
+              <span class="field__label">Not detected counts as</span>
+              <select id="view-nd" class="input" title="What an included injection without the peak counts as in the bars, points, error bars, statistics, summaries and Prism tables. LOD ÷ 2 needs a calibration and applies to concentrations; areas then leave it out. The figure note and the CSV files name the choice.">
+                <option value="omit">Left out</option>
+                <option value="zero">0</option>
+                <option value="lod_half">LOD ÷ 2 (concentration)</option>
+              </select>
+            </label>
+            <label class="field">
               <span class="field__label">Width</span>
               <select id="fig-size" class="input" title="Final width of every saved figure. Text keeps its size in points, so the file goes into the journal layout without scaling.">
                 <option value="85">85 mm (1 column)</option>
@@ -569,8 +577,15 @@
                 <option value="mean">Mean, SD, N</option>
               </select>
             </label>
+            <label class="field" id="prism-quantity-field" hidden>
+              <span class="field__label">Prism values</span>
+              <select id="prism-quantity" class="input">
+                <option value="area">Area</option>
+                <option value="concentration">Concentration</option>
+              </select>
+            </label>
             <button type="button" class="btn" id="prism-copy" disabled
-                    title="Copy the areas of the chosen peak with one column per condition, for a Prism Column table. Only included injections with the peak detected are copied.">Copy for Prism</button>
+                    title="Copy the values of the chosen peak for a Prism Column table: one column per condition in the order and with the display names of the figure condition list, hidden conditions left out. Save writes the same table as &lt;peak&gt;_prism.csv.">Copy for Prism</button>
           </div>
           <p class="hint results__note" id="prism-note" aria-live="polite" hidden></p>
           <p class="results__flags" id="results-flags" aria-live="polite" hidden></p>

@@ -20,9 +20,11 @@ Endpoints:
     POST /api/levels            {peak, levels: [{injection_id, value} or {injection_id,
                                 reset: true}]}  concentrations of one peak, all or none
     POST /api/figure-options    {order?, labels?, colors?, hidden?, show_n?, size?,
-                                custom_mm?, formats?, font?, overlay?, axis_labels?}
+                                custom_mm?, formats?, font?, overlay?, axis_labels?,
+                                not_detected?}
                                 condition list, width, file formats, font, chromatogram
-                                overlay and axis labels of the figures
+                                overlay, axis labels of the figures and what a not
+                                detected injection counts as (omit, zero, lod_half)
     POST /api/save              {output_dir, overwrite?}
     GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm[,nm...]>&bw=<nm>
                                 a DAD extract draws one trace per injection and wavelength
@@ -1063,7 +1065,32 @@ class AppState:
             new["overlay"] = body["overlay"]
         if "axis_labels" in body:
             new["axis_labels"] = _axis_labels(body["axis_labels"])
+        if "not_detected" in body:
+            if body["not_detected"] not in NOT_DETECTED_CHOICES:
+                raise ApiError(
+                    f"not_detected must be one of {', '.join(NOT_DETECTED_CHOICES)}."
+                )
+            new["not_detected"] = body["not_detected"]
         self.figure_options = new
+
+    def fill_of(self, payload: dict | None = None) -> tuple[float | None, str, str]:
+        """What a not detected injection counts as: the value (None leaves it out), the
+        short text of the figure note and the not_detected_as text of the CSV files.
+        payload is the calibration of a fitted peak for concentrations, None for areas;
+        LOD/2 needs the LOD of a fit, so areas and fits without one leave it out."""
+        choice = self.figure_options["not_detected"]
+        if choice == "zero":
+            return 0.0, "0", "0"
+        left_out = export.NOT_DETECTED_LEFT_OUT
+        if choice == "lod_half":
+            if payload is None:
+                return None, "", f"{left_out} (LOD/2 is for concentrations)"
+            lod = (payload.get("fit") or {}).get("lod")
+            if lod is None or not lod > 0:
+                return None, "", f"{left_out} (the fit has no LOD)"
+            unit = f" {payload['unit']}" if payload.get("unit") else ""
+            return lod / 2, "LOD/2", f"LOD/2 = {lod / 2:.4g}{unit}"
+        return None, "", left_out
 
     def set_statistics(self, body: object) -> None:
         """Change the significance test of the quantification figures. Keys left out keep
@@ -1118,6 +1145,7 @@ class AppState:
         figure order. These are the values the significance test compares. A condition
         takes its place at its first injection, detected or not, as in the figure."""
         wanted = set(self.figure_set(False)[0])
+        fill = self.fill_of()[0]
         groups: dict[str, list[float]] = {}
         for hit in peaks.select(views, [definition]):
             condition = self.edits[hit.injection_id].condition
@@ -1126,10 +1154,13 @@ class AppState:
             values = groups.setdefault(condition, [])
             if hit.detected and hit.peak is not None:
                 values.append(hit.peak.area)
+            elif fill is not None:
+                values.append(fill)
         return dict(sorted(groups.items(), key=lambda kv: self.figure_rank(kv[0])))
 
     def concentration_groups(self, payload: dict) -> dict[str, list[float]]:
         hidden = set(self.figure_options["hidden"])
+        fill = self.fill_of(payload)[0]
         groups: dict[str, list[float]] = {}
         for s in payload["samples"]:
             if not s["condition"] or s["condition"] in hidden:
@@ -1137,7 +1168,98 @@ class AppState:
             values = groups.setdefault(s["condition"], [])
             if s.get("concentration") is not None:
                 values.append(s["concentration"])
+            elif fill is not None and s.get("area") is None:
+                values.append(fill)
         return dict(sorted(groups.items(), key=lambda kv: self.figure_rank(kv[0])))
+
+    def prism_tables(self) -> dict[str, dict]:
+        """Per peak the values of a Prism Column table: area, and concentration for a fitted
+        peak. Columns follow the figure condition list: its order, display names and hidden
+        conditions left out; a condition whose injections are all excluded keeps an empty
+        column, so a paste into an existing Prism table lands under the same headings.
+        Values are those the figure and the significance test use."""
+        hidden = set(self.figure_options["hidden"])
+        samples = [r for r in self.edits.values() if r.role == "sample"]
+        conditions = sorted(
+            dict.fromkeys(r.condition for r in samples if r.condition),
+            key=self.figure_rank,
+        )
+        shown = [c for c in conditions if c not in hidden]
+        names = [self.figure_options["labels"].get(c) or c for c in shown]
+        drawn = [r for r in samples if r.condition in shown]
+        left_base = {
+            "excluded": sum(1 for r in drawn if not r.include),
+            "unassigned": sum(1 for r in samples if r.include and not r.condition),
+            "other_roles": sum(
+                1 for r in self.edits.values() if r.role != "sample" and r.include
+            ),
+            "hidden": [
+                self.figure_options["labels"].get(c) or c
+                for c in conditions
+                if c in hidden
+            ],
+        }
+        views = self.views()
+        included = set(self.included())
+        out: dict[str, dict] = {}
+        for d in self.definitions:
+            groups = self.area_groups(views, d)
+            fill_text = self.fill_of()[1]
+            not_detected = sum(
+                1
+                for h in peaks.select(views, [d])
+                if h.injection_id in included
+                and self.edits[h.injection_id].role == "sample"
+                and self.edits[h.injection_id].condition in shown
+                and not (h.detected and h.peak is not None)
+            )
+            tables = {
+                "area": self._prism_table(
+                    shown, names, groups, left_base, not_detected, 0, fill_text, ""
+                )
+            }
+            payload = self.calibration_of(d.name)
+            if payload["fit"] is not None:
+                fill_text = self.fill_of(payload)[1]
+                mine = [s for s in payload["samples"] if s["condition"] in shown]
+                tables["concentration"] = self._prism_table(
+                    shown,
+                    names,
+                    self.concentration_groups(payload),
+                    left_base,
+                    sum(1 for s in mine if s.get("area") is None),
+                    sum(1 for s in mine if s.get("flag") == calibration.NEGATIVE_FLAG),
+                    fill_text,
+                    payload["unit"],
+                )
+            out[d.name] = tables
+        return out
+
+    @staticmethod
+    def _prism_table(
+        shown: list[str],
+        names: list[str],
+        groups: dict[str, list[float]],
+        left_base: dict,
+        not_detected: int,
+        below_zero: int,
+        fill_text: str,
+        unit: str,
+    ) -> dict:
+        filled = bool(fill_text)
+        return {
+            "conditions": shown,
+            "names": names,
+            "values": [groups.get(c, []) for c in shown],
+            "unit": unit,
+            "fill_text": fill_text,
+            "left": {
+                **left_base,
+                "filled": not_detected if filled else 0,
+                "not_detected": 0 if filled else not_detected,
+                "below_zero": below_zero,
+            },
+        }
 
     def statistics_tables(self) -> tuple[dict[str, dict], dict[str, dict]]:
         """Stats tables of every peak by area and, for fitted peaks, by concentration.
@@ -1241,12 +1363,27 @@ class AppState:
         """Concentration per condition of a fitted calibration payload, in figure order."""
         return self.in_figure_order(
             peaks.summarize_concentrations(
-                payload["samples"], payload["peak"], payload["fit"]["loq"]
+                payload["samples"],
+                payload["peak"],
+                payload["fit"]["loq"],
+                self.fill_of(payload)[0],
+            )
+        )
+
+    def area_summary(self, hits: list[PeakHit], views: list[Injection]) -> list[dict]:
+        """summary.csv rows: every included injection with a condition, in figure order,
+        with not detected injections counted as the Not detected counts as choice."""
+        return self.in_figure_order(
+            _drop_unassigned(
+                peaks.summarize(
+                    hits, views, self.included(), self.excluded(), self.fill_of()[0]
+                )
             )
         )
 
     def concentration_figure(self, payload: dict, error_bar: str):
         hidden = set(self.figure_options["hidden"])
+        fill, fill_text, _ = self.fill_of(payload)
         return figure.concentration_bar(
             [
                 r
@@ -1261,6 +1398,8 @@ class AppState:
                 **self.figure_style(),
                 **self.axis_labels_of(payload["peak"], "concentration"),
                 "error": error_bar,
+                "fill": fill,
+                "fill_text": fill_text,
                 "brackets": self.brackets_for(self.concentration_groups(payload)),
             },
         )
@@ -2061,6 +2200,7 @@ class AppState:
                     for f in FONT_CHOICES
                 ],
                 "overlays": list(figure.OVERLAY_MODES),
+                "not_detected_choices": list(NOT_DETECTED_CHOICES),
                 "axis_defaults": {
                     d.name: {
                         kind: dict(
@@ -2216,11 +2356,12 @@ class AppState:
     ):
         drawn, reference = self.figure_set(show_standards)
         wanted = set(drawn)
+        fill, fill_text, _ = self.fill_of()
         hits = [
             h for h in peaks.select(views, [definition]) if h.injection_id in wanted
         ]
         rows = self.in_figure_order(
-            _drop_unassigned(peaks.summarize(hits, views, drawn))
+            _drop_unassigned(peaks.summarize(hits, views, drawn, fill=fill))
         )
         # A condition is grey only when no sample shares it.
         sample_conditions = {
@@ -2237,6 +2378,8 @@ class AppState:
                 **self.axis_labels_of(definition.name, "quant"),
                 "reference": grey,
                 "error": error_bar,
+                "fill": fill,
+                "fill_text": fill_text,
                 "brackets": self.brackets_for(self.area_groups(views, definition)),
             },
         )
@@ -2285,10 +2428,10 @@ class AppState:
             self.definitions,
             self.purity_of_hits(hits),
         )
-        summary_rows = self.in_figure_order(
-            _drop_unassigned(peaks.summarize(hits, views, included, self.excluded()))
+        summary_rows = self.area_summary(hits, views)
+        summary_columns, summary_values = export.build_summary_rows(
+            summary_rows, self.fill_of()[2]
         )
-        summary_columns, summary_values = export.build_summary_rows(summary_rows)
         outliers = [
             {"injection_id": r["outlier_id"], "peak_name": r["peak_name"]}
             for r in summary_rows
@@ -2304,7 +2447,7 @@ class AppState:
             columns, rows = export.build_concentrations_rows(payload)
             concentrations[definition.name] = {"columns": columns, "rows": rows}
             columns, rows = export.build_concentration_summary_rows(
-                self.concentration_summary(payload), payload
+                self.concentration_summary(payload), payload, self.fill_of(payload)[2]
             )
             concentration_summary[definition.name] = {"columns": columns, "rows": rows}
         return cast(
@@ -2318,6 +2461,7 @@ class AppState:
                     "outliers": outliers,
                     "statistics": statistics,
                     "concentration_statistics": concentration_statistics,
+                    "prism": self.prism_tables(),
                 }
             ),
         )
@@ -2343,6 +2487,19 @@ class AppState:
             for kind in FIGURE_KINDS
             for ext in formats
         ] + [out / "peaks.csv", out / "summary.csv", out / "chromafig.json"]
+        # The Prism Column tables Copy for Prism gives: <peak>_prism.csv of the areas and
+        # <peak>_concentration_prism.csv for a fitted peak.
+        prism_files = {
+            out
+            / (
+                f"{name}_prism.csv"
+                if quantity == "area"
+                else f"{name}_concentration_prism.csv"
+            ): table
+            for name, tables in self.prism_tables().items()
+            for quantity, table in tables.items()
+        }
+        planned += list(prism_files)
         # 표준이 모자라 검량선을 못 만드는 피크는 검량선 파일을 쓰지 않는다.
         calibrated = [
             c
@@ -2372,9 +2529,7 @@ class AppState:
         views = self.views()
         included = self.included()
         hits = self.hits(views)
-        summary = self.in_figure_order(
-            _drop_unassigned(peaks.summarize(hits, views, included, self.excluded()))
-        )
+        summary = self.area_summary(hits, views)
         with _writing(out):
             out.mkdir(parents=True, exist_ok=True)
             written: list[str] = []
@@ -2398,7 +2553,14 @@ class AppState:
                     self.purity_of_hits(hits),
                 )
             )
-            written.append(export.write_summary_csv(str(out / "summary.csv"), summary))
+            written.append(
+                export.write_summary_csv(
+                    str(out / "summary.csv"), summary, self.fill_of()[2]
+                )
+            )
+            for path, table in prism_files.items():
+                columns, rows = export.build_prism_rows(table)
+                written.append(export.write_rows_csv(str(path), columns, rows))
             for c in calibrated:
                 with self.styled():
                     written += figure.save(
@@ -2428,6 +2590,7 @@ class AppState:
                         str(out / f"{c['peak']}_concentration_summary.csv"),
                         self.concentration_summary(c),
                         c,
+                        self.fill_of(c)[2],
                     )
                 )
             for path, table in stats_files.items():
@@ -2663,7 +2826,13 @@ def _default_figure_options() -> dict:
         "overlay": "condition",
         # peak name -> figure kind -> {"x": text, "y": text}; empty text is the default.
         "axis_labels": {},
+        # What a not detected injection counts as in means, error bars, points, statistics,
+        # summaries and Prism tables: left out, 0, or LOD/2 of a fitted peak.
+        "not_detected": "omit",
     }
+
+
+NOT_DETECTED_CHOICES = ("omit", "zero", "lod_half")
 
 
 AREA_QUANTITY = "area (mAU·s)"
@@ -2705,7 +2874,15 @@ def _figure_option_edits(options: dict) -> int:
     )
     return count + sum(
         1
-        for k in ("order", "show_n", "size", "formats", "font", "overlay")
+        for k in (
+            "order",
+            "show_n",
+            "size",
+            "formats",
+            "font",
+            "overlay",
+            "not_detected",
+        )
         if options.get(k, default[k]) != default[k]
     )
 

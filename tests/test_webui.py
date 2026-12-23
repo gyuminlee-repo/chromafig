@@ -295,6 +295,7 @@ class WebUiApiTest(ServerCase):
             "Peak A_chromatogram.png",
             "Peak A_quant.svg",
             "Peak A_quant.png",
+            "Peak A_prism.csv",
             "peaks.csv",
             "summary.csv",
             "chromafig.json",
@@ -331,11 +332,11 @@ class WebUiApiTest(ServerCase):
         out = os.path.join(self.tmp, "out")
         self.call("POST", "/api/save", {"output_dir": out})
         err = self.call("POST", "/api/save", {"output_dir": out}, expect=409)
-        self.assertEqual(len(err["existing"]), 7)
+        self.assertEqual(len(err["existing"]), 8)
         files = self.call("POST", "/api/save", {"output_dir": out, "overwrite": True})[
             "files"
         ]
-        self.assertEqual(len(files), 7)
+        self.assertEqual(len(files), 8)
 
     def test_reader_errors_come_back_as_text(self) -> None:
         shutil.rmtree(os.path.join(self.seq, "SEQ.aia"))
@@ -953,8 +954,10 @@ class ResultsApiTest(ServerCase):
                 "outliers",
                 "statistics",
                 "concentration_statistics",
+                "prism",
             },
         )
+        self.assertEqual(set(result["prism"]), {"Peak A"})
         self.assertEqual(result["statistics"], {})
         self.assertEqual(result["concentrations"], {})
         self.assertEqual(result["concentration_summary"], {})

@@ -34,6 +34,9 @@ PEAKS_COLUMNS = [
 # Appended to PEAKS_COLUMNS once peak purity has been computed for any peak.
 PURITY_COLUMNS = ["purity_up", "purity_down", "purity_note"]
 
+# not_detected_as of summary.csv and the concentration summary when nothing is filled in.
+NOT_DETECTED_LEFT_OUT = "left out"
+
 SUMMARY_COLUMNS = [
     "condition",
     "peak_name",
@@ -291,6 +294,8 @@ CONCENTRATION_SUMMARY_COLUMNS = [
     "peak_name",
     "n_total",
     "n_quantified",
+    "n_not_detected",
+    "n_below_zero",
     "n_out_of_range",
     "n_below_loq",
     "mean_concentration",
@@ -301,16 +306,24 @@ CONCENTRATION_SUMMARY_COLUMNS = [
 
 
 def write_concentration_summary_csv(
-    path: str, summary_rows: Iterable[dict], payload: dict
+    path: str,
+    summary_rows: Iterable[dict],
+    payload: dict,
+    not_detected_as: str = NOT_DETECTED_LEFT_OUT,
 ) -> str:
-    columns, rows = build_concentration_summary_rows(summary_rows, payload)
+    columns, rows = build_concentration_summary_rows(
+        summary_rows, payload, not_detected_as
+    )
     return _write(path, columns, rows)
 
 
 def build_concentration_summary_rows(
-    summary_rows: Iterable[dict], payload: dict
+    summary_rows: Iterable[dict],
+    payload: dict,
+    not_detected_as: str = NOT_DETECTED_LEFT_OUT,
 ) -> tuple[list[str], list[list]]:
-    """condition 마다 1 행. 단위, 모델, 가중치, LOQ, 검량선 판정은 모든 행에 같은 값으로 넣는다."""
+    """condition 마다 1 행. 단위, 모델, 가중치, LOQ, 검량선 판정과 미검출 처리는 모든 행에 같은
+    값으로 넣는다."""
     fit = payload["fit"]
     columns = CONCENTRATION_SUMMARY_COLUMNS + [
         "unit",
@@ -318,6 +331,7 @@ def build_concentration_summary_rows(
         "weight",
         "loq",
         "fit_status",
+        "not_detected_as",
     ]
     rows = [
         [row[col] for col in CONCENTRATION_SUMMARY_COLUMNS]
@@ -327,20 +341,45 @@ def build_concentration_summary_rows(
             fit["weight"],
             fit["loq"],
             fit.get("status", ""),
+            not_detected_as,
         ]
         for row in summary_rows
     ]
     return columns, rows
 
 
-def write_summary_csv(path: str, summary_rows: Iterable[dict]) -> str:
-    columns, rows = build_summary_rows(summary_rows)
+def write_summary_csv(
+    path: str,
+    summary_rows: Iterable[dict],
+    not_detected_as: str = NOT_DETECTED_LEFT_OUT,
+) -> str:
+    columns, rows = build_summary_rows(summary_rows, not_detected_as)
     return _write(path, columns, rows)
 
 
-def build_summary_rows(summary_rows: Iterable[dict]) -> tuple[list[str], list[list]]:
-    rows = [[row[col] for col in SUMMARY_COLUMNS] for row in summary_rows]
-    return SUMMARY_COLUMNS.copy(), rows
+def build_summary_rows(
+    summary_rows: Iterable[dict], not_detected_as: str = NOT_DETECTED_LEFT_OUT
+) -> tuple[list[str], list[list]]:
+    """not_detected_as says how not detected injections enter the means: left out, or the
+    value they count as."""
+    rows = [
+        [row[col] for col in SUMMARY_COLUMNS] + [not_detected_as]
+        for row in summary_rows
+    ]
+    return SUMMARY_COLUMNS + ["not_detected_as"], rows
+
+
+def build_prism_rows(prism: dict) -> tuple[list[str], list[list]]:
+    """A Prism Column table: one column per condition titled by its display name, one row
+    per replicate; shorter columns are padded with blanks. prism is one table of the
+    server's Prism tables (names, values)."""
+    values = prism["values"]
+    depth = max((len(v) for v in values), default=0)
+    rows = [
+        [column[i] if i < len(column) else None for column in values]
+        for i in range(depth)
+    ]
+    return list(prism["names"]), rows
 
 
 STATS_COLUMNS = [

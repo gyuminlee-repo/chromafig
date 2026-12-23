@@ -273,6 +273,8 @@ const RESULT_LABELS = {
   n_b: "n B",
   mean_a: "Mean A",
   mean_b: "Mean B",
+  n_below_zero: "n < 0",
+  not_detected_as: "Not detected counts as",
 };
 
 function resultLabel(column) {
@@ -638,29 +640,28 @@ function renderPrismControls(enabled) {
   if (names.length) select.value = names.includes(keep) ? keep : names[0];
   for (const control of [select, $("#prism-layout"), $("#prism-copy")]) control.disabled = !enabled;
   $("#prism-copy").textContent = "Copy for Prism";
+  renderPrismQuantity();
 }
 
-/* "Copy for Prism": the areas of one peak laid out for a Prism Column table, one column per
-   condition in injection order. Rows are the replicates, or Mean, SD and N for Prism's
-   "enter mean, SD and N" format. Only included injections whose peak was detected count, the
-   same rule as summary.csv; injections without a condition are left out there as well. */
-function prismTable(peaks, peak, layout) {
-  const at = Object.fromEntries(peaks.columns.map((column, index) => [column, index]));
-  const groups = new Map();
-  const left = { excluded: 0, notDetected: 0, unassigned: 0 };
-  for (const row of peaks.rows) {
-    if (row[at.peak_name] !== peak) continue;
-    const condition = row[at.condition];
-    if (!condition) left.unassigned += 1;
-    else if (!row[at.include]) left.excluded += 1;
-    else {
-      if (!groups.has(condition)) groups.set(condition, []);
-      if (row[at.detected] && row[at.area] !== null) groups.get(condition).push(row[at.area]);
-      else left.notDetected += 1;
-    }
-  }
-  const names = [...groups.keys()];
-  const areas = [...groups.values()];
+/* Area or Concentration, offered when the chosen peak has a calibration. Until the user picks
+   one it follows the figure: Concentration while the preview draws the concentration figure. */
+function renderPrismQuantity() {
+  const peak = $("#prism-peak").value;
+  const calibrated = Boolean(app.results.data?.prism?.[peak]?.concentration);
+  $("#prism-quantity-field").hidden = !calibrated;
+  const drawn = app.view.kind === "concentration" && app.view.peak === peak ? "concentration" : "area";
+  $("#prism-quantity").value = calibrated ? app.prismQuantity || drawn : "area";
+}
+
+/* "Copy for Prism": the values of one peak laid out for a Prism Column table. The server builds
+   the columns from the figure condition list (its order and display names, hidden conditions
+   left out, a fully excluded condition kept as an empty column) with the values the figure
+   draws; Save writes the same table as <peak>_prism.csv. Rows are the replicates, or Mean, SD
+   and N for Prism's "enter mean, SD and N" format. */
+function prismTable(prism, layout, quantity = "area") {
+  const names = prism.names;
+  const areas = prism.values;
+  const column = quantity === "concentration" ? "concentration" : "area";
   let table;
   if (layout === "mean") {
     const stats = areas.map((values) => {
@@ -671,21 +672,23 @@ function prismTable(peaks, peak, layout) {
     });
     table = [
       ["", ...names],
-      ["Mean", ...stats.map((s) => formatResultValue("mean_area", s.mean))],
-      ["SD", ...stats.map((s) => formatResultValue("sd_area", s.sd))],
+      ["Mean", ...stats.map((s) => formatResultValue(`mean_${column}`, s.mean))],
+      ["SD", ...stats.map((s) => formatResultValue(`sd_${column}`, s.sd))],
       ["N", ...stats.map((s) => String(s.n))],
     ];
   } else {
     const depth = Math.max(0, ...areas.map((values) => values.length));
     table = [
       names,
-      ...Array.from({ length: depth }, (_, i) => areas.map((values) => formatResultValue("area", values[i]))),
+      ...Array.from({ length: depth }, (_, i) => areas.map((values) => formatResultValue(column, values[i]))),
     ];
   }
   return {
     text: table.map((row) => row.join("\t")).join("\n"),
     counts: areas.map((values) => values.length),
-    left,
+    left: prism.left,
+    quantity: column === "area" ? "areas" : "concentrations",
+    fillText: prism.fill_text,
   };
 }
 
@@ -696,29 +699,35 @@ function prismNote(peak, result) {
   if (counts.length) {
     const lo = Math.min(...filled);
     const hi = Math.max(...filled);
-    parts.push(`Copied ${peak} areas: ${counts.length} condition${counts.length === 1 ? "" : "s"}`);
+    parts.push(`Copied ${peak} ${result.quantity}: ${counts.length} condition${counts.length === 1 ? "" : "s"} in the figure order`);
     if (filled.length) parts[0] += `, ${lo === hi ? lo : `${lo} to ${hi}`} replicate${hi === 1 ? "" : "s"} each`;
     parts[0] += ".";
     const empty = counts.length - filled.length;
-    if (empty) parts.push(`${empty} condition${empty === 1 ? " has" : "s have"} no detected peak and stay${empty === 1 ? "s" : ""} empty.`);
+    if (empty) parts.push(`${empty} condition${empty === 1 ? " has" : "s have"} no value and stay${empty === 1 ? "s" : ""} empty.`);
   } else {
-    parts.push(`${peak}: no included injection has a condition, so nothing was copied.`);
+    parts.push(`${peak}: no sample condition is shown in the figure, so nothing was copied.`);
   }
+  if (left.filled) parts.push(`${left.filled} not detected counted as ${result.fillText}.`);
   const skipped = [
     [left.excluded, "excluded"],
-    [left.notDetected, "not detected"],
+    [left.not_detected, "not detected"],
+    [left.below_zero, "below 0"],
     [left.unassigned, "without a condition"],
+    [left.other_roles, "standards and blanks"],
   ]
     .filter(([count]) => count)
     .map(([count, why]) => `${count} ${why}`);
+  if (left.hidden.length) skipped.push(`hidden ${left.hidden.join(", ")}`);
   if (skipped.length) parts.push(`Left out: ${skipped.join(", ")}.`);
   return parts.join(" ");
 }
 
 async function copyForPrism(button) {
   const peak = $("#prism-peak").value;
-  if (!app.results.data || !peak) return;
-  const result = prismTable(app.results.data.peaks, peak, $("#prism-layout").value);
+  const tables = app.results.data?.prism?.[peak];
+  if (!tables) return;
+  const quantity = $("#prism-quantity").value === "concentration" && tables.concentration ? "concentration" : "area";
+  const result = prismTable(tables[quantity], $("#prism-layout").value, quantity);
   if (result.counts.length) {
     await writeClipboard(result.text);
     button.textContent = "Copied";
@@ -1284,6 +1293,7 @@ function renderFigureOptions(snap) {
   $("#fig-custom-field").hidden = options.size !== "custom";
   if (document.activeElement !== $("#fig-custom")) $("#fig-custom").value = String(options.custom_mm);
   $("#cond-show-n").checked = options.show_n;
+  if (document.activeElement !== $("#view-nd")) $("#view-nd").value = options.not_detected;
   for (const box of document.querySelectorAll("#fig-formats [data-format]")) {
     box.checked = options.formats.includes(box.dataset.format);
   }
@@ -1491,6 +1501,7 @@ function selectKind(kind) {
     other.setAttribute("aria-pressed", String(other.dataset.kind === kind));
   }
   $("#view-error").disabled = kind === "chromatogram" || kind === "calibration";
+  renderPrismQuantity();
   renderAxisFields();
   scheduleFigure();
 }
@@ -3912,12 +3923,16 @@ $("#results-copy").addEventListener("click", (event) => {
 $("#prism-copy").addEventListener("click", (event) => {
   run(() => copyForPrism(event.currentTarget), event.currentTarget);
 });
-for (const selector of ["#prism-peak", "#prism-layout"]) {
+for (const selector of ["#prism-peak", "#prism-layout", "#prism-quantity"]) {
   $(selector).addEventListener("change", () => {
     $("#prism-copy").textContent = "Copy for Prism";
     $("#prism-note").hidden = true;
   });
 }
+$("#prism-peak").addEventListener("change", renderPrismQuantity);
+$("#prism-quantity").addEventListener("change", (event) => {
+  app.prismQuantity = event.target.value;
+});
 
 const plotWidths = new Map();
 new ResizeObserver(() => {
@@ -4436,6 +4451,8 @@ $("#view-error").addEventListener("change", (event) => {
   app.view.error = event.target.value;
   scheduleFigure();
 });
+
+$("#view-nd").addEventListener("change", (event) => postFigureOptions({ not_detected: event.target.value }));
 
 $("#save-form").addEventListener("submit", async (event) => {
   event.preventDefault();

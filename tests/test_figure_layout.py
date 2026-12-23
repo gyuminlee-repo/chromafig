@@ -14,18 +14,18 @@ import numpy as np
 from matplotlib.collections import PathCollection
 from matplotlib.colors import to_hex
 
-from chromafig import figure, peaks
+from chromafig import calibration, figure, peaks
 from tests.test_figure import _LONG_CONDITIONS, FigureCase, _injection, _row
 
 _MM_PER_PT = 25.4 / 72
 
 
-def _sample(condition, concentration, flag=""):
+def _sample(condition, concentration, flag="", area: float | None = 1.0):
     return {
-        "injection_id": f"{condition}-{concentration}",
+        "injection_id": f"{condition}-{concentration}-{flag}",
         "sample_name": "",
         "condition": condition,
-        "area": 1.0,
+        "area": area,
         "concentration": concentration,
         "flag": flag,
     }
@@ -145,7 +145,7 @@ class ConcentrationFigureTest(FigureCase):
         _sample("0", 1.4),
         _sample("5", 12.0, "above range"),
         _sample("5", 10.0),
-        _sample("5", None, "not detected"),
+        _sample("5", None, "not detected", area=None),
         _sample("", 3.0),
     ]
 
@@ -187,9 +187,57 @@ class ConcentrationFigureTest(FigureCase):
         self.assertEqual(sum(len(offsets) for offsets in hollow), 1)
         self.assertEqual(
             [t.get_text() for t in ax.get_xticklabels()],
-            ["0\nn=2", "5\nn=2 +1 no value"],
+            ["0\nn=2", "5\nn=2 +1 n.d."],
         )
         self.assert_no_text_overlap(fig)
+
+    def test_not_detected_and_below_zero_are_counted_apart(self):
+        samples = [
+            _sample("b", 2.0),
+            _sample("b", None, "not detected", area=None),
+            _sample("b", None, "not detected", area=None),
+            _sample("b", None, calibration.NEGATIVE_FLAG, area=0.5),
+        ]
+        (row,) = peaks.summarize_concentrations(samples, "IAA", loq=1.0)
+        self.assertEqual(
+            (
+                row["n_total"],
+                row["n_quantified"],
+                row["n_not_detected"],
+                row["n_below_zero"],
+            ),
+            (4, 1, 2, 1),
+        )
+        fig = figure.concentration_bar([row], samples, {"loq": 1.0}, "IAA", "µM")
+        self.assertEqual(
+            [t.get_text() for t in fig.axes[0].get_xticklabels()],
+            ["b\nn=1 +2 n.d. +1 <0"],
+        )
+
+        (row,) = peaks.summarize_concentrations(samples, "IAA", loq=1.0, fill=0.25)
+        self.assertEqual((row["n_quantified"], row["n_filled"]), (1, 2))
+        self.assertAlmostEqual(row["mean_concentration"], (2.0 + 0.25 + 0.25) / 3)
+        self.assertEqual(row["n_below_loq"], 0)
+        fig = figure.concentration_bar(
+            [row],
+            samples,
+            {"loq": 1.0},
+            "IAA",
+            "µM",
+            {"fill": 0.25, "fill_text": "LOD/2"},
+        )
+        ax = fig.axes[0]
+        self.assertEqual(
+            [t.get_text() for t in ax.get_xticklabels()], ["b\nn=1 +2 n.d.=LOD/2 +1 <0"]
+        )
+        self.assertIn("Mean ± SD; n.d. = LOD/2", [t.get_text() for t in ax.texts])
+        points = [
+            float(y)
+            for c in ax.collections
+            if isinstance(c, PathCollection)
+            for _, y in np.asarray(c.get_offsets())
+        ]
+        self.assertEqual(sorted(points), [0.25, 0.25, 2.0])
 
 
 if __name__ == "__main__":

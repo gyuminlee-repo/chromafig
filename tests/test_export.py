@@ -114,6 +114,7 @@ class ExportTest(unittest.TestCase):
                 "sem_area",
                 "cv_percent",
                 "suggestion",
+                "not_detected_as",
             ],
         )
 

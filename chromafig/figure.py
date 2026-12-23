@@ -864,11 +864,15 @@ def _condition_bars(
     ax.set_ylabel(y_label)
     if options.get("x_label"):
         ax.set_xlabel(options["x_label"])
-    # A paper figure has to say what its error bars are.
+    # A paper figure has to say what its error bars are, and what a not detected
+    # replicate counts as when it enters the mean.
+    note = _ERROR_TEXT[error]
+    if options.get("fill") is not None:
+        note += f"; n.d. = {options.get('fill_text') or _fill_number(options['fill'])}"
     ax.text(
         1.0,
         1.01,
-        _ERROR_TEXT[error],
+        note,
         transform=ax.transAxes,
         ha="right",
         va="bottom",
@@ -927,18 +931,25 @@ def quant_bar(
     False leaves the n line out of the labels; options['width_mm'] fixes the final width.
     options['brackets'] lists significance brackets as a, b (conditions) and text.
     options['x_label'] and options['y_label'] replace the axis labels.
+    options['fill'] is the area a not detected injection counts as (None leaves it out);
+    summary_rows must then come from peaks.summarize with the same fill. The note above
+    the plot names it, with options['fill_text'] when given.
     """
     options = options or {}
+    fill = options.get("fill")
     rows = [r for r in summary_rows if r["peak_name"] == peak_name and r["condition"]]
     entries = []
     for r in rows:
+        filled = r.get("n_filled", 0)
         count = f"n={r['n_detected']}"
-        if r["n_missing"] > 0:
+        if filled:
+            count += f" +{filled} {_fill_label(options)}"
+        elif r["n_missing"] > 0:
             count += f" +{r['n_missing']} missing"
         entries.append(
             {
                 "condition": r["condition"],
-                "n": r["n_detected"],
+                "n": r["n_detected"] + filled,
                 "mean": r["mean_area"],
                 "sd": r["sd_area"],
                 "sem": r["sem_area"],
@@ -949,9 +960,13 @@ def quant_bar(
     if hits is not None and injections is not None:
         condition_of = {inj.injection_id: inj.condition for inj in injections}
         for hit in hits:
-            if hit.peak_name == peak_name and hit.detected and hit.peak is not None:
-                condition = condition_of.get(hit.injection_id, "")
+            if hit.peak_name != peak_name:
+                continue
+            condition = condition_of.get(hit.injection_id, "")
+            if hit.detected and hit.peak is not None:
                 points.setdefault(condition, []).append((hit.peak.area, False))
+            elif fill is not None:
+                points.setdefault(condition, []).append((fill, False))
     _, y_label = default_axis_labels("quant", peak_name, "")
     fig, _ = _condition_bars(entries, points, y_label, "not detected", options)
     return fig
@@ -969,18 +984,30 @@ def concentration_bar(
 
     summary_rows come from peaks.summarize_concentrations, samples from a calibration
     payload. Points outside the standard range are hollow and a dashed line marks the LOQ.
-    Options are those of quant_bar.
+    The n line counts not detected (n.d.) and below zero (<0) injections apart. Options are
+    those of quant_bar; options['fill'] is a concentration here.
     """
     options = options or {}
+    fill = options.get("fill")
     entries = []
     for r in summary_rows:
+        filled = r.get("n_filled", 0)
+        not_detected = r.get("n_not_detected", 0)
+        below_zero = r.get("n_below_zero", 0)
+        other = r["n_total"] - r["n_quantified"] - not_detected - below_zero
         count = f"n={r['n_quantified']}"
-        if r["n_total"] > r["n_quantified"]:
-            count += f" +{r['n_total'] - r['n_quantified']} no value"
+        if filled:
+            count += f" +{filled} {_fill_label(options)}"
+        elif not_detected:
+            count += f" +{not_detected} n.d."
+        if below_zero:
+            count += f" +{below_zero} <0"
+        if other > 0:
+            count += f" +{other} no value"
         entries.append(
             {
                 "condition": r["condition"],
-                "n": r["n_quantified"],
+                "n": r["n_quantified"] + filled,
                 "mean": r["mean_concentration"],
                 "sd": r["sd_concentration"],
                 "sem": r["sem_concentration"],
@@ -993,6 +1020,8 @@ def concentration_bar(
             points.setdefault(s["condition"], []).append(
                 (s["concentration"], s.get("flag") in OUT_OF_RANGE_FLAGS)
             )
+        elif fill is not None and s.get("area") is None:
+            points.setdefault(s["condition"], []).append((fill, False))
     _, y_label = default_axis_labels("concentration", peak_name, unit)
     fig, ax = _condition_bars(entries, points, y_label, "no value", options)
     loq = fit.get("loq")
@@ -1024,6 +1053,15 @@ def concentration_bar(
             fontsize="small",
         )
     return fig
+
+
+def _fill_number(value: float) -> str:
+    return f"{value:.3g}"
+
+
+def _fill_label(options: dict) -> str:
+    """'n.d.=0' or 'n.d.=LOD/2' under a bar: the not detected injections counted in."""
+    return f"n.d.={options.get('fill_text') or _fill_number(options['fill'])}"
 
 
 _MODEL_TEXT = {"linear": "linear", "origin": "linear through origin", "power": "power"}

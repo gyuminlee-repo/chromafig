@@ -503,8 +503,10 @@ class PageTest(ServerCase):
             state["mean"], "\ttrp 0\ttrp 5\nMean\t110.0\t\nSD\t14.14\t\nN\t2\t0"
         )
         self.assertEqual(state["button"], "Copied")
-        self.assertIn("2 conditions, 2 replicates each.", state["note"])
-        self.assertIn("1 condition has no detected peak", state["note"])
+        self.assertIn(
+            "2 conditions in the figure order, 2 replicates each.", state["note"]
+        )
+        self.assertIn("1 condition has no value", state["note"])
         self.assertIn("1 not detected", state["note"])
         self.assertIn("1 without a condition", state["note"])
 
@@ -532,6 +534,71 @@ class PageTest(ServerCase):
         )
         self.assertEqual(state["copied"], "trp 0\ttrp 5\n100.0\t")
         self.assertIn("1 excluded", state["note"])
+
+    def test_copy_for_prism_follows_the_condition_list(self) -> None:
+        self.load()
+        self.call(
+            "POST",
+            "/api/figure-options",
+            {"order": ["trp 5", "trp 0"], "labels": {"trp 0": "Control"}},
+        )
+        state = self.js(
+            """
+            let copied = null;
+            writeClipboard = async (text) => { copied = text; };
+            render(await api("GET", "/api/injections"));
+            await loadResults();
+            const button = document.querySelector("#prism-copy");
+            await copyForPrism(button);
+            const ordered = copied;
+            for (const id of ["001-P1-A1-S1.D", "002-P1-A2-S2.D"]) {
+              await api("POST", "/api/edit", { injection_id: id, field: "include", value: false });
+            }
+            await api("POST", "/api/figure-options", { hidden: [] });
+            render(await api("GET", "/api/injections"));
+            await loadResults();
+            await copyForPrism(button);
+            const excluded = copied;
+            await api("POST", "/api/figure-options", { hidden: ["trp 5"] });
+            render(await api("GET", "/api/injections"));
+            await loadResults();
+            await copyForPrism(button);
+            return { ordered, excluded, hidden: copied,
+                     note: document.querySelector("#prism-note").textContent,
+                     quantityShown: !document.querySelector("#prism-quantity-field").hidden };
+            """
+        )
+        self.assertEqual(state["ordered"], "trp 5\tControl\n\t100.0\n\t120.0")
+        self.assertEqual(state["excluded"], "trp 5\tControl")
+        self.assertEqual(state["hidden"], "Control")
+        self.assertIn("hidden trp 5", state["note"])
+        self.assertIn("2 excluded", state["note"])
+        self.assertFalse(state["quantityShown"])
+
+    def test_not_detected_choice_goes_to_the_server_and_the_prism_copy(self) -> None:
+        self.load()
+        state = self.js(
+            """
+            let copied = null;
+            writeClipboard = async (text) => { copied = text; };
+            let done = null;
+            const original = postFigureOptions;
+            postFigureOptions = (body) => (done = original(body));
+            const select = document.querySelector("#view-nd");
+            const before = select.value;
+            select.value = "zero";
+            select.dispatchEvent(new Event("change"));
+            await done;
+            await loadResults();
+            await copyForPrism(document.querySelector("#prism-copy"));
+            return { before, after: app.snap.figure_options.not_detected, shown: select.value, copied,
+                     note: document.querySelector("#prism-note").textContent };
+            """
+        )
+        self.assertEqual(state["before"], "omit")
+        self.assertEqual((state["after"], state["shown"]), ("zero", "zero"))
+        self.assertEqual(state["copied"], "trp 0\ttrp 5\n100.0\t0.000\n120.0\t")
+        self.assertIn("1 not detected counted as 0.", state["note"])
 
     def test_condition_list_reorders_hides_and_sets_the_width(self) -> None:
         self.load()

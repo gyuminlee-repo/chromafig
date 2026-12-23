@@ -7,6 +7,8 @@ from collections.abc import Iterable, Sequence
 
 from scipy import stats as scistats
 
+from chromafig.calibration import NEGATIVE_FLAG
+
 from chromafig.models import (
     NO_PEAK_IN_WINDOW,
     NO_SIGNAL_FILE,
@@ -69,10 +71,12 @@ def summarize(
     injections: Sequence[Injection],
     include: Iterable[str],
     excluded: Iterable[str] = (),
+    fill: float | None = None,
 ) -> list[dict]:
     """(condition, peak_name) 마다 요약 1 행을 낸다.
 
-    통계는 검출된 주입만으로 낸다. 미검출을 0 으로 넣지 않는다.
+    fill 이 None(기본)이면 통계는 검출된 주입만으로 낸다. fill 을 주면 미검출 주입이
+    그 값으로 통계에 들어가고 n_filled 로 센다(Not detected counts as).
     include 에 든 injection_id 만 센다. 행 순서는 처음 나온 순서다.
     excluded 는 사용자가 뺀 주입이다. 같은 condition 의 행이 있으면 n_excluded 로 센다.
     suggestion 은 CV 가 HIGH_CV_PERCENT 를 넘거나 Grubbs 검정이 이상치 후보를 찾으면
@@ -97,6 +101,13 @@ def summarize(
             for h in group
             if h.detected and h.peak is not None
         ]
+        n_detected = len(detected)
+        if fill is not None:
+            detected += [
+                (h.injection_id, fill)
+                for h in group
+                if not (h.detected and h.peak is not None)
+            ]
         areas = [area for _, area in detected]
         mean, sd, sem, cv = _describe(areas)
         notes = []
@@ -113,8 +124,9 @@ def summarize(
                 "condition": condition,
                 "peak_name": peak_name,
                 "n_total": len(group),
-                "n_detected": len(areas),
-                "n_missing": len(group) - len(areas),
+                "n_detected": n_detected,
+                "n_missing": len(group) - n_detected,
+                "n_filled": len(areas) - n_detected,
                 "n_excluded": n_excluded.get((condition, peak_name), 0),
                 "mean_area": mean,
                 "sd_area": sd,
@@ -160,11 +172,16 @@ OUT_OF_RANGE_FLAGS = ("below range", "above range")
 
 
 def summarize_concentrations(
-    samples: Sequence[dict], peak_name: str, loq: float | None
+    samples: Sequence[dict],
+    peak_name: str,
+    loq: float | None,
+    fill: float | None = None,
 ) -> list[dict]:
     """검량선 페이로드의 시료 행을 condition 마다 1 행으로 요약한다. 행 순서는 처음 나온 순서다.
 
-    통계는 농도가 있는 행만으로 낸다. 미검출과 음의 농도는 n_quantified 에서 빠진다.
+    통계는 농도가 있는 행만으로 낸다. 미검출(n_not_detected)과 음의 농도(n_below_zero)는
+    n_quantified 에서 빠지고 따로 센다. fill 을 주면 미검출 행이 그 값으로 통계에 들어가고
+    n_filled 로 센다. 음의 농도는 fill 과 상관없이 빠진다.
     표준 범위 밖에서 외삽한 값은 평균에 들어가고 n_out_of_range 로 따로 센다.
     condition 이 빈 행은 들어가지 않는다.
     """
@@ -177,20 +194,33 @@ def summarize_concentrations(
         values = [
             s["concentration"] for s in group if s.get("concentration") is not None
         ]
+        n_quantified = len(values)
+        n_not_detected = sum(1 for s in group if s.get("area") is None)
+        if fill is not None:
+            values += [fill] * n_not_detected
         mean, sd, sem, cv = _describe(values)
         rows.append(
             {
                 "condition": condition,
                 "peak_name": peak_name,
                 "n_total": len(group),
-                "n_quantified": len(values),
+                "n_quantified": n_quantified,
+                "n_not_detected": n_not_detected,
+                "n_below_zero": sum(1 for s in group if s.get("flag") == NEGATIVE_FLAG),
+                "n_filled": len(values) - n_quantified,
                 "n_out_of_range": sum(
                     1
                     for s in group
                     if s.get("concentration") is not None
                     and s.get("flag") in OUT_OF_RANGE_FLAGS
                 ),
-                "n_below_loq": sum(1 for v in values if loq is not None and v < loq),
+                "n_below_loq": sum(
+                    1
+                    for s in group
+                    if s.get("concentration") is not None
+                    and loq is not None
+                    and s["concentration"] < loq
+                ),
                 "mean_concentration": mean,
                 "sd_concentration": sd,
                 "sem_concentration": sem,
