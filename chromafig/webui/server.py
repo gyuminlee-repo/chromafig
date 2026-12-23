@@ -14,7 +14,10 @@ Endpoints:
                                 field, value}, ...]}; a batch applies all or none
     POST /api/peaks             {definitions: [{name, lo, hi, was?}]}; was is the old name
                                 of a renamed peak, whose calibration choice moves along
-    GET  /api/figure?kind=chromatogram|quant&peak=<name>   image/svg+xml
+    GET  /api/figure?kind=chromatogram|quant|calibration|concentration&peak=<name>
+                                image/svg+xml
+    POST /api/figure-options    {order?, labels?, colors?, hidden?, show_n?, size?,
+                                custom_mm?}  condition list and width of the figures
     POST /api/save              {output_dir, overwrite?}
     GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm>&bw=<nm>
     GET  /api/peaks-of?id=<injection>
@@ -29,6 +32,7 @@ Endpoints:
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import io
 import json
@@ -79,6 +83,13 @@ STATIC_FILES = {
 TEXT_FIELDS = ("sample_name", "condition")
 ROLES = samplemap.ROLES
 FIGURE_KINDS = ("chromatogram", "quant")
+# Figures that need a fitted calibration of their peak.
+CALIBRATED_KINDS = ("calibration", "concentration")
+# Final width of saved figures: journal column presets in mm, a custom width or "auto",
+# which sizes each figure to its content as before.
+FIGURE_WIDTHS_MM = {"85": 85.0, "130": 130.0, "180": 180.0}
+FIGURE_SIZES = (*FIGURE_WIDTHS_MM, "custom", "auto")
+MAX_DISPLAY_NAME_CHARS = 60
 SOURCES = ("aia", "dad")
 VIEW_MODES = ("overlay", "stack")
 LABEL_SOURCES = ("condition", "sample", "both")
@@ -129,6 +140,7 @@ class AppState:
         self.concentration_unit = ""
         # Error bar of the quantification figure: one of figure.ERROR_BARS.
         self.error_bar = "sd"
+        self.figure_options = _default_figure_options()
         # A saved session that matches the open sequence and has not been restored yet.
         self.session_offer: dict | None = None
         # What the last restore applied, shown once on the page.
@@ -258,14 +270,15 @@ class AppState:
         self._apply_session(session_file, data)
 
     def edit_count(self) -> int:
-        """Edits that a reload would lose: changed fields, peaks, calibrations, unit."""
+        """Edits that a reload would lose: changed fields, peaks, calibrations, unit and
+        figure options."""
         return _count_edits(
             self.injections,
             self.edits,
             len(self.definitions),
             len(self.calibrations),
             self.concentration_unit,
-        )
+        ) + _figure_option_edits(self.figure_options)
 
     def _find_session(self, seq_dir: str) -> dict | None:
         """The newest saved session for seq_dir in its remembered or default output
@@ -314,7 +327,7 @@ class AppState:
             len(data.get("peak_definitions") or []),
             len(data.get("calibration") or {}),
             data.get("concentration_unit") or "",
-        )
+        ) + _figure_option_edits(data.get("figure") or {})
 
     def _apply_session(self, path: str, data: dict) -> None:
         """Replace edits, peaks, calibrations, unit and colours with the saved ones.
@@ -324,6 +337,7 @@ class AppState:
             list(self.definitions),
             dict(self.calibrations),
             self.concentration_unit,
+            copy.deepcopy(self.figure_options),
         )
         unknown: list[str] = []
         try:
@@ -358,10 +372,19 @@ class AppState:
             self.set_unit(data.get("concentration_unit") or "")
             saved_bar = (data.get("figure") or {}).get("error_bar")
             self.error_bar = saved_bar if saved_bar in figure.ERROR_BARS else "sd"
-        except ApiError as exc:
-            self.edits, self.definitions, self.calibrations, self.concentration_unit = (
-                before
+            saved_figure = data.get("figure") or {}
+            self.figure_options = _default_figure_options()
+            self.set_figure_options(
+                {k: saved_figure[k] for k in self.figure_options if k in saved_figure}
             )
+        except ApiError as exc:
+            (
+                self.edits,
+                self.definitions,
+                self.calibrations,
+                self.concentration_unit,
+                self.figure_options,
+            ) = before
             raise ApiError(f"Cannot restore {path}: {exc}") from exc
         seq_dir = self.require_open()
         saved_out = data.get("output_dir")
@@ -450,6 +473,7 @@ class AppState:
             self.calibrations = {}
             self.concentration_unit = ""
             self.error_bar = "sd"
+            self.figure_options = _default_figure_options()
             self.warnings = notes
             self.acquisition = acquisition
             self.error = None
@@ -666,6 +690,138 @@ class AppState:
             "y": _floats(fitted.predict(float(x)) for x in xs),
         }
         return payload
+
+    def set_figure_options(self, body: object) -> None:
+        """Change the condition list or width of the figures. Keys left out keep their
+        value; a bad value changes nothing."""
+        self.require_open()
+        if not isinstance(body, dict):
+            raise ApiError("Figure options must be a JSON object.")
+        unknown = sorted(set(body) - set(self.figure_options))
+        if unknown:
+            raise ApiError(f"Unknown figure option(s): {', '.join(unknown)}.")
+        new = copy.deepcopy(self.figure_options)
+        for key in ("order", "hidden"):
+            if key in body:
+                new[key] = _condition_list(body[key], key)
+        if "labels" in body:
+            new["labels"] = {
+                c: label
+                for c, label in _condition_map(body["labels"], "labels").items()
+                if label
+            }
+            for c, label in new["labels"].items():
+                if len(label) > MAX_DISPLAY_NAME_CHARS:
+                    raise ApiError(
+                        f"The display name of {c} is longer than "
+                        f"{MAX_DISPLAY_NAME_CHARS} characters."
+                    )
+        if "colors" in body:
+            new["colors"] = {
+                c: _hex_color(color)
+                for c, color in _condition_map(body["colors"], "colors").items()
+                if color
+            }
+        if "show_n" in body:
+            if not isinstance(body["show_n"], bool):
+                raise ApiError("show_n must be true or false.")
+            new["show_n"] = body["show_n"]
+        if "size" in body:
+            if body["size"] not in FIGURE_SIZES:
+                raise ApiError(f"size must be one of {', '.join(FIGURE_SIZES)}.")
+            new["size"] = body["size"]
+        if "custom_mm" in body:
+            width = _number(body["custom_mm"], "custom_mm")
+            if not figure.MIN_WIDTH_MM <= width <= figure.MAX_WIDTH_MM:
+                raise ApiError(
+                    f"The custom width must be {figure.MIN_WIDTH_MM:g} to "
+                    f"{figure.MAX_WIDTH_MM:g} mm, got {width:g}."
+                )
+            new["custom_mm"] = width
+        self.figure_options = new
+
+    def figure_width_mm(self) -> float | None:
+        size = self.figure_options["size"]
+        if size == "auto":
+            return None
+        if size == "custom":
+            return float(self.figure_options["custom_mm"])
+        return FIGURE_WIDTHS_MM[size]
+
+    def figure_rank(self, condition: str) -> int:
+        """Place of a condition in the figure order; conditions the user has not placed
+        follow in the order they first appear."""
+        order = self.figure_options["order"]
+        return order.index(condition) if condition in order else len(order)
+
+    def in_figure_order(self, rows: list[dict]) -> list[dict]:
+        return sorted(rows, key=lambda r: self.figure_rank(r["condition"]))
+
+    def figure_conditions(self) -> list[dict]:
+        """Sample conditions the figures draw, in figure order, with display name, colour
+        and hidden flag. A hidden condition takes no colour from the palette."""
+        seen = dict.fromkeys(
+            self.edits[i].condition
+            for i in self.included()
+            if self.edits[i].role == "sample" and self.edits[i].condition
+        )
+        options = self.figure_options
+        hidden = set(options["hidden"])
+        colors = figure.palette()
+        out = []
+        slot = 0
+        for condition in sorted(seen, key=self.figure_rank):
+            custom = options["colors"].get(condition)
+            default = None
+            if condition not in hidden:
+                default = colors[slot % len(colors)]
+                slot += 1
+            out.append(
+                {
+                    "condition": condition,
+                    "label": options["labels"].get(condition, ""),
+                    "color": custom or default,
+                    "custom_color": custom is not None,
+                    "hidden": condition in hidden,
+                }
+            )
+        return out
+
+    def figure_style(self) -> dict:
+        """Display names, colours, n line and width every condition figure uses."""
+        return {
+            "labels": dict(self.figure_options["labels"]),
+            "colors": {
+                c["condition"]: c["color"]
+                for c in self.figure_conditions()
+                if not c["hidden"]
+            },
+            "show_n": self.figure_options["show_n"],
+            "width_mm": self.figure_width_mm(),
+        }
+
+    def concentration_summary(self, payload: dict) -> list[dict]:
+        """Concentration per condition of a fitted calibration payload, in figure order."""
+        return self.in_figure_order(
+            peaks.summarize_concentrations(
+                payload["samples"], payload["peak"], payload["fit"]["loq"]
+            )
+        )
+
+    def concentration_figure(self, payload: dict, error_bar: str):
+        hidden = set(self.figure_options["hidden"])
+        return figure.concentration_bar(
+            [
+                r
+                for r in self.concentration_summary(payload)
+                if r["condition"] not in hidden
+            ],
+            [s for s in payload["samples"] if s["condition"] not in hidden],
+            payload["fit"],
+            payload["peak"],
+            payload["unit"],
+            {**self.figure_style(), "error": error_bar},
+        )
 
     def map_preview(self, text: object) -> dict:
         """대응표의 열 이름, 행 수, 앞 세 행과 추정한 열 선택."""
@@ -1124,6 +1280,12 @@ class AppState:
             "concentration_unit": self.concentration_unit,
             "error_bar": self.error_bar,
             "error_bars": list(figure.ERROR_BARS),
+            "figure_options": {
+                **copy.deepcopy(self.figure_options),
+                "width_mm": self.figure_width_mm(),
+                "sizes": list(FIGURE_SIZES),
+            },
+            "figure_conditions": self.figure_conditions(),
             "injections": rows,
             "unassigned": sum(1 for r in rows if not r["condition"]),
             "definitions": report,
@@ -1132,8 +1294,10 @@ class AppState:
     def figure_set(self, show_standards: bool) -> tuple[list[str], dict[str, str]]:
         """Injections a chromatogram or quant figure draws, and the role of each standard
         and blank among them. Only samples by default; show_standards adds standards and
-        blanks, which the figures draw in grey."""
-        included = self.included()
+        blanks, which the figures draw in grey. Conditions hidden in the figure condition
+        list are left out."""
+        hidden = set(self.figure_options["hidden"])
+        included = [i for i in self.included() if self.edits[i].condition not in hidden]
         if not show_standards:
             return [i for i in included if self.edits[i].role == "sample"], {}
         return included, {
@@ -1144,8 +1308,9 @@ class AppState:
         self, views: list[Injection], definition: PeakDefinition, show_standards: bool
     ):
         drawn, reference = self.figure_set(show_standards)
+        ordered = sorted(views, key=lambda v: self.figure_rank(v.condition))
         return figure.chromatogram_overlay(
-            views, definition, drawn, {"reference": reference}
+            ordered, definition, drawn, {**self.figure_style(), "reference": reference}
         )
 
     def error_bar_of(self, value: object) -> str:
@@ -1168,14 +1333,20 @@ class AppState:
         hits = [
             h for h in peaks.select(views, [definition]) if h.injection_id in wanted
         ]
-        rows = _drop_unassigned(peaks.summarize(hits, views, drawn))
+        rows = self.in_figure_order(
+            _drop_unassigned(peaks.summarize(hits, views, drawn))
+        )
         # A condition is grey only when no sample shares it.
         sample_conditions = {
             self.edits[i].condition for i in drawn if i not in reference
         }
         grey = {self.edits[i].condition for i in reference} - sample_conditions
         return figure.quant_bar(
-            rows, definition.name, hits, views, {"reference": grey, "error": error_bar}
+            rows,
+            definition.name,
+            hits,
+            views,
+            {**self.figure_style(), "reference": grey, "error": error_bar},
         )
 
     def build_figure(
@@ -1189,14 +1360,18 @@ class AppState:
         """Build a matplotlib Figure. Call inside _styled() so the style applies."""
         self.require_open()
         bar = self.error_bar_of(error_bar)
-        if kind == "calibration":
+        if kind in CALIBRATED_KINDS:
             payload = self.calibration_of(peak_name)
             if payload["fit"] is None:
                 raise ApiError(payload["error"])
-            return figure.calibration_curve(payload, {"annotate": annotate})
+            if kind == "concentration":
+                return self.concentration_figure(payload, bar)
+            return figure.calibration_curve(
+                payload, {"annotate": annotate, "width_mm": self.figure_width_mm()}
+            )
         if kind not in FIGURE_KINDS:
             raise ApiError(
-                f"kind must be one of {', '.join((*FIGURE_KINDS, 'calibration'))}."
+                f"kind must be one of {', '.join((*FIGURE_KINDS, *CALIBRATED_KINDS))}."
             )
         definition = self.definition(peak_name)
         views = self.views()
@@ -1215,15 +1390,22 @@ class AppState:
         peak_columns, peak_rows = export.build_peaks_rows(
             views, hits, included, wavelength, self.definitions
         )
-        summary_rows = _drop_unassigned(peaks.summarize(hits, views, included))
+        summary_rows = self.in_figure_order(
+            _drop_unassigned(peaks.summarize(hits, views, included))
+        )
         summary_columns, summary_values = export.build_summary_rows(summary_rows)
         concentrations: dict[str, dict] = {}
+        concentration_summary: dict[str, dict] = {}
         for definition in self.definitions:
             payload = self.calibration_of(definition.name)
             if payload["fit"] is None:
                 continue
             columns, rows = export.build_concentrations_rows(payload)
             concentrations[definition.name] = {"columns": columns, "rows": rows}
+            columns, rows = export.build_concentration_summary_rows(
+                self.concentration_summary(payload), payload
+            )
+            concentration_summary[definition.name] = {"columns": columns, "rows": rows}
         return cast(
             dict,
             _json_safe(
@@ -1231,6 +1413,7 @@ class AppState:
                     "peaks": {"columns": peak_columns, "rows": peak_rows},
                     "summary": {"columns": summary_columns, "rows": summary_values},
                     "concentrations": concentrations,
+                    "concentration_summary": concentration_summary,
                 }
             ),
         )
@@ -1263,14 +1446,22 @@ class AppState:
         ]
         for c in calibrated:
             planned += [
-                out / f"{c['peak']}_calibration.{ext}" for ext in ("svg", "png", "csv")
-            ] + [out / f"{c['peak']}_concentrations.csv"]
+                out / f"{c['peak']}_{kind}.{ext}"
+                for kind in CALIBRATED_KINDS
+                for ext in ("svg", "png")
+            ] + [
+                out / f"{c['peak']}_calibration.csv",
+                out / f"{c['peak']}_concentrations.csv",
+                out / f"{c['peak']}_concentration_summary.csv",
+            ]
         _check_overwrite(planned, out, overwrite)
 
         views = self.views()
         included = self.included()
         hits = self.hits(views)
-        summary = _drop_unassigned(peaks.summarize(hits, views, included))
+        summary = self.in_figure_order(
+            _drop_unassigned(peaks.summarize(hits, views, included))
+        )
         with _writing(out):
             out.mkdir(parents=True, exist_ok=True)
             written: list[str] = []
@@ -1297,9 +1488,17 @@ class AppState:
             for c in calibrated:
                 with _styled():
                     written += figure.save(
-                        figure.calibration_curve(c, {"annotate": annotate}),
+                        figure.calibration_curve(
+                            c,
+                            {"annotate": annotate, "width_mm": self.figure_width_mm()},
+                        ),
                         out,
                         f"{c['peak']}_calibration",
+                    )
+                    written += figure.save(
+                        self.concentration_figure(c, bar),
+                        out,
+                        f"{c['peak']}_concentration",
                     )
                 written.append(
                     export.write_calibration_csv(
@@ -1309,6 +1508,13 @@ class AppState:
                 written.append(
                     export.write_concentrations_csv(
                         str(out / f"{c['peak']}_concentrations.csv"), c
+                    )
+                )
+                written.append(
+                    export.write_concentration_summary_csv(
+                        str(out / f"{c['peak']}_concentration_summary.csv"),
+                        self.concentration_summary(c),
+                        c,
                     )
                 )
             session_path = out / SESSION_FILE
@@ -1357,7 +1563,7 @@ class AppState:
                 name: {"model": m, "weight": w}
                 for name, (m, w) in self.calibrations.items()
             },
-            "figure": {"error_bar": error_bar},
+            "figure": {"error_bar": error_bar, **copy.deepcopy(self.figure_options)},
             "style": None,
             "statistics": {"enabled": False},
             "output_dir": output_dir,
@@ -1462,6 +1668,46 @@ def _count_edits(
             )
         )
     return count
+
+
+def _default_figure_options() -> dict:
+    """Figure condition list and width: order and hidden hold conditions, labels and
+    colors map a condition to its display name and #rrggbb colour."""
+    return {
+        "order": [],
+        "labels": {},
+        "colors": {},
+        "hidden": [],
+        "show_n": True,
+        "size": "180",
+        "custom_mm": 85.0,
+    }
+
+
+def _figure_option_edits(options: dict) -> int:
+    """Figure options that differ from the defaults; keys a saved session lacks count 0."""
+    default = _default_figure_options()
+    count = sum(len(options.get(k) or ()) for k in ("labels", "colors", "hidden"))
+    return count + sum(
+        1
+        for k in ("order", "show_n", "size")
+        if options.get(k, default[k]) != default[k]
+    )
+
+
+def _condition_list(value: object, name: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ApiError(f"{name} must be a list of conditions.")
+    return list(dict.fromkeys(value))
+
+
+def _condition_map(value: object, name: str) -> dict[str, str]:
+    """A condition to text map; null values become empty text."""
+    if not isinstance(value, dict) or not all(
+        isinstance(v, str) or v is None for v in value.values()
+    ):
+        raise ApiError(f"{name} must map each condition to text.")
+    return {str(k): (v or "").strip() for k, v in value.items()}
 
 
 def _flag(value: str) -> bool:
@@ -1684,7 +1930,7 @@ def render_svg(
     with state.lock, _styled():
         fig = state.build_figure(kind, peak_name, show_standards, annotate, error_bar)
         buf = io.BytesIO()
-        with matplotlib.rc_context({"svg.fonttype": "none"}):
+        with matplotlib.rc_context(figure.save_rc(fig)):
             fig.savefig(buf, format="svg")
     return buf.getvalue()
 
@@ -1848,6 +2094,9 @@ class Handler(BaseHTTPRequestHandler):
                             body.get("peak"), body.get("model"), body.get("weight")
                         )
                         self._json(HTTPStatus.OK, payload)
+                    elif url.path == "/api/figure-options":
+                        state.set_figure_options(body)
+                        self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/unit":
                         state.set_unit(body.get("unit"))
                         self._json(HTTPStatus.OK, state.snapshot())

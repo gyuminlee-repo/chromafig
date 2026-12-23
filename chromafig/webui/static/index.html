@@ -285,6 +285,8 @@
             <div class="seg" role="radiogroup" aria-label="Figure kind">
               <button type="button" class="seg__item" data-kind="chromatogram" aria-pressed="true">Chromatogram</button>
               <button type="button" class="seg__item" data-kind="quant" aria-pressed="false">Quantification</button>
+              <button type="button" class="seg__item" data-kind="concentration" aria-pressed="false" disabled
+                      title="Needs a calibration of this peak: at least three included standards with a concentration and the peak detected.">Concentration</button>
             </div>
             <label class="field">
               <span class="field__label">Error bars</span>
@@ -294,8 +296,31 @@
                 <option value="ci95">95 % CI</option>
               </select>
             </label>
+            <label class="field">
+              <span class="field__label">Width</span>
+              <select id="fig-size" class="input" title="Final width of every saved figure. Text keeps its size in points, so the file goes into the journal layout without scaling.">
+                <option value="85">85 mm (1 column)</option>
+                <option value="130">130 mm (1.5 column)</option>
+                <option value="180">180 mm (2 column)</option>
+                <option value="custom">Custom</option>
+                <option value="auto">Auto (fit content)</option>
+              </select>
+            </label>
+            <label class="field" id="fig-custom-field" hidden>
+              <span class="field__label">Width (mm)</span>
+              <input id="fig-custom" class="input input--num" type="number" min="40" max="260" step="1">
+            </label>
           </div>
-          <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
+          <div class="viewer__body">
+            <figure class="viewer__canvas" id="figure" aria-live="polite"></figure>
+            <aside class="conds" id="conds" aria-labelledby="h-conds">
+              <h3 class="conds__title" id="h-conds">Conditions</h3>
+              <p class="hint conds__hint">Drag a row or use the arrows to reorder. Order, names, colours and Hide apply to every figure; the order also sets summary.csv.</p>
+              <label class="toggle"><input type="checkbox" id="cond-show-n"> Show n under labels</label>
+              <ol class="conds__list" id="cond-list"></ol>
+              <p class="hint conds__hint" id="fig-size-note"></p>
+            </aside>
+          </div>
         </div>
 
         <div class="panel calib" id="calib" hidden>

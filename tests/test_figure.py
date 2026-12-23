@@ -84,7 +84,9 @@ def _overlap_px(a, b):
     return min(a.x1, b.x1) - max(a.x0, b.x0), min(a.y1, b.y1) - max(a.y0, b.y0)
 
 
-class FigureTests(unittest.TestCase):
+class FigureCase(unittest.TestCase):
+    """Style, a peak window and the overlap check; holds no tests of its own."""
+
     def assert_no_text_overlap(self, fig):
         boxes = _drawn_text_boxes(fig, _draw(fig))
         clashes = []
@@ -114,6 +116,8 @@ class FigureTests(unittest.TestCase):
     def tearDown(self):
         self._rc.__exit__(None, None, None)
 
+
+class FigureTests(FigureCase):
     def test_include_drops_a_trace(self):
         injections = [
             _injection("a.D", "0"),

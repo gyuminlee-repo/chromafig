@@ -157,6 +157,7 @@ function render(snap) {
   renderUnassigned(snap.unassigned);
   renderTable(snap);
   renderDefinitions(snap.definitions);
+  renderFigureOptions(snap);
   renderViewer(snap.definitions);
   renderSignal();
   scheduleResults();
@@ -196,6 +197,9 @@ function resultTables(data) {
   ];
   for (const [peak, table] of Object.entries(data.concentrations || {})) {
     tables.push({ id: `concentrations:${peak}`, label: `${peak} concentrations`, table });
+  }
+  for (const [peak, table] of Object.entries(data.concentration_summary || {})) {
+    tables.push({ id: `concentration-summary:${peak}`, label: `${peak} by condition`, table });
   }
   return tables;
 }
@@ -776,7 +780,7 @@ function scheduleFigure() {
 
 async function fetchSvg(kind, peak) {
   const query = new URLSearchParams({ kind, peak });
-  if (kind === "quant") query.set("error", app.view.error);
+  if (kind === "quant" || kind === "concentration") query.set("error", app.view.error);
   const text = await api("GET", `/api/figure?${query}`);
   const svg = new DOMParser().parseFromString(text, "image/svg+xml").documentElement;
   if (svg.nodeName !== "svg") throw new Error("The server returned a figure that is not SVG.");
@@ -805,6 +809,129 @@ async function loadFigure() {
   }
 }
 
+/* Figure condition list and width. Every change goes to the server, which keeps it in the
+   session and returns the snapshot; the list is rebuilt only when its content changes. */
+async function postFigureOptions(body) {
+  await run(async () => render(await api("POST", "/api/figure-options", body)));
+}
+
+function moveCondition(conditions, from, to) {
+  if (to < 0 || to >= conditions.length || from === to) return;
+  const order = conditions.map((c) => c.condition);
+  const [moved] = order.splice(from, 1);
+  order.splice(to, 0, moved);
+  postFigureOptions({ order });
+}
+
+function renderFigureOptions(snap) {
+  const options = snap.figure_options;
+  if (document.activeElement !== $("#fig-size")) $("#fig-size").value = options.size;
+  $("#fig-custom-field").hidden = options.size !== "custom";
+  if (document.activeElement !== $("#fig-custom")) $("#fig-custom").value = String(options.custom_mm);
+  $("#cond-show-n").checked = options.show_n;
+  $("#fig-size-note").textContent =
+    options.width_mm === null
+      ? "Auto: each figure is sized to its content, so its print width varies."
+      : `Saved figures are ${options.width_mm} mm (${(options.width_mm / 25.4).toFixed(2)} in) wide; text stays at the style size in points. Long labels wrap.`;
+  const conditions = snap.figure_conditions;
+  const shape = JSON.stringify(conditions);
+  if (shape === app.conditionShape) return;
+  app.conditionShape = shape;
+  const list = $("#cond-list");
+  if (conditions.length === 0) {
+    list.replaceChildren(el("li", { className: "viewer__empty" }, "No included sample has a condition yet."));
+    return;
+  }
+  const items = conditions.map((c, index) => {
+    const name = c.label || c.condition;
+    return el(
+      "li",
+      {
+        className: `cond${c.hidden ? " is-hidden" : ""}`,
+        draggable: true,
+        dataset: { condition: c.condition },
+        ondragstart: (event) => {
+          event.dataTransfer.setData("text/plain", String(index));
+          event.dataTransfer.effectAllowed = "move";
+        },
+        ondragover: (event) => event.preventDefault(),
+        ondrop: (event) => {
+          event.preventDefault();
+          moveCondition(conditions, Number(event.dataTransfer.getData("text/plain")), index);
+        },
+      },
+      el("span", { className: "cond__grip", "aria-hidden": "true" }, "\u2807"),
+      el("input", {
+        type: "color",
+        className: "cond__color",
+        value: c.color || "#cccccc",
+        disabled: c.hidden,
+        title: c.hidden ? "Hidden conditions take no colour" : `Colour of ${name}`,
+        "aria-label": `Colour of ${c.condition}`,
+        onchange: (event) => postFigureOptions({ colors: { ...options.colors, [c.condition]: event.target.value } }),
+      }),
+      el("input", {
+        type: "text",
+        className: "input input--cell cond__label",
+        value: c.label,
+        placeholder: c.condition,
+        maxLength: 60,
+        title: `Display name of ${c.condition} in figures; empty uses the condition`,
+        "aria-label": `Display name of ${c.condition}`,
+        onchange: (event) => postFigureOptions({ labels: { ...options.labels, [c.condition]: event.target.value.trim() } }),
+      }),
+      el(
+        "label",
+        { className: "toggle cond__hide" },
+        el("input", {
+          type: "checkbox",
+          checked: c.hidden,
+          "aria-label": `Hide ${c.condition}`,
+          onchange: (event) => {
+            const hidden = options.hidden.filter((h) => h !== c.condition);
+            if (event.target.checked) hidden.push(c.condition);
+            postFigureOptions({ hidden });
+          },
+        }),
+        "Hide",
+      ),
+      el(
+        "span",
+        { className: "cond__moves" },
+        el("button", { type: "button", className: "btn btn--ghost cond__move", disabled: index === 0, "aria-label": `Move ${c.condition} up`, onclick: () => moveCondition(conditions, index, index - 1) }, "\u2191"),
+        el("button", { type: "button", className: "btn btn--ghost cond__move", disabled: index === conditions.length - 1, "aria-label": `Move ${c.condition} down`, onclick: () => moveCondition(conditions, index, index + 1) }, "\u2193"),
+        c.custom_color
+          ? el("button", { type: "button", className: "btn btn--ghost cond__move", title: "Back to the default colour", "aria-label": `Default colour for ${c.condition}`, onclick: () => postFigureOptions({ colors: { ...options.colors, [c.condition]: null } }) }, "\u21ba")
+          : null,
+      ),
+    );
+  });
+  list.replaceChildren(...items);
+}
+
+$("#fig-size").addEventListener("change", (event) => postFigureOptions({ size: event.target.value }));
+$("#fig-custom").addEventListener("change", (event) =>
+  postFigureOptions({ size: "custom", custom_mm: Number(event.target.value) }),
+);
+$("#cond-show-n").addEventListener("change", (event) => postFigureOptions({ show_n: event.target.checked }));
+
+/* The Concentration figure needs a fit of the previewed peak; without one it falls back to
+   the area figure. */
+function setConcentrationAvailable(available) {
+  const button = $("#viewer [data-kind=concentration]");
+  button.disabled = !available;
+  if (!available && app.view.kind === "concentration") selectKind("quant");
+}
+
+function selectKind(kind) {
+  app.view.kind = kind;
+  for (const other of document.querySelectorAll("#viewer [data-kind]")) {
+    other.setAttribute("aria-pressed", String(other.dataset.kind === kind));
+  }
+  $("#view-error").disabled = kind === "chromatogram";
+  scheduleFigure();
+}
+
 /* Calibration of the peak chosen in the figure preview: standards, model comparison,
    fitted curve and sample concentrations. */
 const calib = { ticket: 0, timer: null };
@@ -826,6 +953,7 @@ async function loadCalibration(change) {
       : await api("GET", `/api/calibration?${new URLSearchParams({ peak })}`);
     if (ticket !== calib.ticket) return;
     renderCalibration(data);
+    setConcentrationAvailable(Boolean(data.fit));
     scheduleResults();
     const svg = data.fit ? await fetchSvg("calibration", peak) : "";
     if (ticket !== calib.ticket) return;
@@ -2442,14 +2570,7 @@ $("#view-peak").addEventListener("change", (event) => {
 
 // Only the figure-kind buttons: the Overlay and Stack buttons of step 03 are .seg__item as well.
 for (const button of document.querySelectorAll("#viewer [data-kind]")) {
-  button.addEventListener("click", () => {
-    app.view.kind = button.dataset.kind;
-    for (const other of document.querySelectorAll("#viewer [data-kind]")) {
-      other.setAttribute("aria-pressed", String(other === button));
-    }
-    $("#view-error").disabled = app.view.kind !== "quant";
-    scheduleFigure();
-  });
+  button.addEventListener("click", () => selectKind(button.dataset.kind));
 }
 
 $("#view-error").addEventListener("change", (event) => {

@@ -149,7 +149,7 @@ class ErrorBarTest(_OptionsCase):
         out = os.path.join(self.tmp, "out")
         self.call("POST", "/api/save", {"output_dir": out, "error_bar": "ci95"})
         with open(os.path.join(out, "chromafig.json"), encoding="utf-8") as fh:
-            self.assertEqual(json.load(fh)["figure"], {"error_bar": "ci95"})
+            self.assertEqual(json.load(fh)["figure"]["error_bar"], "ci95")
         with open(os.path.join(out, "Peak A_quant.svg"), encoding="utf-8") as fh:
             self.assertIn("95 % CI", fh.read())
         self.assertEqual(self.call("GET", "/api/injections")["error_bar"], "ci95")

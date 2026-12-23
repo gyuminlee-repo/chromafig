@@ -275,6 +275,7 @@ class PageTest(ServerCase):
                 "stack": "true",
                 "chromatogram": "true",
                 "quant": "false",
+                "concentration": "false",
             },
         )
         self.assertEqual(state["afterQuant"]["kind"], "quant")
@@ -286,6 +287,7 @@ class PageTest(ServerCase):
                 "stack": "true",
                 "chromatogram": "false",
                 "quant": "true",
+                "concentration": "false",
             },
         )
         self.assertTrue(state["svg"], state["message"])
@@ -528,6 +530,78 @@ class PageTest(ServerCase):
         )
         self.assertEqual(state["copied"], "trp 0\ttrp 5\n100.0\t")
         self.assertIn("1 excluded", state["note"])
+
+    def test_condition_list_reorders_hides_and_sets_the_width(self) -> None:
+        self.load()
+        state = self.js(
+            """
+            let done = null;
+            const original = postFigureOptions;
+            postFigureOptions = (body) => (done = original(body));
+            const names = () => [...document.querySelectorAll("#cond-list .cond")].map((li) => li.dataset.condition);
+            const before = names();
+            document.querySelector('[aria-label="Move trp 0 down"]').click();
+            await done;
+            const afterMove = names();
+            const hide = document.querySelector('[aria-label="Hide trp 5"]');
+            hide.checked = true;
+            hide.dispatchEvent(new Event("change"));
+            await done;
+            const size = document.querySelector("#fig-size");
+            size.value = "85";
+            size.dispatchEvent(new Event("change"));
+            await done;
+            return {
+              before,
+              afterMove,
+              hidden: document.querySelector('#cond-list [data-condition="trp 5"]').classList.contains("is-hidden"),
+              note: document.querySelector("#fig-size-note").textContent,
+              concentration: document.querySelector('[data-kind="concentration"]').disabled,
+            };
+            """
+        )
+        self.assertEqual(state["before"], ["trp 0", "trp 5"])
+        self.assertEqual(state["afterMove"], ["trp 5", "trp 0"])
+        self.assertTrue(state["hidden"])
+        self.assertIn("85 mm", state["note"])
+        self.assertTrue(state["concentration"])
+        options = self.call("GET", "/api/injections")["figure_options"]
+        self.assertEqual(
+            (options["order"], options["hidden"], options["size"]),
+            (["trp 5", "trp 0"], ["trp 5"], "85"),
+        )
+
+    def test_concentration_kind_opens_once_the_peak_has_a_fit(self) -> None:
+        self.load()
+        for injection_id, conc in ((IDS[0], 10.0), (IDS[1], 12.0), (IDS[3], 9.0)):
+            for field, value in (("role", "standard"), ("concentration", conc)):
+                self.call(
+                    "POST",
+                    "/api/edit",
+                    {"injection_id": injection_id, "field": field, "value": value},
+                )
+        state = self.js(
+            """
+            render(await api("GET", "/api/injections"));
+            await loadCalibration();
+            const button = document.querySelector('[data-kind="concentration"]');
+            const enabled = !button.disabled;
+            button.click();
+            clearTimeout(app.figureTimer);
+            await loadFigure();
+            return { enabled, kind: app.view.kind, error: document.querySelector("#view-error").disabled,
+                     svg: document.querySelector("#figure svg")?.getAttribute("aria-label") ?? null };
+            """
+        )
+        self.assertEqual(
+            state,
+            {
+                "enabled": True,
+                "kind": "concentration",
+                "error": False,
+                "svg": "concentration for Peak A",
+            },
+        )
 
 
 if __name__ == "__main__":

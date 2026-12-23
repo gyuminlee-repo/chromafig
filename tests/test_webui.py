@@ -830,8 +830,12 @@ class ResultsApiTest(ServerCase):
     def test_results_shape_and_rows_match_saved_csvs(self) -> None:
         self.open_and_define()
         result = self.call("GET", "/api/results")
-        self.assertEqual(set(result), {"peaks", "summary", "concentrations"})
+        self.assertEqual(
+            set(result),
+            {"peaks", "summary", "concentrations", "concentration_summary"},
+        )
         self.assertEqual(result["concentrations"], {})
+        self.assertEqual(result["concentration_summary"], {})
         for table in (result["peaks"], result["summary"]):
             self.assertIsInstance(table["columns"], list)
             self.assertIsInstance(table["rows"], list)

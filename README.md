@@ -98,7 +98,10 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
 4. Define one or more peaks: drag a window on the overlaid chromatogram, or type the
    start and end times, and give each peak a name. Name, From and To of a defined
    peak can be edited in its row; a renamed peak keeps its calibration settings.
-   Preview the figures and choose calibration settings in the same step.
+   Preview the figures and choose calibration settings in the same step. The
+   Conditions list next to the preview sets the order, display name, colour and
+   visibility of each condition, and Width sets the final width of saved figures (see
+   Figure conditions and width below).
 5. Review the live Results tables for peaks, condition summaries and calibrated concentrations. Filter rows, sort columns or copy a table into Excel or Prism without saving files.
 6. Save the figures, CSV tables and session when the review is finished.
 
@@ -110,7 +113,7 @@ sequence, so two sequences of one project never overwrite the files of the other
 folder you last saved a sequence to is remembered for that sequence. When you open a
 sequence again, chromafig looks for its saved `chromafig.json` and offers to restore
 the names, conditions, roles, concentrations, include flags, colours, peak windows,
-calibration choices and error bar choice; it warns when an input file changed since the save. Open session
+calibration choices, error bar choice, figure condition list and figure width; it warns when an input file changed since the save. Open session
 file (or Load on an output folder) does the same for a session saved elsewhere.
 Clicking the open sequence again only scrolls to its table, and Load on the same
 folder asks before it throws edits away.
@@ -158,6 +161,26 @@ five DAD scans, a corrected apex that is not positive, an apex below 10 times th
 noise (ICH Q2 quantitation convention; noise by the DER_SNR estimate), or a signal
 that reaches half height only at the edge of the peak window.
 
+## Figure conditions and width
+
+- The Conditions list beside the figure preview holds every condition of the included
+  sample injections. Drag a row or use its arrows to change the order; the order is used
+  by every figure and by the rows of `summary.csv` and the concentration summaries.
+- Type a display name to replace the lab shorthand in the figures, for example
+  `Control` for `0`; an empty name shows the condition. The CSV files keep the
+  condition itself.
+- The colour square sets the colour of a condition in the chromatogram, quantification
+  and concentration figures; the arrow-circle button returns it to the default.
+- Hide leaves a condition out of the figures, so a group without the peak does not take
+  axis space. Hidden conditions stay in the CSV files.
+- Show n under labels adds the line `n=5 +1 missing` under each bar label, or leaves
+  it out.
+- Width fixes the final width of every saved figure: 85 mm (one column), 130 mm
+  (1.5 column), 180 mm (two columns, the default) or a custom width of 40 to 260 mm.
+  Text keeps the style size in points (9 pt tick labels), so a figure placed at that
+  width in the journal layout is not scaled. Long labels wrap to the width of their bar
+  instead of widening the figure. Auto (fit content) sizes each figure to its content.
+
 ## Output files
 
 For each peak definition `<peak>`:
@@ -167,6 +190,8 @@ For each peak definition `<peak>`:
 | `<peak>_chromatogram.svg`, `.png` | Overlaid chromatograms of the included injections around the window |
 | `<peak>_quant.svg`, `.png` | Mean peak area per condition with individual injections and the error bars chosen next to the figure kind (SD, SEM or 95 % CI from the t distribution), named above the plot |
 | `<peak>_calibration.svg`, `.png` | Standards and the fitted curve (only when the peak has a calibration) |
+| `<peak>_concentration.svg`, `.png` | Mean calibrated concentration per condition with each sample, the chosen error bars and the unit on the axis; samples outside the standard range are open circles and a dashed line marks the LOQ (only when the peak has a calibration) |
+| `<peak>_concentration_summary.csv` | One row per condition: samples, how many have a concentration, how many lie outside the standard range or below the LOQ, mean, SD, SEM and CV of the concentration, with the unit, model, weight, LOQ and fit status (only when the peak has a calibration) |
 | `<peak>_calibration.csv` | One row per standard: concentration, area, whether it was used, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ) |
 | `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, a flag for areas outside the standard range, below 0 or not detected, and the fit status and warnings of the calibration |
 
@@ -178,8 +203,8 @@ Once per run:
 | `summary.csv` | One row per condition and peak definition: counts, mean, SD, SEM and CV of the area |
 | `chromafig.json` | Session: edits, peak definitions, chosen peaks and settings |
 
-With `P` peak definitions a save writes `4P` figure files and 2 CSV files, plus two
-figure files and two CSV files for each peak that has a calibration. CSV files
+With `P` peak definitions a save writes `4P` figure files and 2 CSV files, plus four
+figure files and three CSV files for each peak that has a calibration. CSV files
 are UTF-8 with BOM so that Excel opens non-ASCII sample names correctly. SVG text is
 kept as text, not converted to paths, so it stays editable.
 

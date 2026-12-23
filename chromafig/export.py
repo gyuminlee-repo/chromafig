@@ -231,6 +231,53 @@ def build_concentrations_rows(payload: dict) -> tuple[list[str], list[list]]:
     return columns, rows
 
 
+CONCENTRATION_SUMMARY_COLUMNS = [
+    "condition",
+    "peak_name",
+    "n_total",
+    "n_quantified",
+    "n_out_of_range",
+    "n_below_loq",
+    "mean_concentration",
+    "sd_concentration",
+    "sem_concentration",
+    "cv_percent",
+]
+
+
+def write_concentration_summary_csv(
+    path: str, summary_rows: Iterable[dict], payload: dict
+) -> str:
+    columns, rows = build_concentration_summary_rows(summary_rows, payload)
+    return _write(path, columns, rows)
+
+
+def build_concentration_summary_rows(
+    summary_rows: Iterable[dict], payload: dict
+) -> tuple[list[str], list[list]]:
+    """condition 마다 1 행. 단위, 모델, 가중치, LOQ, 검량선 판정은 모든 행에 같은 값으로 넣는다."""
+    fit = payload["fit"]
+    columns = CONCENTRATION_SUMMARY_COLUMNS + [
+        "unit",
+        "model",
+        "weight",
+        "loq",
+        "fit_status",
+    ]
+    rows = [
+        [row[col] for col in CONCENTRATION_SUMMARY_COLUMNS]
+        + [
+            payload["unit"],
+            fit["model"],
+            fit["weight"],
+            fit["loq"],
+            fit.get("status", ""),
+        ]
+        for row in summary_rows
+    ]
+    return columns, rows
+
+
 def write_summary_csv(path: str, summary_rows: Iterable[dict]) -> str:
     columns, rows = build_summary_rows(summary_rows)
     return _write(path, columns, rows)

@@ -8,12 +8,16 @@ is empty belong to the unassigned group and are left out of every figure.
 
 from __future__ import annotations
 
+import functools
 import os
+import textwrap
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Literal
 
 import matplotlib
 import matplotlib.style
+from matplotlib.font_manager import FontProperties
 import matplotlib.transforms as mtransforms
 import numpy as np
 from matplotlib.axes import Axes
@@ -21,6 +25,7 @@ from matplotlib.figure import Figure
 from scipy import stats
 
 from chromafig.models import Injection, PeakDefinition, PeakHit
+from chromafig.peaks import OUT_OF_RANGE_FLAGS
 
 DEFAULT_STYLE = Path(__file__).resolve().parent / "styles" / "default.mplstyle"
 
@@ -40,6 +45,21 @@ _ERROR_TEXT = {"sd": "Mean ± SD", "sem": "Mean ± SEM", "ci95": "Mean ± 95 % C
 _REFERENCE_COLOR = "0.6"
 AREA_LABEL = "Peak area (mAU·s)"
 
+# A fixed final width (journal column) keeps the style's font size in points, because the
+# saved file is printed at that width and never scaled. Widths are in millimetres.
+MIN_WIDTH_MM = 40.0
+MAX_WIDTH_MM = 260.0
+_MM_PER_IN = 25.4
+_FIXED_HEIGHT_RATIO = 0.72
+_FIXED_MIN_HEIGHT_IN = 2.2
+# Room the y axis label and tick labels take, before the bars or the legend.
+_FIXED_AXIS_ROOM_IN = 0.9
+# Average glyph width of the sans style as a share of the font size.
+_GLYPH_WIDTH_EM = 0.6
+_MIN_WRAP_CHARS = 4
+# A figure built at a fixed width carries this label, so save writes it uncropped.
+_FIXED_LABEL = "chromafig:fixed-width"
+
 
 def apply_style(path: str | os.PathLike | None = None) -> None:
     """Apply the built-in neutral style, then the style file at path if given."""
@@ -48,9 +68,61 @@ def apply_style(path: str | os.PathLike | None = None) -> None:
         matplotlib.style.use(str(path))
 
 
-def _condition_colors(conditions: Sequence[str]) -> dict[str, str]:
+@functools.cache
+def palette() -> tuple[str, ...]:
+    """Colours of the built-in style, in cycle order, as '#rrggbb'."""
+    params = matplotlib.rc_params_from_file(
+        str(DEFAULT_STYLE), use_default_template=False
+    )
+    return tuple(params["axes.prop_cycle"].by_key()["color"])
+
+
+def _condition_colors(
+    conditions: Sequence[str], given: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Style cycle colour by position; a colour in given wins for its condition."""
     cycle = matplotlib.rcParams["axes.prop_cycle"].by_key().get("color", ["k"])
-    return {c: cycle[i % len(cycle)] for i, c in enumerate(conditions)}
+    given = given or {}
+    return {c: given.get(c) or cycle[i % len(cycle)] for i, c in enumerate(conditions)}
+
+
+def _new_figure(width_mm: float | None, auto_width_in: float) -> Figure:
+    """A constrained-layout figure; width_mm None sizes it to its content."""
+    if width_mm is None:
+        return Figure(figsize=(auto_width_in, _FIG_HEIGHT_IN), layout="constrained")
+    width_in = float(width_mm) / _MM_PER_IN
+    height_in = min(
+        _FIG_HEIGHT_IN, max(_FIXED_MIN_HEIGHT_IN, width_in * _FIXED_HEIGHT_RATIO)
+    )
+    fig = Figure(figsize=(width_in, height_in), layout="constrained")
+    fig.set_label(_FIXED_LABEL)
+    return fig
+
+
+def _wrap_chars(
+    width_in: float, size_key: Literal["xtick.labelsize", "legend.fontsize"]
+) -> int:
+    """Characters of the style font at size_key that fit in width_in."""
+    points = FontProperties(size=matplotlib.rcParams[size_key]).get_size_in_points()
+    return max(_MIN_WRAP_CHARS, int(width_in * 72 / (points * _GLYPH_WIDTH_EM)))
+
+
+def _wrap(text: str, chars: int) -> str:
+    """Wrap at spaces; a word is cut only when it is far longer than a line, because
+    'Trp2. / 5' reads worse than a word a little wider than its bar."""
+    lines = textwrap.wrap(text, chars, break_long_words=False)
+    if any(len(line) > chars * 1.5 for line in lines):
+        lines = textwrap.wrap(text, chars)
+    return "\n".join(lines) or text
+
+
+def save_rc(fig: Figure) -> dict:
+    """rcParams for writing fig: a fixed-width figure is written uncropped, so the file is
+    exactly the width it was built at."""
+    rc: dict = {"svg.fonttype": "none"}
+    if fig.get_label() == _FIXED_LABEL:
+        rc["savefig.bbox"] = "standard"
+    return rc
 
 
 def _reference_greys(conditions: Sequence[str]) -> dict[str, str]:
@@ -71,6 +143,9 @@ def chromatogram_overlay(
     """Overlay the signal of every included injection around one peak window.
 
     options['margin'] (min, default 0.25) widens the x range on both sides.
+    options['labels'] maps a condition to the name the legend shows, options['colors'] a
+    sample condition to its colour. options['width_mm'] fixes the final width; long legend
+    entries are then wrapped. Traces are drawn in the order injections arrive.
     options['reference'] maps injection ids of standards and blanks to their role (a set
     means standards). They are drawn in grey, one shade per condition and dashed for
     blanks, and take no colour from the sample palette.
@@ -81,6 +156,8 @@ def chromatogram_overlay(
     reference = (
         dict(given) if isinstance(given, dict) else dict.fromkeys(given, "standard")
     )
+    labels = options.get("labels") or {}
+    width_mm = options.get("width_mm")
     included = set(include)
     x_lo, x_hi = definition.lo - margin, definition.hi + margin
 
@@ -95,12 +172,19 @@ def chromatogram_overlay(
             dict.fromkeys(
                 inj.condition for inj in traces if inj.injection_id not in reference
             )
-        )
+        ),
+        options.get("colors"),
     )
 
-    longest = max((len(c) for c in conditions), default=0)
-    width = _OVERLAY_BASE_WIDTH_IN + _OVERLAY_WIDTH_PER_LABEL_CHAR_IN * longest
-    fig = Figure(figsize=(width, _FIG_HEIGHT_IN), layout="constrained")
+    shown = {c: labels.get(c) or c for c in conditions}
+    longest = max((len(s) for s in shown.values()), default=0)
+    fig = _new_figure(
+        width_mm, _OVERLAY_BASE_WIDTH_IN + _OVERLAY_WIDTH_PER_LABEL_CHAR_IN * longest
+    )
+    if width_mm is not None:
+        # The legend may take about a third of a fixed width.
+        chars = _wrap_chars(fig.get_figwidth() * 0.35, "legend.fontsize")
+        shown = {c: _wrap(s, chars) for c, s in shown.items()}
     ax = fig.add_subplot()
     greys = _reference_greys(
         list(
@@ -116,7 +200,7 @@ def chromatogram_overlay(
         signal = np.asarray(inj.signal, dtype=float)
         is_reference = inj.injection_id in reference
         key = (inj.condition, is_reference)
-        label = inj.condition if key not in labelled else "_nolegend_"
+        label = shown[inj.condition] if key not in labelled else "_nolegend_"
         labelled.add(key)
         ax.plot(
             time,
@@ -232,6 +316,139 @@ def view_spectra(
     return fig
 
 
+def _condition_bars(
+    entries: Sequence[dict],
+    points: dict[str, list[tuple[float, bool]]],
+    y_label: str,
+    empty_text: str,
+    options: dict,
+) -> tuple[Figure, Axes]:
+    """Bars of a mean per condition in the order entries arrive, with points and error bars.
+
+    An entry holds condition, n, mean, sd, sem and count (the text under the label). points
+    maps a condition to (value, hollow) pairs. Shared by the area and concentration figures.
+    """
+    error = options.get("error", "sd")
+    if error not in _ERROR_KINDS:
+        raise ValueError(
+            f"options['error'] must be one of {', '.join(ERROR_BARS)}, got {error!r}"
+        )
+    labels = options.get("labels") or {}
+    width_mm = options.get("width_mm")
+    show_n = options.get("show_n", True)
+    reference = set(options.get("reference", ()))
+    colors = _condition_colors(
+        [e["condition"] for e in entries if e["condition"] not in reference],
+        options.get("colors"),
+    )
+    colors |= {c: _REFERENCE_COLOR for c in reference}
+    position = {e["condition"]: i for i, e in enumerate(entries)}
+
+    fig = _new_figure(
+        width_mm,
+        max(
+            _QUANT_MIN_WIDTH_IN,
+            _QUANT_WIDTH_PER_CONDITION_IN * len(entries) + _QUANT_EXTRA_WIDTH_IN,
+        ),
+    )
+    ax = fig.add_subplot()
+
+    drawn = [(i, e) for i, e in enumerate(entries) if e["n"] > 0]
+    if drawn:
+        ax.bar(
+            [i for i, _ in drawn],
+            [e["mean"] for _, e in drawn],
+            width=0.6,
+            color=[colors[e["condition"]] for _, e in drawn],
+            alpha=0.6,
+            zorder=1,
+        )
+    for i, e in drawn:
+        spread = e["sd"] if error == "sd" else e["sem"]
+        if spread is not None and error == "ci95":
+            spread *= float(stats.t.ppf(0.975, e["n"] - 1))
+        if spread is not None:
+            ax.errorbar(
+                i,
+                e["mean"],
+                yerr=spread,
+                fmt="none",
+                ecolor="k",
+                elinewidth=0.8,
+                capsize=3,
+                zorder=2,
+            )
+
+    for condition, values in points.items():
+        if condition not in position:
+            continue
+        offsets = (
+            np.linspace(-0.12, 0.12, len(values)) if len(values) > 1 else np.zeros(1)
+        )
+        xs = position[condition] + offsets
+        for hollow in (False, True):
+            pick = [j for j, (_, h) in enumerate(values) if h is hollow]
+            if not pick:
+                continue
+            ax.scatter(
+                xs[pick],
+                [values[j][0] for j in pick],
+                s=14 if hollow else 10,
+                facecolors="none" if hollow else "k",
+                edgecolors="k",
+                linewidths=0.8 if hollow else 0,
+                zorder=3,
+            )
+
+    for i, e in enumerate(entries):
+        if e["n"] == 0:
+            ax.text(
+                i,
+                0.02,
+                empty_text,
+                transform=mtransforms.blended_transform_factory(
+                    ax.transData, ax.transAxes
+                ),
+                ha="center",
+                va="bottom",
+                rotation=90,
+                fontsize="small",
+            )
+
+    names = [labels.get(e["condition"]) or e["condition"] for e in entries]
+    if width_mm is None:
+        ticks = [f"{n}\n{e['count']}" if show_n else n for n, e in zip(names, entries)]
+        ax.set_xticks(range(len(entries)))
+        ax.set_xticklabels(
+            ticks, rotation=_QUANT_TICK_ROTATION_DEG, ha="right", rotation_mode="anchor"
+        )
+    else:
+        # At a fixed width long labels wrap to the width of one bar slot instead of
+        # growing the canvas.
+        slot = (fig.get_figwidth() - _FIXED_AXIS_ROOM_IN) / max(len(entries), 1)
+        chars = _wrap_chars(slot, "xtick.labelsize")
+        ticks = [
+            _wrap(n, chars) + (f"\n{_wrap(e['count'], chars)}" if show_n else "")
+            for n, e in zip(names, entries)
+        ]
+        ax.set_xticks(range(len(entries)))
+        ax.set_xticklabels(ticks)
+    ax.set_xlim(-0.6, max(len(entries) - 0.4, 0.6))
+    ax.set_ylim(bottom=0)
+    ax.set_ylabel(y_label)
+    # A paper figure has to say what its error bars are.
+    ax.text(
+        1.0,
+        1.01,
+        _ERROR_TEXT[error],
+        transform=ax.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize="small",
+    )
+    return fig, ax
+
+
 def quant_bar(
     summary_rows: Sequence[dict],
     peak_name: str,
@@ -245,121 +462,100 @@ def quant_bar(
     the choice is written above the plot. When hits and injections are
     given, detected areas are drawn as points; pass only hits of included
     injections so the points match the summary. options['reference'] holds the
-    conditions of standards or blanks; their bars are grey.
+    conditions of standards or blanks; their bars are grey. options['labels'] and
+    options['colors'] give a condition its display name and colour; options['show_n']
+    False leaves the n line out of the labels; options['width_mm'] fixes the final width.
     """
     options = options or {}
-    error = options.get("error", "sd")
-    if error not in _ERROR_KINDS:
-        raise ValueError(
-            f"options['error'] must be one of {', '.join(ERROR_BARS)}, got {error!r}"
-        )
-    error_key = _ERROR_KINDS[error]
-
-    reference = set(options.get("reference", ()))
     rows = [r for r in summary_rows if r["peak_name"] == peak_name and r["condition"]]
-    colors = _condition_colors(
-        [r["condition"] for r in rows if r["condition"] not in reference]
-    )
-    colors |= {c: _REFERENCE_COLOR for c in reference}
-    position = {r["condition"]: i for i, r in enumerate(rows)}
-
-    width = max(
-        _QUANT_MIN_WIDTH_IN,
-        _QUANT_WIDTH_PER_CONDITION_IN * len(rows) + _QUANT_EXTRA_WIDTH_IN,
-    )
-    fig = Figure(figsize=(width, _FIG_HEIGHT_IN), layout="constrained")
-    ax = fig.add_subplot()
-
-    drawn = [(i, r) for i, r in enumerate(rows) if r["n_detected"] > 0]
-    if drawn:
-        ax.bar(
-            [i for i, _ in drawn],
-            [r["mean_area"] for _, r in drawn],
-            width=0.6,
-            color=[colors[r["condition"]] for _, r in drawn],
-            alpha=0.6,
-            zorder=1,
-        )
-    for i, r in drawn:
-        spread = r.get(error_key)
-        if spread is not None and error == "ci95":
-            spread *= float(stats.t.ppf(0.975, r["n_detected"] - 1))
-        if spread is not None:
-            ax.errorbar(
-                i,
-                r["mean_area"],
-                yerr=spread,
-                fmt="none",
-                ecolor="k",
-                elinewidth=0.8,
-                capsize=3,
-                zorder=2,
-            )
-
-    if hits is not None and injections is not None:
-        condition_of = {inj.injection_id: inj.condition for inj in injections}
-        points: dict[str, list[float]] = {}
-        for hit in hits:
-            condition = condition_of.get(hit.injection_id, "")
-            if (
-                hit.peak_name == peak_name
-                and hit.detected
-                and hit.peak is not None
-                and condition in position
-            ):
-                points.setdefault(condition, []).append(hit.peak.area)
-        for condition, areas in points.items():
-            offsets = np.linspace(-0.12, 0.12, len(areas)) if len(areas) > 1 else [0.0]
-            ax.scatter(
-                position[condition] + np.asarray(offsets),
-                areas,
-                s=10,
-                color="k",
-                zorder=3,
-                linewidths=0,
-            )
-
-    for i, r in enumerate(rows):
-        if r["n_detected"] == 0:
-            ax.text(
-                i,
-                0.02,
-                "not detected",
-                transform=mtransforms.blended_transform_factory(
-                    ax.transData, ax.transAxes
-                ),
-                ha="center",
-                va="bottom",
-                rotation=90,
-                fontsize="small",
-            )
-
-    labels = []
+    entries = []
     for r in rows:
         count = f"n={r['n_detected']}"
         if r["n_missing"] > 0:
             count += f" +{r['n_missing']} missing"
-        labels.append(f"{r['condition']}\n{count}")
-    ax.set_xticks(range(len(rows)))
-    ax.set_xticklabels(
-        labels,
-        rotation=_QUANT_TICK_ROTATION_DEG,
-        ha="right",
-        rotation_mode="anchor",
-    )
-    ax.set_xlim(-0.6, max(len(rows) - 0.4, 0.6))
-    ax.set_ylim(bottom=0)
-    ax.set_ylabel(AREA_LABEL)
-    # A paper figure has to say what its error bars are.
-    ax.text(
-        1.0,
-        1.01,
-        _ERROR_TEXT[error],
-        transform=ax.transAxes,
-        ha="right",
-        va="bottom",
-        fontsize="small",
-    )
+        entries.append(
+            {
+                "condition": r["condition"],
+                "n": r["n_detected"],
+                "mean": r["mean_area"],
+                "sd": r["sd_area"],
+                "sem": r["sem_area"],
+                "count": count,
+            }
+        )
+    points: dict[str, list[tuple[float, bool]]] = {}
+    if hits is not None and injections is not None:
+        condition_of = {inj.injection_id: inj.condition for inj in injections}
+        for hit in hits:
+            if hit.peak_name == peak_name and hit.detected and hit.peak is not None:
+                condition = condition_of.get(hit.injection_id, "")
+                points.setdefault(condition, []).append((hit.peak.area, False))
+    fig, _ = _condition_bars(entries, points, AREA_LABEL, "not detected", options)
+    return fig
+
+
+def concentration_bar(
+    summary_rows: Sequence[dict],
+    samples: Sequence[dict],
+    fit: dict,
+    peak_name: str,
+    unit: str,
+    options: dict | None = None,
+) -> Figure:
+    """Mean calibrated concentration per condition, in the order summary_rows arrive.
+
+    summary_rows come from peaks.summarize_concentrations, samples from a calibration
+    payload. Points outside the standard range are hollow and a dashed line marks the LOQ.
+    Options are those of quant_bar.
+    """
+    options = options or {}
+    entries = []
+    for r in summary_rows:
+        count = f"n={r['n_quantified']}"
+        if r["n_total"] > r["n_quantified"]:
+            count += f" +{r['n_total'] - r['n_quantified']} no value"
+        entries.append(
+            {
+                "condition": r["condition"],
+                "n": r["n_quantified"],
+                "mean": r["mean_concentration"],
+                "sd": r["sd_concentration"],
+                "sem": r["sem_concentration"],
+                "count": count,
+            }
+        )
+    points: dict[str, list[tuple[float, bool]]] = {}
+    for s in samples:
+        if s.get("concentration") is not None:
+            points.setdefault(s["condition"], []).append(
+                (s["concentration"], s.get("flag") in OUT_OF_RANGE_FLAGS)
+            )
+    y_label = f"{peak_name} ({unit or 'concentration units'})"
+    fig, ax = _condition_bars(entries, points, y_label, "no value", options)
+    loq = fit.get("loq")
+    if loq is not None and loq > 0:
+        ax.axhline(loq, color="0.4", lw=0.8, ls="--", zorder=0)
+        ax.text(
+            1.0,
+            loq,
+            " LOQ",
+            transform=mtransforms.blended_transform_factory(ax.transAxes, ax.transData),
+            ha="left",
+            va="center",
+            fontsize="small",
+        )
+        values = [v for vs in points.values() for v, _ in vs]
+        ax.set_ylim(0, max([loq, *values]) * 1.12)
+    if any(h for vs in points.values() for _, h in vs):
+        ax.text(
+            0.0,
+            1.01,
+            "○ outside the standard range",
+            transform=ax.transAxes,
+            ha="left",
+            va="bottom",
+            fontsize="small",
+        )
     return fig
 
 
@@ -387,12 +583,13 @@ def calibration_curve(payload: dict, options: dict | None = None) -> Figure:
     concentration is above 0, because standards usually span two or more decades.
 
     The figure has no title, because journals put that in the legend. options['annotate']
-    True writes the model, the equation, R² and n inside the plot."""
+    True writes the model, the equation, R² and n inside the plot. options['width_mm']
+    fixes the final width."""
     options = options or {}
     fit = payload["fit"]
     unit = payload["unit"] or "concentration units"
     used = [s for s in payload["standards"] if s["used"]]
-    fig = Figure(figsize=(_QUANT_MIN_WIDTH_IN, _FIG_HEIGHT_IN), layout="constrained")
+    fig = _new_figure(options.get("width_mm"), _QUANT_MIN_WIDTH_IN)
     ax = fig.add_subplot()
     ax.plot(
         payload["curve"]["x"], payload["curve"]["y"], color="0.35", lw=1.0, zorder=1
@@ -435,12 +632,13 @@ def calibration_curve(payload: dict, options: dict | None = None) -> Figure:
 
 
 def save(fig: Figure, out_dir: str | os.PathLike, stem: str) -> list[str]:
-    """Write <stem>.svg then <stem>.png (300 dpi) into out_dir; return absolute paths."""
+    """Write <stem>.svg then <stem>.png (300 dpi) into out_dir; return absolute paths.
+    A figure built at a fixed width is written at exactly that width."""
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     svg_path = out / f"{stem}.svg"
     png_path = out / f"{stem}.png"
-    with matplotlib.rc_context({"svg.fonttype": "none"}):
+    with matplotlib.rc_context(save_rc(fig)):
         fig.savefig(svg_path, format="svg")
         fig.savefig(png_path, format="png", dpi=300)
     return [str(svg_path), str(png_path)]
