@@ -825,11 +825,6 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 /* uPlot skin: the library CSS is vendored as is; these rules map it onto the tokens. */
 .signal .uplot, .panel .uplot { font-family: var(--font-sans); }
 .uplot .u-select { background: var(--select-fill); box-shadow: inset 0 0 0 var(--border-hair) var(--color-accent); }
-.uplot .u-legend { margin-top: var(--space-2); font-size: var(--text-xs); text-align: left; }
-.uplot .u-legend .u-series { padding: 0 var(--space-2); pointer-events: none; }
-.uplot .u-legend .u-series:first-child { font-weight: var(--weight-semibold); }
-.uplot .u-legend .u-value { font-family: var(--font-mono); }
-.uplot .u-legend .u-marker { width: var(--space-3); height: var(--border-rule); margin-right: var(--space-1); }
 
 .files {
   margin: 0;

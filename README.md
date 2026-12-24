@@ -221,6 +221,10 @@ The chromatogram panel works like the ChemStation signal view.
 - The readout line above the plot shows the time under the pointer, the signal of
   the trace listed in the peak table and that of the trace nearest the pointer, in
   recorded mAU.
+- Each plot lists its traces once, in the key above it (the trace chips here, the
+  spectra list for spectra); no plot repeats the names in a legend under it. The
+  spectra plot has its own readout line with the wavelength under the pointer and the
+  value of the nearest spectrum.
 - Switch between overlay (one axis) and stack (one trace per row). Each stacked lane
   carries its label at the left end of its baseline. Offset sets the lane spacing in
   mAU. It starts at 1.1 times the largest range (highest minus lowest point) of one

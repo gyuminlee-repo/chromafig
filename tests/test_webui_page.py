@@ -413,6 +413,55 @@ class PageTest(ServerCase):
         self.assertEqual(labels["all"], ["2.000", "4.000"])
         self.assertEqual(labels["none"], [])
 
+    def test_each_plot_lists_its_traces_once_and_reads_values_on_one_line(self) -> None:
+        # The page key above a plot (signal chips, spectra list) is the only list of names:
+        # no plot may also draw the uPlot legend under it, and each plot has one readout line.
+        self.load()
+        state = self.js(
+            SETTLE
+            + """
+            const id = "%s";
+            focusInjection(id);
+            clearTimeout(sig.timer);
+            await loadSignal();
+            const real = api;
+            api = async (method, path, body) => {
+              if (path.startsWith("/api/purity")) {
+                return { index: 1, rt: 2.0, start: 1.9, end: 2.1, up_match: 999, down_match: 998,
+                         up_time: 1.95, apex_time: 2.0, down_time: 2.05, wl_range: [200, 400], wl_used: null };
+              }
+              if (path.startsWith("/api/spectrum")) {
+                const q = new URLSearchParams(path.split("?")[1]);
+                return { id, t: Number(q.get("t")), wl: [200, 300, 400], a: [1, 2, 1], wl_quiet: null,
+                         ref: { kind: "baseline", start: 1.9, end: 2.1, text: "minus baseline 1.900 to 2.100 min" },
+                         ref_note: null };
+              }
+              return real(method, path, body);
+            };
+            try {
+              sig.spectra = [];
+              await runPurity(id, { index: 1, rt: 2.0 }, null);
+            } finally { api = real; }
+            await settle();
+            const u = sig.specPlot;
+            u.setCursor({ left: u.over.clientWidth / 2, top: u.over.clientHeight / 2 });
+            return {
+              plots: document.querySelectorAll(".uplot").length,
+              legends: document.querySelectorAll(".u-legend").length,
+              chips: document.querySelectorAll("#sig-headers li").length,
+              listed: document.querySelectorAll("#spec-list li").length,
+              signalReadout: !document.querySelector("#sig-readout").hidden,
+              spectraReadout: document.querySelector("#spec-readout").hidden ? null : document.querySelector("#spec-readout").textContent,
+            };
+            """
+            % IDS[0]
+        )
+        self.assertEqual(state["plots"], 2)
+        self.assertEqual(state["legends"], 0)
+        self.assertEqual((state["chips"], state["listed"]), (1, 3))
+        self.assertTrue(state["signalReadout"])
+        self.assertRegex(state["spectraReadout"] or "", r"^300 nm  ·  .+: ")
+
     def test_peak_row_zooms_marks_and_fills_the_window(self) -> None:
         self.load()
         state = self.js(

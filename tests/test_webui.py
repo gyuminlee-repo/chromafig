@@ -191,6 +191,17 @@ class WebUiApiTest(ServerCase):
         self.assertIn('src="/vendor/uplot/uPlot.iife.min.js"', page)
         self.assertIn('href="/vendor/uplot/uPlot.min.css"', page)
 
+    def test_every_plot_is_made_by_make_plot(self) -> None:
+        # makePlot turns the uPlot legend off; a plot made with new uPlot elsewhere would draw
+        # its legend under the plot and list the trace names a second time.
+        source = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertEqual(source.count("new uPlot("), 1)
+        self.assertIn(
+            "function makePlot(opts, data, holder) {\n"
+            "  return new uPlot({ ...opts, legend: { show: false } }, data, holder);",
+            source,
+        )
+
     def test_open_then_injections_returns_rows(self) -> None:
         self.call("POST", "/api/open", {"path": self.seq})
         snap = self.call("GET", "/api/injections")
