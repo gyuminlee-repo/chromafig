@@ -3106,6 +3106,13 @@ function setDefaultOffset(window) {
   $("#sig-offset").value = sig.offset;
 }
 
+/* Every plot on the page is made here. uPlot draws its own legend under the plot by default, which
+   repeats the trace names the page already lists in its key (signal chips, spectra list) above the
+   plot, so the legend is always off and each plot reads cursor values on its own readout line. */
+function makePlot(opts, data, holder) {
+  return new uPlot({ ...opts, legend: { show: false } }, data, holder);
+}
+
 function axis(label) {
   const font = `${remPx("--text-xs")}px ${cssVar("--font-sans")}`;
   const rule = { stroke: cssVar("--color-rule"), width: cssNumber("--mark-width") };
@@ -3313,7 +3320,7 @@ function drawSignal() {
   // Lifted lanes are not mAU values, so a stack has no y tick values; the scale bars in drawLanes
   // give the mAU (one for the stack, or one per lane with Normalize lanes).
   if (sig.layout === "stack") yAxis.values = (u, splits) => splits.map(() => "");
-  sig.plot = new uPlot(
+  sig.plot = makePlot(
     {
       width: contentWidth(holder),
       height: remPx("--height-plot"),
@@ -3325,7 +3332,6 @@ function drawSignal() {
         drag: { x: true, y: sig.tool === "zoom", uni: PLOT_UNI_PX, dist: PLOT_CLICK_SLOP_PX, setScale: false },
       },
       // Cursor values go to the readout line above the plot; the chips are the key.
-      legend: { show: false },
       hooks: {
         draw: [drawPlotMarks],
         setSelect: [onPlotSelect],
@@ -4233,6 +4239,8 @@ function renderSpectra() {
   holder.replaceChildren();
   const empty = sig.spectra.length === 0;
   holder.hidden = empty;
+  $("#spec-readout").hidden = empty;
+  $("#spec-readout").textContent = SPEC_READOUT_IDLE;
   $("#spec-empty").hidden = !empty;
   $("#spec-save").disabled = empty;
   const start = empty ? null : spectraXRange();
@@ -4242,13 +4250,12 @@ function renderSpectra() {
     ? `The plot and Save spectra start at ${formatNumber(start[0], 0)} nm: shorter wavelengths carry solvent noise that purity leaves out. The saved CSV keeps every channel.`
     : "";
   if (empty) return;
-  const digits = sig.normalize ? 3 : 2;
-  sig.specPlot = new uPlot(
+  sig.specPlot = makePlot(
     {
       width: contentWidth(holder),
       height: remPx("--height-spectra"),
       series: [
-        { label: "Wavelength (nm)", value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(0)) },
+        { label: "Wavelength (nm)" },
         ...sig.spectra.map((s, i) => ({
           label: s.label,
           stroke: styles[i].color,
@@ -4256,7 +4263,6 @@ function renderSpectra() {
           width: cssNumber("--trace-width"),
           spanGaps: true,
           points: { show: false },
-          value: (u, v) => (v === null || v === undefined ? "--" : v.toFixed(digits)),
         })),
       ],
       // Auto-ranging (first draw, double-click) fits y to the quiet channels; a box zoom sets
@@ -4274,7 +4280,8 @@ function renderSpectra() {
         },
         y: { range: (u, min, max) => spectraYRange() ?? [min, max] },
       },
-      legend: { markers: { dash: (u, i) => (i > 0 ? styles[i - 1].style : "solid") } },
+      // Cursor values go to the readout line above the plot; the spectra list is the key.
+      hooks: { setCursor: [renderSpectraReadout] },
       axes: [
         axis("Wavelength (nm)"),
         axis(sig.normalize ? "Normalized" : sig.spectra.some((s) => s.subtracted) ? "mAU minus reference" : "mAU"),
@@ -4284,6 +4291,32 @@ function renderSpectra() {
     uPlot.join(sig.spectra.map((s) => [s.wl, shownValues(s)])),
     holder,
   );
+}
+
+const SPEC_READOUT_IDLE = "Hover the plot to read the wavelength and the spectrum nearest the pointer.";
+
+/* Readout line of the spectra plot: wavelength and the value of the spectrum nearest the pointer. */
+function renderSpectraReadout(u) {
+  const box = $("#spec-readout");
+  const { left, top, idx } = u.cursor;
+  if (left === undefined || left < 0 || idx === null || idx === undefined) {
+    box.textContent = SPEC_READOUT_IDLE;
+    return;
+  }
+  let near = 0;
+  let gap = Infinity;
+  for (let i = 1; i < u.series.length; i++) {
+    const v = u.data[i][idx];
+    if (v === null || v === undefined) continue;
+    const d = Math.abs(u.valToPos(v, "y") - top);
+    if (d < gap) {
+      gap = d;
+      near = i;
+    }
+  }
+  const parts = [`${u.data[0][idx].toFixed(0)} nm`];
+  if (near) parts.push(`${u.series[near].label}: ${u.data[near][idx].toFixed(sig.normalize ? 3 : 2)}${sig.normalize ? "" : " mAU"}`);
+  box.textContent = parts.join("  ·  ");
 }
 
 function showSignalSaved(result) {

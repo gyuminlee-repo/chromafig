@@ -413,6 +413,72 @@ class PageTest(ServerCase):
         self.assertEqual(labels["all"], ["2.000", "4.000"])
         self.assertEqual(labels["none"], [])
 
+    def test_each_plot_lists_its_traces_once_and_reads_values_on_one_line(self) -> None:
+        # The page key above a plot (signal chips, spectra list) is the only list of names:
+        # no plot may also draw the uPlot legend under it, and each plot has one readout line.
+        self.load()
+        state = self.js(
+            SETTLE
+            + """
+            const id = "%s";
+            focusInjection(id);
+            clearTimeout(sig.timer);
+            await loadSignal();
+            const real = api;
+            api = async (method, path, body) => {
+              if (path.startsWith("/api/purity")) {
+                return { index: 1, rt: 2.0, start: 1.9, end: 2.1, up_match: 999, down_match: 998,
+                         up_time: 1.95, apex_time: 2.0, down_time: 2.05, wl_range: [200, 400], wl_used: null };
+              }
+              if (path.startsWith("/api/spectrum")) {
+                const q = new URLSearchParams(path.split("?")[1]);
+                return { id, t: Number(q.get("t")), wl: [200, 300, 400], a: [1, 2, 1], wl_quiet: null,
+                         ref: { kind: "baseline", start: 1.9, end: 2.1, text: "minus baseline 1.900 to 2.100 min" },
+                         ref_note: null };
+              }
+              return real(method, path, body);
+            };
+            try {
+              sig.spectra = [];
+              await runPurity(id, { index: 1, rt: 2.0 }, null);
+            } finally { api = real; }
+            await settle();
+            const middle = () => { const u = sig.specPlot; u.setCursor({ left: u.over.clientWidth / 2, top: u.over.clientHeight / 2 }); };
+            const readout = () => document.querySelector("#spec-readout");
+            middle();
+            const raw = readout().textContent;
+            sig.normalize = true;
+            renderSpectra();
+            await settle();  // uPlot sets the size of a new plot after the call returns
+            middle();
+            const normalized = readout().textContent;
+            sig.specPlot.setCursor({ left: -10, top: -10 });
+            const idle = readout().textContent === SPEC_READOUT_IDLE;
+            sig.normalize = false;
+            renderSpectra();
+            await settle();
+            return {
+              raw, normalized, idle,
+              plots: document.querySelectorAll(".uplot").length,
+              legends: document.querySelectorAll(".u-legend").length,
+              chips: document.querySelectorAll("#sig-headers li").length,
+              listed: document.querySelectorAll("#spec-list li").length,
+              signalReadout: !document.querySelector("#sig-readout").hidden,
+              emptiedHidden: (() => { sig.spectra = []; renderSpectra(); return readout().hidden; })(),
+            };
+            """
+            % IDS[0]
+        )
+        self.assertEqual(state["plots"], 2)
+        self.assertEqual(state["legends"], 0)
+        self.assertEqual((state["chips"], state["listed"]), (1, 3))
+        self.assertTrue(state["signalReadout"])
+        # Each mock spectrum is 1, 2, 1 at 200, 300, 400 nm, so 300 nm reads 2 (1 normalized).
+        self.assertRegex(state["raw"], r"^300 nm  ·  .+: 2\.00 mAU$")
+        self.assertRegex(state["normalized"], r"^300 nm  ·  .+: 1\.000$")
+        self.assertTrue(state["idle"])
+        self.assertTrue(state["emptiedHidden"])
+
     def test_peak_row_zooms_marks_and_fills_the_window(self) -> None:
         self.load()
         state = self.js(
