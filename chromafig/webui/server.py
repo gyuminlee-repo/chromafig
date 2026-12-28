@@ -2774,11 +2774,20 @@ class AppState:
         in_run = [
             i.injection_id for i in self.injections if i.injection_id in drawn_set
         ]
-        # Per injection the traces take the colours the signal view gives the same set:
-        # a picked colour, else the palette by position in run order.
-        trace_colors = {
-            i: self.edits[i].color for i in in_run if self.edits[i].color is not None
-        }
+        # Each injection takes the colours the signal view gives the same set: a picked
+        # colour, else the palette by position in run order. The grouped modes pass only
+        # picked colours, so ungrouped traces keep defaults apart from the group colours.
+        if self.figure_options["overlay"] == "injection":
+            palette = figure.trace_colors(len(in_run))
+            trace_colors = {
+                i: self.edits[i].color or palette[n] for n, i in enumerate(in_run)
+            }
+        else:
+            trace_colors = {
+                i: self.edits[i].color
+                for i in in_run
+                if self.edits[i].color is not None
+            }
         names = self.figure_options["labels"]
         trace_labels = {}
         for i, label in self.labels(in_run).items():

@@ -300,6 +300,23 @@ class OverlayModeTest(_ViewCase):
         self.assertIn("Control (S1)", svg)
         self.assertIn("Control (S2)", svg)
 
+    def test_per_injection_colours_ignore_the_condition_order(self) -> None:
+        palette = self.options(order=["Group B", "Group A"], overlay="injection")[
+            "trace_palette"
+        ]
+        state = self.server.state
+        fig = state.chromatogram_figure(state.views(), state.definitions[0], False)
+        by_label = {
+            str(line.get_label()): line.get_color()
+            for line in fig.axes[0].lines
+            if not str(line.get_label()).startswith("_")
+        }
+        labels = state.labels(list(IDS))
+        # The run position sets the colour, as in the signal view, whatever order the
+        # condition list draws the groups in.
+        for position, ident in enumerate(IDS):
+            self.assertEqual(by_label[labels[ident]], palette[position], ident)
+
     def test_mean_per_condition_names_the_band(self) -> None:
         self.options(overlay="mean")
         svg = self.svg("chromatogram")
