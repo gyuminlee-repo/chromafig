@@ -2808,6 +2808,8 @@ class AppState:
                 "legend": self.figure_options["chromatogram_legend"],
                 "trace_colors": trace_colors,
                 "trace_labels": trace_labels,
+                # Hidden groups keep their colour, so ungrouped traces never take it.
+                "reserved_colors": [c["color"] for c in self.figure_conditions()],
             },
         )
 

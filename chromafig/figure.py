@@ -349,6 +349,9 @@ def chromatogram_overlay(
     options['overlay'] is 'condition' (default: one colour per condition), 'injection'
     (each trace in options['trace_colors'][id], labelled options['trace_labels'][id]) or
     'mean' (the mean trace of each condition with its min-max range shaded).
+    Injections without a condition are drawn one by one in every mode; their default
+    colours avoid every group colour and options['reserved_colors'], the colours of
+    groups not drawn here such as hidden ones.
     options['x_label'] and options['y_label'] replace the axis labels.
     options['legend'] is one of LEGEND_POSITIONS (default 'outside', right of the axes);
     'inside' and 'none' give the axes the whole width.
@@ -415,12 +418,16 @@ def chromatogram_overlay(
     default_trace_colors = dict(
         zip((inj.injection_id for inj in traces), trace_colors(len(traces)))
     )
-    # Ungrouped traces take default colours no group uses, picked colours included. The
-    # palette is distinct, so leaving out the group colours still leaves one per trace.
-    taken = {c.lower() for c in colors.values()}
+    # Ungrouped traces take default colours no group uses: drawn groups, picked colours
+    # and reserved_colors (groups not drawn, such as hidden ones). The palette is
+    # distinct, so leaving out the taken colours still leaves one per trace.
+    taken = {
+        c.lower()
+        for c in [*colors.values(), *(options.get("reserved_colors") or ())]
+    }
     spare = [
         c
-        for c in (trace_colors(len(colors) + len(singles)) if singles else [])
+        for c in (trace_colors(len(taken) + len(singles)) if singles else [])
         if c.lower() not in taken
     ]
     individual_colors = dict(zip(singles, spare))
