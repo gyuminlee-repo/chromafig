@@ -18,6 +18,19 @@ def _section(title: str) -> str:
 
 
 class ReadmeMatchesAppTests(unittest.TestCase):
+    def test_condition_guidance_matches_the_sample_map(self):
+        source = _section("Supported ChemStation input")
+        self.assertIn("read-only instrument Description", source)
+        self.assertNotIn("default condition", source)
+        steps = " ".join(_section("Six steps on screen").split())
+        for phrase in (
+            "optional for overlays",
+            "Condition from",
+            "+ Add another column",
+        ):
+            self.assertIn(phrase, steps)
+            self.assertIn(phrase, INDEX)
+
     def test_step_list_matches_screen_step_count(self):
         screen = re.findall(r'class="step__index"[^>]*>(\d+)<', INDEX)
         listed = re.findall(r"^(\d+)\. ", _section("Six steps on screen"), re.M)

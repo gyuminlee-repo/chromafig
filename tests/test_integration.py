@@ -14,6 +14,7 @@ import math
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 
 import matplotlib
 from scipy.io import netcdf_file
@@ -79,7 +80,10 @@ class SequenceIntegrationTest(unittest.TestCase):
         cls.injections = reader.read_sequence(seq_dir)
         include = [inj.injection_id for inj in cls.injections]
         cls.hits = peaks.select(cls.injections, [DEFINITION])
-        cls.summary = peaks.summarize(cls.hits, cls.injections, include)
+        # A test-only cohort exercises missing values without inferring any real
+        # groups from instrument descriptions. Keep the raw reader output separate.
+        grouped = [replace(inj, condition="Test cohort") for inj in cls.injections]
+        cls.summary = peaks.summarize(cls.hits, grouped, include)
 
         cls.wavelengths = {
             inj.wavelength_nm for inj in cls.injections if inj.wavelength_nm is not None
@@ -88,7 +92,7 @@ class SequenceIntegrationTest(unittest.TestCase):
 
         cls.peaks_csv = export.write_peaks_csv(
             os.path.join(out, "peaks.csv"),
-            cls.injections,
+            grouped,
             cls.hits,
             include,
             wavelength,
@@ -105,9 +109,7 @@ class SequenceIntegrationTest(unittest.TestCase):
             cls.figure_files += figure.save(
                 chrom, out, f"{DEFINITION.name}_chromatogram"
             )
-            quant = figure.quant_bar(
-                cls.summary, DEFINITION.name, cls.hits, cls.injections
-            )
+            quant = figure.quant_bar(cls.summary, DEFINITION.name, cls.hits, grouped)
             cls.figure_files += figure.save(quant, out, f"{DEFINITION.name}_quant")
 
     @classmethod
@@ -125,6 +127,13 @@ class SequenceIntegrationTest(unittest.TestCase):
 
     def test_single_wavelength(self):
         self.assertEqual(len(self.wavelengths), 1)
+
+    def test_raw_sequence_has_no_groups(self):
+        self.assertTrue(all(not inj.condition for inj in self.injections))
+        self.assertEqual(
+            peaks.summarize(self.hits, self.injections, self.oracle["injection_ids"]),
+            [],
+        )
 
     def test_undetected_injections_match_raw_peak_tables(self):
         undetected = sorted(h.injection_id for h in self.hits if not h.detected)
@@ -173,6 +182,7 @@ class SequenceIntegrationTest(unittest.TestCase):
 
     def test_every_condition_mean_uses_detected_only(self):
         summary_rows = _read_csv(self.summary_csv)
+        self.assertEqual([row["condition"] for row in summary_rows], ["Test cohort"])
         # 빠진 주입이 있는 조건이 하나는 있어야 미검출을 0 으로 채우지 않는다는 검사가 힘을 갖는다.
         self.assertTrue(
             any(

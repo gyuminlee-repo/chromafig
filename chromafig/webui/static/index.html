@@ -72,7 +72,7 @@
       <div class="step__index" aria-hidden="true">02</div>
       <div class="step__body">
         <h2 class="step__title" id="h-table">Check names, conditions and which injections go in</h2>
-        <p class="hint">Edits stay in this session and are kept automatically until you Save, so closing the app loses nothing; the source folder is not changed. Injections with an empty condition are left out of figures and summary.csv.</p>
+        <p class="hint">Condition is optional for overlays. A new sequence starts without groups. The instrument Description under each injection name is read-only metadata. Set Condition in the table or import a sample map to group replicates. Edits autosave without changing the source folder.</p>
         <div class="map-bar">
           <label class="btn" for="map-file">Import sample map (CSV)</label>
           <input id="map-file" type="file" accept=".csv,text/csv" hidden>
@@ -86,8 +86,9 @@
           <div class="panel__head">
             <h3 class="panel__title">Sample map <span class="panel__sub" id="map-name"></span></h3>
           </div>
-          <p class="signal__note">Each row names one injection by its .D name, its sequence number, its vial or its sample name in the sequence. A chosen column replaces the value; an empty name, condition or concentration cell clears it, and an empty role or include cell keeps the current value. A role other than sample, standard or blank (for example QC) also keeps the current role. Columns left unchanged are not touched. The preview below shows every row before anything changes. A row that matches no injection, or an unknown role, has to be confirmed with Apply anyway; any other problem stops the import and nothing is changed.</p>
+          <p class="signal__note">Match each row by .D name, sequence number, vial or original sample name. Sample name from and Condition from join nonempty cells in the order you pick the columns. A blank mapped name, condition or concentration clears the value. Blank roles and include flags keep their current values. Review changes below. Unmatched rows and unknown roles require Apply anyway.</p>
           <div class="map__fields" id="map-fields"></div>
+          <p class="alert alert--warn" id="map-group-warning" role="status" hidden>No condition column selected. Current groups stay unchanged and ungrouped injections stay separate. To group by multiple columns, choose the first under <strong>Condition from</strong>, then use <strong>+ Add another column</strong>.</p>
           <p class="alert alert--error map__problem" id="map-problem" role="alert" hidden></p>
           <div class="alert alert--warn map__confirm" id="map-confirm" role="status" hidden></div>
           <p class="hint map__summary" id="map-summary" aria-live="polite"></p>
@@ -99,7 +100,7 @@
             <button type="button" class="btn btn--primary" id="map-apply">Apply to the table</button>
           </div>
         </div>
-        <div id="unassigned" class="alert alert--warn" hidden></div>
+        <div id="unassigned" class="hint" hidden></div>
         <div class="bulk" id="bulk" role="group" aria-label="Edit the selected rows">
           <span class="bulk__count" id="bulk-count" aria-live="polite">No rows selected</span>
           <select id="bulk-pick" class="input" aria-label="Select every row with a condition"></select>
@@ -119,7 +120,7 @@
             <button type="button" class="btn" id="bulk-include" data-needs-selection>Include</button>
             <button type="button" class="btn" id="bulk-exclude" data-needs-selection>Exclude</button>
           </span>
-          <button type="button" class="btn" id="bulk-fill" title="Read a number out of each condition (for example 2.5 from Trp2.5) and preview it as Conc. before anything changes. Works on the selected rows, or every row when none is selected.">Fill Conc. from condition</button>
+          <button type="button" class="btn" id="bulk-fill" title="Read a number out of each condition and preview it as Conc. before anything changes. Works on the selected rows, or every row when none is selected.">Fill Conc. from condition</button>
           <button type="button" class="btn btn--ghost" id="bulk-clear" data-needs-selection>Clear selection</button>
         </div>
         <p class="hint bulk__hint">Select rows with Overlay, Ctrl+click or Shift+click on an injection name, or pick a condition, then set role, condition, Conc. or Include for all of them at once. In the table, Enter and Shift+Enter go to the row below or above, and a column copied from Excel pastes down the rows from the cell you paste into.</p>
@@ -218,7 +219,7 @@
               </label>
               <label class="field">
                 <span class="field__label">Trace labels</span>
-                <select id="sig-label" class="input" title="Legend text of each trace. Traces that share a condition are told apart by sample name, or by replicate number within the condition.">
+                <select id="sig-label" class="input" title="Traces without a condition use the sample name and, when needed, the injection ID. Traces that share a condition are told apart by sample name or replicate number.">
                   <option value="condition">Condition</option>
                   <option value="sample">Sample name</option>
                   <option value="both">Condition · sample</option>
@@ -425,7 +426,7 @@
             </label>
             <label class="field" id="fig-overlay-field">
               <span class="field__label">Traces</span>
-              <select id="fig-overlay" class="input" title="How the chromatogram figure draws the injections">
+              <select id="fig-overlay" class="input" title="Injections without a condition stay separate in every mode, including Mean per condition.">
                 <option value="condition">One colour per condition</option>
                 <option value="injection">Each injection (step 03 colours)</option>
                 <option value="mean">Mean per condition, range shaded</option>
@@ -457,7 +458,7 @@
             <p class="hint signal__note--warn" id="fig-fit-note" hidden></p>
             <aside class="conds" id="conds" aria-labelledby="h-conds">
               <h3 class="conds__title" id="h-conds">Conditions</h3>
-              <p class="hint conds__hint">Drag a row or use the arrows to reorder. Order, names, colours and Hide apply to every figure; the order also sets summary.csv.</p>
+              <p class="hint conds__hint">Drag a row or use the arrows to reorder groups in figures and summary.csv. Hide removes a group from figures and Prism tables, not from summary.csv.</p>
               <label class="toggle"><input type="checkbox" id="cond-show-n"> Show n under labels</label>
               <ol class="conds__list" id="cond-list"></ol>
               <p class="hint conds__hint" id="fig-size-note"></p>
@@ -623,7 +624,7 @@
               </select>
             </label>
             <button type="button" class="btn" id="prism-copy" disabled
-                    title="Copy the values of the chosen peak for a Prism Column table: one column per condition in the order and with the display names of the figure condition list, hidden conditions left out. Save writes the same table as &lt;peak&gt;_prism.csv.">Copy for Prism</button>
+                    title="Copy one column per sample condition in figure order, using display names and skipping hidden conditions. Save writes Prism CSVs only when at least one column remains.">Copy for Prism</button>
           </div>
           <p class="hint results__note" id="prism-note" aria-live="polite" hidden></p>
           <p class="results__flags" id="results-flags" aria-live="polite" hidden></p>

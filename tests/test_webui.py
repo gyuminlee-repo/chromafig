@@ -214,10 +214,11 @@ class WebUiApiTest(ServerCase):
         first = rows[0]
         self.assertEqual(first["vial"], "P1-A1")
         self.assertEqual(first["sample_name"], "S1")
-        self.assertEqual(first["condition"], "trp 0")
+        self.assertEqual(first["description"], "trp 0")
+        self.assertEqual(first["condition"], "")
         self.assertEqual(first["role"], "sample")
         self.assertIs(first["include"], True)
-        self.assertEqual(snap["unassigned"], 1)
+        self.assertEqual(snap["unassigned"], 4)
         self.assertEqual(snap["acquisition"]["wavelength"], "280 nm")
         self.assertEqual(
             snap["default_output_dir"],
@@ -326,7 +327,7 @@ class WebUiApiTest(ServerCase):
             os.path.join(out, "summary.csv"), encoding="utf-8-sig", newline=""
         ) as fh:
             summary = {r["condition"] for r in csv.DictReader(fh)}
-        self.assertEqual(summary, {"trp 0 edited", "trp 0", "trp 5"})
+        self.assertEqual(summary, {"trp 0 edited"})
 
         saved = session.load(os.path.join(out, "chromafig.json"))
         self.assertEqual(saved["source_path"], self.seq)
@@ -340,14 +341,57 @@ class WebUiApiTest(ServerCase):
 
     def test_save_asks_before_overwriting(self) -> None:
         self.open_and_define()
+        self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "condition", "value": "Group A"},
+        )
         out = os.path.join(self.tmp, "out")
         self.call("POST", "/api/save", {"output_dir": out})
         err = self.call("POST", "/api/save", {"output_dir": out}, expect=409)
         self.assertEqual(len(err["existing"]), 8)
+        self.assertIn(
+            "Peak A_prism.csv", {os.path.basename(p) for p in err["existing"]}
+        )
+        self.call(
+            "POST",
+            "/api/save",
+            {"output_dir": out, "overwrite": "false"},
+            expect=409,
+        )
         files = self.call("POST", "/api/save", {"output_dir": out, "overwrite": True})[
             "files"
         ]
         self.assertEqual(len(files), 8)
+        self.assertIn("Peak A_prism.csv", {os.path.basename(p) for p in files})
+
+    def test_map_export_requires_literal_true_to_overwrite(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        out = os.path.join(self.tmp, "map_out")
+        self.call("POST", "/api/map-export", {"output_dir": out})
+        self.call(
+            "POST",
+            "/api/map-export",
+            {"output_dir": out, "overwrite": "false"},
+            expect=409,
+        )
+        self.call(
+            "POST",
+            "/api/map-export",
+            {"output_dir": out, "overwrite": True},
+        )
+
+    def test_save_without_conditions_excludes_prism_from_overwrite(self) -> None:
+        self.open_and_define()
+        out = os.path.join(self.tmp, "out")
+        saved = self.call("POST", "/api/save", {"output_dir": out})["files"]
+        err = self.call("POST", "/api/save", {"output_dir": out}, expect=409)
+        overwritten = self.call(
+            "POST", "/api/save", {"output_dir": out, "overwrite": True}
+        )["files"]
+        for paths in (saved, err["existing"], overwritten, os.listdir(out)):
+            self.assertEqual(len(paths), 7)
+            self.assertNotIn("Peak A_prism.csv", {os.path.basename(p) for p in paths})
 
     def test_reader_errors_come_back_as_text(self) -> None:
         shutil.rmtree(os.path.join(self.seq, "SEQ.aia"))
@@ -379,12 +423,25 @@ class SignalApiTest(ServerCase):
         super().setUp()
         self.call("POST", "/api/open", {"path": self.seq})
 
+    def assign_conditions(self) -> None:
+        for injection_id, condition in (
+            (IDS[0], "trp 0"),
+            (IDS[1], "trp 0"),
+            (IDS[2], "trp 5"),
+        ):
+            self.call(
+                "POST",
+                "/api/edit",
+                {"injection_id": injection_id, "field": "condition", "value": condition},
+            )
+
     def test_snapshot_reports_dad_availability_and_defaults(self) -> None:
         snap = self.call("GET", "/api/injections")
         self.assertEqual({r["has_dad"] for r in snap["injections"]}, {False})
         self.assertEqual(snap["dad_default"], {"center": 280.0, "bandwidth": 4.0})
 
     def test_aia_signal_series_and_labels(self) -> None:
+        self.assign_conditions()
         data = self.call(
             "GET", f"/api/signal?{_query(ids=','.join(IDS), source='aia')}"
         )
@@ -656,6 +713,7 @@ class SignalApiTest(ServerCase):
             self.assertIn(needle, err["error"])
 
     def test_peaks_of_lists_peaks_with_baselines(self) -> None:
+        self.assign_conditions()
         data = self.call("GET", f"/api/peaks-of?{_query(id=IDS[0])}")
         self.assertEqual(data["id"], IDS[0])
         self.assertEqual(data["label"], "trp 0")
@@ -737,6 +795,12 @@ class SignalApiTest(ServerCase):
 
         err = self.call("POST", "/api/view-figure", body, expect=409)
         self.assertEqual(len(err["existing"]), 3)
+        self.call(
+            "POST",
+            "/api/view-figure",
+            {**body, "overwrite": "false"},
+            expect=409,
+        )
         again = self.call("POST", "/api/view-figure", {**body, "overwrite": True})
         self.assertEqual(len(again["files"]), 3)
 
@@ -912,6 +976,13 @@ class ReferenceDadApiTest(_Client):
         self.assertEqual(
             [os.path.splitext(p)[1] for p in files], [".svg", ".png", ".csv"]
         )
+        self.call(
+            "POST",
+            "/api/spectra-figure",
+            {**spectra, "overwrite": "false"},
+            expect=409,
+        )
+        self.call("POST", "/api/spectra-figure", {**spectra, "overwrite": True})
         self.assertRegex(os.path.basename(files[0]), r"^spectra_2_[0-9a-f]{6}\.svg$")
         self.assertEqual(os.path.basename(os.path.dirname(files[0])), "views")
         with open(files[0], encoding="utf-8") as fh:

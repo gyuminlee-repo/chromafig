@@ -120,6 +120,69 @@ class FigureCase(unittest.TestCase):
 
 
 class FigureTests(FigureCase):
+    def test_unassigned_defaults_avoid_picked_group_colours(self):
+        injections = [
+            _injection("a.D", "G"),
+            _injection("b.D", "H"),
+            _injection("c.D", ""),
+            _injection("d.D", ""),
+        ]
+        ids = [i.injection_id for i in injections]
+        # The two groups take the colours the ungrouped traces would get by default.
+        picked = figure.trace_colors(4)[2:]
+        given = {"G": picked[0], "H": picked[1].upper()}
+        for mode in ("condition", "mean"):
+            with self.subTest(mode=mode):
+                ax = figure.chromatogram_overlay(
+                    injections,
+                    self.definition,
+                    ids,
+                    {"overlay": mode, "colors": given},
+                ).axes[0]
+                by_label = {
+                    str(line.get_label()): str(line.get_color()).lower()
+                    for line in ax.lines
+                    if not str(line.get_label()).startswith("_")
+                }
+                ungrouped = [by_label["c.D"], by_label["d.D"]]
+                self.assertEqual(len(set(ungrouped)), 2, by_label)
+                for color in ungrouped:
+                    self.assertNotIn(color, {c.lower() for c in given.values()})
+
+    def test_unassigned_traces_are_individual_even_with_name_collisions(self):
+        injections = [
+            _injection("a.D", "group"),
+            _injection("b.D", "group"),
+            _injection("c.D", ""),
+            _injection("d.D", ""),
+            _injection("e.D", ""),
+            _injection("f.D", ""),
+        ]
+        for index, name in enumerate(("same", "same", "", "group"), 2):
+            injections[index].sample_name = name
+            injections[index].signal *= index
+        ids = [i.injection_id for i in injections]
+        hits = peaks.select(injections, [self.definition])
+        rows = peaks.summarize(hits, injections, ids, fill=0.0)
+        self.assertEqual(
+            [(row["condition"], row["n_total"]) for row in rows], [("group", 2)]
+        )
+        for mode in figure.OVERLAY_MODES:
+            with self.subTest(mode=mode):
+                ax = figure.chromatogram_overlay(
+                    injections, self.definition, ids, {"overlay": mode}
+                ).axes[0]
+                self.assertEqual(len(ax.lines), 5 if mode == "mean" else 6)
+                legend = ax.get_legend()
+                assert legend is not None
+                labels = [t.get_text() for t in legend.get_texts()]
+                self.assertEqual(labels[-4:-1], ["same (c.D)", "same (d.D)", "e.D"])
+                self.assertEqual(
+                    labels[-1], "group" if mode == "mean" else "group (f.D)"
+                )
+                for line, inj in zip(ax.lines[-4:], injections[2:]):
+                    np.testing.assert_array_equal(line.get_ydata(), inj.signal)
+
     def test_include_drops_a_trace(self):
         injections = [
             _injection("a.D", "0"),

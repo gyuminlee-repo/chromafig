@@ -11,6 +11,7 @@ import os
 import unittest
 
 from tests.test_webui import IDS, ServerCase
+from tests.test_webui_options import assign_conditions
 from tests.test_webui_page import Chrome, ChromeGone, chrome_path
 
 # Resolves once the overwrite dialog is open; the page opens it after the first POST is refused.
@@ -51,8 +52,12 @@ class ReviewPageTest(ServerCase):
         cls.chrome.close()
         super().tearDownClass()
 
-    def load(self, definitions: list[dict] | None = None) -> None:
+    def load(
+        self, definitions: list[dict] | None = None, *, grouped: bool = False
+    ) -> None:
         self.call("POST", "/api/open", {"path": self.seq})
+        if grouped:
+            assign_conditions(self)
         self.call(
             "POST",
             "/api/peaks",
@@ -77,7 +82,8 @@ class ReviewPageTest(ServerCase):
             [
                 {"name": "Peak A", "lo": 1.9, "hi": 2.1},
                 {"name": "Peak B", "lo": 3.9, "hi": 4.1},
-            ]
+            ],
+            grouped=True,
         )
         state = self.js(
             """
@@ -129,7 +135,7 @@ class ReviewPageTest(ServerCase):
     def test_results_headers_have_units_and_the_table_counts_and_hides_columns(
         self,
     ) -> None:
-        self.load()
+        self.load(grouped=True)
         state = self.js(
             """
             await loadResults();
@@ -195,7 +201,7 @@ class ReviewPageTest(ServerCase):
         self.assertEqual(state["copiedHead"], state["after"])
 
     def test_rows_without_a_condition_are_listed_and_marked(self) -> None:
-        self.load()
+        self.load(grouped=True)
         state = self.js(
             f"""
             const banner = document.querySelector("#unassigned");
@@ -217,7 +223,11 @@ class ReviewPageTest(ServerCase):
             """
         )
         self.assertEqual(state["links"], [IDS[3]])
-        self.assertIn("left out of figures and summary.csv", state["text"])
+        self.assertIn("Overlays show individual traces", state["text"])
+        self.assertIn(
+            "Group means, bars, summary.csv, statistics and Prism tables omit this row",
+            state["text"],
+        )
         self.assertEqual(state["empty"], {"row": True, "mark": True})
         self.assertEqual(state["filled"], {"row": False, "mark": False})
         self.assertTrue(state["hiddenBefore"])
@@ -225,7 +235,7 @@ class ReviewPageTest(ServerCase):
         self.assertTrue(state["focused"])
 
     def test_condition_overview_filters_and_headers_sort(self) -> None:
-        self.load()
+        self.load(grouped=True)
         self.edit(IDS[1], "include", False)
         self.edit(IDS[0], "role", "standard")
         state = self.js(

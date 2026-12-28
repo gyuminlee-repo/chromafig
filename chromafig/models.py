@@ -46,6 +46,8 @@ class Injection:
     time: np.ndarray
     signal: np.ndarray
     peaks: list[Peak]
+    # ChemStation SAMPLE.XML 의 자유 텍스트 Description. 분석 조건과는 별개다.
+    description: str = ""
 
 
 @dataclass

@@ -2,8 +2,8 @@
 
 Figures are built on matplotlib.figure.Figure directly, without pyplot, so they
 do not depend on the global backend. Both use constrained layout and size
-themselves to their content, so labels and the legend are never clipped. Injections or summary rows whose condition
-is empty belong to the unassigned group and are left out of every figure.
+themselves to their content. Unassigned injections appear as individual traces,
+never as a condition in a mean or bar chart.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import math
 import os
 import textwrap
 import weakref
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
@@ -312,6 +313,24 @@ def _reference_greys(conditions: Sequence[str]) -> dict[str, str]:
     return {c: f"{g:.2f}" for c, g in zip(conditions, shades)}
 
 
+def individual_labels(
+    names: Mapping[str, str], reserved: Iterable[str]
+) -> dict[str, str]:
+    """Keep sample names when unique, without inventing replicate numbers."""
+    used = set(reserved)
+    counts = Counter(names.values())
+    labels = {}
+    for ident, name in names.items():
+        label = name or ident
+        if name and counts[name] > 1:
+            label = f"{name} ({ident})"
+        while label in used:
+            label = f"{label} ({ident})"
+        labels[ident] = label
+        used.add(label)
+    return labels
+
+
 def chromatogram_overlay(
     injections: Sequence[Injection],
     definition: PeakDefinition,
@@ -330,6 +349,9 @@ def chromatogram_overlay(
     options['overlay'] is 'condition' (default: one colour per condition), 'injection'
     (each trace in options['trace_colors'][id], labelled options['trace_labels'][id]) or
     'mean' (the mean trace of each condition with its min-max range shaded).
+    Injections without a condition are drawn one by one in every mode; their default
+    colours avoid every group colour and options['reserved_colors'], the colours of
+    groups not drawn here such as hidden ones.
     options['x_label'] and options['y_label'] replace the axis labels.
     options['legend'] is one of LEGEND_POSITIONS (default 'outside', right of the axes);
     'inside' and 'none' give the axes the whole width.
@@ -347,7 +369,7 @@ def chromatogram_overlay(
             f"got {legend!r}"
         )
     outside = legend == "outside"
-    trace_colors = options.get("trace_colors") or {}
+    picked_colors = options.get("trace_colors") or {}
     trace_labels = options.get("trace_labels") or {}
     margin = float(options.get("margin", _DEFAULT_MARGIN_MIN))
     given = options.get("reference", ())
@@ -362,13 +384,15 @@ def chromatogram_overlay(
     traces = [
         inj
         for inj in injections
-        if inj.injection_id in included and inj.condition and len(inj.signal) > 0
+        if inj.injection_id in included and len(inj.signal) > 0
     ]
-    conditions = list(dict.fromkeys(inj.condition for inj in traces))
+    assigned = [inj for inj in traces if inj.condition]
+    singles = {i.injection_id: i.sample_name for i in traces if not i.condition}
+    conditions = list(dict.fromkeys(inj.condition for inj in assigned))
     colors = _condition_colors(
         list(
             dict.fromkeys(
-                inj.condition for inj in traces if inj.injection_id not in reference
+                inj.condition for inj in assigned if inj.injection_id not in reference
             )
         ),
         options.get("colors"),
@@ -376,7 +400,7 @@ def chromatogram_overlay(
 
     shown = {c: labels.get(c) or c for c in conditions}
     groups: dict[tuple[str, bool], list[Injection]] = {}
-    for inj in traces:
+    for inj in assigned:
         key = (inj.condition, inj.injection_id in reference)
         groups.setdefault(key, []).append(inj)
     # Legend text per legend entry: an injection id, or a (condition, reference) group.
@@ -384,12 +408,29 @@ def chromatogram_overlay(
     if mode == "injection":
         entries = {
             inj.injection_id: trace_labels.get(inj.injection_id) or shown[inj.condition]
-            for inj in traces
+            for inj in assigned
         }
     elif mode == "mean":
         entries = {key: f"{shown[key[0]]} (n={len(g)})" for key, g in groups.items()}
     else:
         entries = {key: shown[key[0]] for key in groups}
+    entries.update(individual_labels(singles, entries.values()).items())
+    default_trace_colors = dict(
+        zip((inj.injection_id for inj in traces), trace_colors(len(traces)))
+    )
+    # Ungrouped traces take default colours no group uses: drawn groups, picked colours
+    # and reserved_colors (groups not drawn, such as hidden ones). The palette is
+    # distinct, so leaving out the taken colours still leaves one per trace.
+    taken = {
+        c.lower()
+        for c in [*colors.values(), *(options.get("reserved_colors") or ())]
+    }
+    spare = [
+        c
+        for c in (trace_colors(len(taken) + len(singles)) if singles else [])
+        if c.lower() not in taken
+    ]
+    individual_colors = dict(zip(singles, spare))
     # An inner or no legend takes no room beside the axes.
     longest = max((len(s) for s in entries.values()), default=0) if outside else 0
     columns = _legend_columns(len(entries), _FIG_HEIGHT_IN) if outside else 1
@@ -410,9 +451,16 @@ def chromatogram_overlay(
 
     def style_of(inj: Injection) -> dict:
         is_reference = inj.injection_id in reference
-        color = greys[inj.condition] if is_reference else colors[inj.condition]
+        if is_reference:
+            color = greys[inj.condition]
+        elif inj.condition:
+            color = colors[inj.condition]
+        else:
+            color = individual_colors[inj.injection_id]
         if mode == "injection":
-            color = trace_colors.get(inj.injection_id) or color
+            color = picked_colors.get(inj.injection_id) or default_trace_colors[inj.injection_id]
+        elif not inj.condition and inj.injection_id in picked_colors:
+            color = picked_colors[inj.injection_id]
         return {
             "color": color,
             "linestyle": "--" if reference.get(inj.injection_id) == "blank" else "-",
@@ -420,7 +468,7 @@ def chromatogram_overlay(
         }
 
     y_in_view: list[np.ndarray] = []
-    if mode == "mean":
+    if mode == "mean" and groups:
         for key, group in groups.items():
             grid = np.asarray(group[0].time, dtype=float)
             grid = grid[(grid >= x_lo) & (grid <= x_hi)]
@@ -454,20 +502,24 @@ def chromatogram_overlay(
         ax.text(
             1.0,
             1.01,
-            "Mean; shaded: min to max",
+            "Mean; shaded: min to max (groups only)"
+            if singles
+            else "Mean; shaded: min to max",
             transform=ax.transAxes,
             ha="right",
             va="bottom",
             fontsize="small",
         )
-    else:
+    if mode != "mean" or singles:
         labelled: set = set()
         for inj in traces:
+            if mode == "mean" and inj.condition:
+                continue
             time = np.asarray(inj.time, dtype=float)
             signal = np.asarray(inj.signal, dtype=float)
             key: object = (
                 inj.injection_id
-                if mode == "injection"
+                if mode == "injection" or not inj.condition
                 else (inj.condition, inj.injection_id in reference)
             )
             label = entries[key] if key not in labelled else "_nolegend_"
@@ -494,11 +546,11 @@ def chromatogram_overlay(
         ax.set_ylim(y_min - pad * 0.3, y_max + pad)
     ax.set_xlabel(options.get("x_label") or TIME_LABEL)
     ax.set_ylabel(options.get("y_label") or ABSORBANCE_LABEL)
-    if conditions and outside:
+    if traces and outside:
         ax.legend(
             loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns
         )
-    elif conditions and legend == "inside":
+    elif traces and legend == "inside":
         ax.legend(loc="best", frameon=False)
     return fig
 
@@ -1301,6 +1353,8 @@ def quant_bar(
             if hit.peak_name != peak_name:
                 continue
             condition = condition_of.get(hit.injection_id, "")
+            if not condition:
+                continue
             if hit.detected and hit.peak is not None:
                 points.setdefault(condition, []).append((hit.peak.area, False))
             elif fill is not None and fillable(hit):
@@ -1336,6 +1390,8 @@ def concentration_bar(
     what = "n.d., < LOD, < 0" if has_lod else "n.d., < 0"
     entries = []
     for r in summary_rows:
+        if not r["condition"]:
+            continue
         filled = r.get("n_filled", 0)
         not_detected = r.get("n_not_detected", 0)
         below_zero = r.get("n_below_zero", 0)
@@ -1363,6 +1419,8 @@ def concentration_bar(
         )
     points: dict[str, list[tuple[float, bool | str]]] = {}
     for s in samples:
+        if not s["condition"]:
+            continue
         if fill is not None and unquantified(s):
             points.setdefault(s["condition"], []).append((fill, FILLED))
         elif s.get("concentration") is not None:

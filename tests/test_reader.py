@@ -142,7 +142,8 @@ class SyntheticSequence(unittest.TestCase):
         first, no_cdf, last = injections
         self.assertEqual(first.vial, "P1-A1")
         self.assertEqual(first.sample_name, "Sample 1")
-        self.assertEqual(first.condition, "Condition 2")
+        self.assertEqual(first.description, "Condition 2")
+        self.assertEqual(first.condition, "")
         self.assertEqual(first.wavelength_nm, 280.0)
         self.assertEqual(first.detector, "DAD1 A, Sig=280,4 Ref=off")
 
@@ -174,7 +175,8 @@ class SyntheticSequence(unittest.TestCase):
         _write_cdf(os.path.join(self.aia, "SIGNAL01.cdf"), "001-P1-A1-S1.D", [])
         (inj,) = read_sequence(self.seq)
         self.assertEqual(inj.sample_name, "합성 시료")
-        self.assertEqual(inj.condition, "조건 가")
+        self.assertEqual(inj.description, "조건 가")
+        self.assertEqual(inj.condition, "")
 
     def test_cdf_pointing_to_absent_d_is_skipped_with_warning(self) -> None:
         self._standard()

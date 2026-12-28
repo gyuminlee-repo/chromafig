@@ -2,9 +2,9 @@
 
 chromafig turns an Agilent ChemStation sequence folder into publication figures and
 tidy CSV tables. It reads the peak tables ChemStation already integrated, lets you
-pick a retention time window for each compound, and writes an overlaid chromatogram,
-a per-condition quantification bar chart and two CSV files. Nothing has to be copied
-by hand into a spreadsheet or a plotting program.
+pick a retention time window for each compound, and writes overlaid chromatograms
+and peak tables. You can compare individual injections without grouping them.
+Assign conditions to calculate group means and draw quantification bars.
 
 ## Desktop app
 
@@ -106,15 +106,24 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    number of injections, whether the `.aia` export is there and the date of its newest
    `.D` folder, so you can check it before opening it. Hide closes the panel and
    Show folders brings it back. The injection table appears.
-2. Edit sample names and conditions in the table, and tick the injections to include
-   in the figures. Import sample map (CSV) replaces names, conditions, roles, standard
+2. Check sample names and tick the injections to include. **Condition is optional
+   for overlays.** A fresh sequence starts with every Condition blank. The instrument
+   Description appears under the injection name as read-only metadata. Neither it
+   nor a shared sample name groups injections. Give replicates the same Condition
+   in the table, with Set condition or through Import sample map (CSV).
+
+   Import sample map (CSV) can replace names, conditions, roles, standard
    concentrations and include flags in one step when the ChemStation sequence names
    are out of date. Each CSV row names one injection by its .D name, its sequence
    number (the digits at the start of the .D name), its vial or its sample name in the
-   sequence; you pick which column goes into which field, and several columns can be
-   joined into one name or condition in the order you pick them. A chosen column
-   replaces the value and an empty name, condition or concentration cell clears it. A
-   role other than sample, standard or blank (for example QC) keeps the current role.
+   sequence. Check **Condition from** in the preview: `condition` or `group` can
+   be preselected. With no column selected, the preview warns that current groups
+   stay unchanged. Ungrouped injections stay separate, even if you change their names.
+   For a multi-column group, pick the first column under **Condition from**, then
+   **+ Add another column**. The preview joins nonempty values with spaces in pick
+   order. If all selected values are blank, applying the map clears the condition
+   for that row. Sample name from works the same way. A blank mapped concentration
+   clears the level. An unknown role (for example QC) keeps the current role.
    Before anything changes, the preview lists every CSV row with the injection it
    names and each cell before and after. Rows that name no injection and unknown roles
    are listed there and need Apply anyway; any other problem in a row stops the import
@@ -128,8 +137,8 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    To change many rows at once, select them (tick Overlay, Ctrl+click or Shift+click
    an injection name, or pick a condition in Select rows with condition) and set role,
    condition, Conc. or Include for all of them from the bar above the table. Fill Conc.
-   from condition reads the 1st, 2nd or last number of each condition (2.5 from
-   `Trp2.5`), shows the new values before anything changes, and can set the role too;
+   from condition reads the 1st, 2nd or last number of each condition,
+   shows the new values before anything changes, and can set the role too;
    it works on the selected rows, or every row when none is selected.
    A column copied from Excel together with its header cell is pasted without that
    line when the header names the column (Condition, Conc., `sample_name`, ...); the
@@ -149,7 +158,7 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    form so the page stays at step 04. Under the peak table a
    warning lists windows that run past the end of the run, find no peak in any
    included injection, or overlap another window, with the ChemStation peaks that the
-   two windows would both count in `peaks.csv` and `summary.csv`.
+   two windows would both count in `peaks.csv` and, for grouped injections, `summary.csv`.
    Preview the figures and choose calibration settings in the same step. The
    Conditions list next to the preview sets the order, display name, colour and
    visibility of each condition, and Width sets the final width of saved figures. Font,
@@ -163,7 +172,8 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    Untick Include on a Peaks row to leave an injection out, the same switch as in
    step 02, so it leaves every peak: with more than one peak a note under the table names
    the other peaks and the value there (`006 is also left out of IAA (438.3, not flagged).`), with
-   Undo. Summary counts it in `n_excluded`. Summary rows whose CV is above 20 % or
+   Undo. If its condition still has included rows, Summary counts it in `n_excluded`.
+   Summary rows whose CV is above 20 % or
    whose replicates hold a Grubbs outlier (two-sided, alpha 0.05, three or more
    values) are highlighted with the reason, and the Peaks row of the outlier is highlighted
    too. These are suggestions only: nothing is excluded until you untick it. With
@@ -177,7 +187,10 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
    warning) and each peak whose standard levels all come from the shared Conc. column
    while another peak has levels of its own, with Open calibration to check it first.
    In the written files each `<peak>_concentration_prism.csv` is followed by the same
-   limit and fit note as Copy for Prism; the CSV itself stays a plain Prism table.
+   limit and fit note as Copy for Prism; the CSV itself stays a plain Prism table. If a
+   Prism CSV from an earlier grouped save already exists, a later save with all conditions
+   hidden or removed includes it in the normal overwrite confirmation and replaces it with
+   an empty table. A fresh ungrouped save does not create Prism CSVs.
 
 Edits are stored in a session file. The original ChemStation files are only read,
 never changed. Between Saves every accepted change is also kept in an autosave file
@@ -204,6 +217,9 @@ Clicking the open sequence again only scrolls to its table, and Load on the same
 folder reloads it from disk after asking; the changes not saved are offered again right
 after the reload. Opening a saved session of the open sequence asks first, because it
 replaces the changes not saved and removes their autosave.
+Restoring a session keeps saved conditions. If an older session lacks the
+`condition_source: "explicit"` marker and a saved condition matches the instrument
+Description, chromafig warns you to review it rather than clearing it.
 
 ## Signal viewer
 
@@ -225,15 +241,15 @@ The chromatogram panel works like the ChemStation signal view.
 - The key above the plot shows the part of the ChemStation header that every trace
   shares once, for example `DAD1 A, Sig=280,4 Ref=off  ·  sequence`, then one chip per
   trace with its colour, the sequence number from its .D name and its label. Trace
-  labels picks the label: the condition (the sample name when there is no condition),
-  the sample name, or both. When several drawn traces share a condition, the sample
-  name is added in brackets, for example `Trp 0 (#7)`; when the sample names are the
-  same too, ` rep N` is added, where N counts the injections of that condition in
-  sequence order. Hover a chip for the full header. When the chips do not fit on one
+  labels offers the condition, sample name or both. Ungrouped traces use the sample
+  name, with the injection ID for missing or duplicate names, never a replicate
+  number. For a shared condition, the default label adds distinct sample names in
+  parentheses or uses `rep N` in sequence order. Hover a chip for the full header.
+  When the chips do not fit on one
   line the key shows one line and Show all N traces opens the rest. Click the
   colour square of a chip to change the colour of that trace. Save this view uses
   the same colours, and so does the per-peak chromatogram figure when Traces in step
-  04 is set to Each injection; otherwise it is coloured by condition. Reset colours
+  04 is set to Each injection; the other modes colour grouped samples by condition. Reset colours
   clears only the colours you picked; the other traces keep theirs.
 - The peak table lists the focused injection; picking another one in the menu above
   the table focuses it. It includes the ChemStation peak Type (BB, BV, VV, VB).
@@ -327,12 +343,13 @@ that reaches half height only at the edge of the peak window.
   sample injections. Drag a row or use its arrows to change the order; the order is used
   by every figure and by the rows of `summary.csv` and the concentration summaries.
 - Type a display name to replace the lab shorthand in the figures, for example
-  `Control` for `0`; an empty name shows the condition. The CSV files keep the
-  condition itself.
+  `Control` for `0`; an empty name shows the condition. Prism columns use display
+  names. Peak and summary tables keep the condition itself.
 - The colour square sets the colour of a condition in the chromatogram, quantification
   and concentration figures; the arrow-circle button returns it to the default.
 - Hide leaves a condition out of the figures, so a group without the peak does not take
-  axis space. Hidden conditions stay in the CSV files. The default colour of a
+  axis space. Hidden conditions stay in peak and summary tables but are omitted
+  from Prism tables and statistical comparisons. The default colour of a
   condition comes from its place in the whole list, hidden ones included, so hiding a
   group leaves the colours of the others as they were and two figures of one paper
   use the same colour for the same condition.
@@ -382,7 +399,11 @@ that reaches half height only at the edge of the peak window.
 - Traces sets how the chromatogram figure draws the injections: one colour per
   condition (the default), each injection in its step 03 colour with its own legend
   entry, or the mean trace of each condition with its lowest to highest value shaded
-  and `n` in the legend.
+  and `n` in the legend. In all three modes, included samples with a signal but
+  no condition remain individual traces. Mean per condition never averages them.
+  An explicitly picked injection colour overrides that individual trace in grouped
+  and mean modes. Default per-injection colours are used only in Each injection mode
+  and do not override condition or individual colour assignment.
 - Legend (chromatogram only) puts the legend of `<peak>_chromatogram` outside right
   (the default), inside the plot or nowhere; inside or none gives the axes the whole
   width, which helps at 85 mm.
@@ -419,6 +440,17 @@ until you tick Test and mark significance.
 
 ## Output files
 
+With peak definitions but no conditions, `peaks.csv` keeps each injection with
+blank `condition` and `replicate` fields. The chromatogram still shows individual
+traces. Group summaries have headers only, bar charts have no bars, and there are
+no statistical comparisons. Calibration and individual sample concentrations do
+not require a condition.
+
+Save writes Prism CSVs only if at least one non-hidden sample condition exists.
+A condition with all its samples excluded still has an empty column.
+When a save replaces existing files, `overwrite` must be the JSON boolean `true`;
+text such as `"false"` never confirms replacement.
+
 For each peak definition `<peak>`:
 
 | File | Content |
@@ -445,8 +477,9 @@ Once per run:
 
 Every figure is written in each chosen format (`.svg`, `.pdf`, `.png`, `.tiff`); the
 tables list the default SVG and PNG. With `P` peak definitions and `F` formats a save
-writes `2FP` figure files and `P + 2` CSV files, plus `2F` figure files and four CSV
-files for each peak that has a calibration. Save this view and Save spectra write into
+writes `2FP` figure files and two shared CSVs, plus `2F` figure files and three CSVs
+for each calibrated peak. When Prism columns exist, add one area CSV per peak and
+one concentration CSV per calibrated peak. Save this view and Save spectra write into
 `views/` in the same folder. With
 Statistics on, each peak adds `<peak>_stats.csv`, and a calibrated peak also
 `<peak>_concentration_stats.csv`. CSV files
@@ -486,8 +519,8 @@ have a concentration and were detected:
   level exists) those fits leave it out and its Note reads `not used: zero level`;
   the unweighted straight lines still use it.
 - Untick Use in fit in the Standards table to leave one standard out of the fit of
-  this peak, for example an outlier. Unlike Include in step 02 it stays in the figures and
-  the summary; the calibration figure draws it as an open circle, its Note reads
+  this peak, for example an outlier. This does not change Include or its condition.
+  The calibration figure draws it as an open circle when the axes allow it, its Note reads
   `left out of fit` and the session keeps the choice.
 - The Standards table groups the standards by level, lowest first, with a level row
   that gives n, the mean area, the %RSD of the areas and the mean back-calculated
@@ -516,7 +549,7 @@ One sequence folder from OpenLab CDS ChemStation Edition containing:
 
 | Path | Used for |
 |---|---|
-| `*.D/SAMPLE.XML` | Sample name and description (the default condition) |
+| `*.D/SAMPLE.XML` | Sample name and read-only instrument Description, not a grouping condition |
 | `*.D/acq.txt` | Detection wavelength, flow, injection volume, column temperature |
 | `*.aia/*.cdf` | Detector signal and the integrated peak table (AIA / ANDI export) |
 

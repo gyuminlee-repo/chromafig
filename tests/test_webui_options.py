@@ -19,6 +19,20 @@ def _query(**params) -> str:
     return urllib.parse.urlencode(params)
 
 
+def assign_conditions(case: ServerCase) -> None:
+    """Opt into two explicit groups for S1-S3; leave S4 unassigned."""
+    case.call(
+        "POST",
+        "/api/edit",
+        {
+            "edits": [
+                {"injection_id": ident, "field": "condition", "value": group}
+                for ident, group in zip(IDS[:3], ("trp 0", "trp 0", "trp 5"))
+            ]
+        },
+    )
+
+
 class _OptionsCase(ServerCase):
     def setUp(self) -> None:
         config = tempfile.mkdtemp(prefix="chromafig_config_")
@@ -45,6 +59,10 @@ class _OptionsCase(ServerCase):
 
 
 class TraceLabelTest(_OptionsCase):
+    def setUp(self) -> None:
+        super().setUp()
+        assign_conditions(self)
+
     def test_label_sources(self) -> None:
         self.assertEqual(self.labels(IDS, "sample"), ["S1", "S2", "S3", "S4"])
         self.assertEqual(
@@ -122,6 +140,7 @@ class CalibrationStatusTest(_OptionsCase):
 class ErrorBarTest(_OptionsCase):
     def setUp(self) -> None:
         super().setUp()
+        assign_conditions(self)
         self.call(
             "POST",
             "/api/peaks",

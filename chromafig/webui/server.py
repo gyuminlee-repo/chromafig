@@ -205,6 +205,7 @@ class AppState:
         self.definitions: list[PeakDefinition] = []
         self.warnings: list[str] = []
         self.acquisition: dict = {}
+        self.condition_source = "explicit"
         self.dad_default: dict = {"center": None, "bandwidth": None}
         self.has_dad: set[str] = set()
         self.error: str | None = None
@@ -489,7 +490,7 @@ class AppState:
         saved = data.get("injections") or {}
         for inj in self.injections:
             rec = saved.get(inj.injection_id)
-            base = Edit(inj.sample_name, inj.condition)
+            base = Edit(inj.sample_name, "")
             if isinstance(rec, dict):
                 for field in dataclasses.fields(Edit):
                     if field.name in rec:
@@ -513,6 +514,7 @@ class AppState:
         A bad value leaves the current state as it was."""
         before = (
             {k: dataclasses.replace(v) for k, v in self.edits.items()},
+            self.condition_source,
             list(self.definitions),
             dict(self.calibrations),
             set(self.zero_kept),
@@ -525,7 +527,7 @@ class AppState:
         unknown: list[str] = []
         try:
             self.edits = {
-                inj.injection_id: Edit(inj.sample_name, inj.condition)
+                inj.injection_id: Edit(inj.sample_name, "")
                 for inj in self.injections
             }
             for injection_id, rec in (data.get("injections") or {}).items():
@@ -600,6 +602,7 @@ class AppState:
         except ApiError as exc:
             (
                 self.edits,
+                self.condition_source,
                 self.definitions,
                 self.calibrations,
                 self.zero_kept,
@@ -627,6 +630,16 @@ class AppState:
             self.warnings.append(
                 f"The session names {len(unknown)} injection(s) this sequence does not "
                 f"have: {', '.join(unknown[:5])}. Their edits were skipped."
+            )
+        self.condition_source = (
+            "explicit" if data.get("condition_source") == "explicit" else "legacy"
+        )
+        ambiguous = self._ambiguous_legacy_conditions()
+        if self.condition_source == "legacy" and ambiguous:
+            self.warnings.append(
+                f"{len(ambiguous)} restored condition(s) match the instrument "
+                "Description and may be legacy imports; review them before "
+                "grouping."
             )
         self.session_offer = None
         self._offer_data = None
@@ -705,9 +718,10 @@ class AppState:
                 self.cubes = {}
                 self.purities = {}
             self.edits = {
-                inj.injection_id: Edit(inj.sample_name, inj.condition)
+                inj.injection_id: Edit(inj.sample_name, "")
                 for inj in injections
             }
+            self.condition_source = "explicit"
             self.definitions = []
             self.calibrations = {}
             self.zero_kept = set()
@@ -1744,10 +1758,8 @@ class AppState:
         """summary.csv rows: every included injection with a condition, in figure order,
         with not detected injections counted as the Not detected counts as choice."""
         return self.in_figure_order(
-            _drop_unassigned(
-                peaks.summarize(
-                    hits, views, self.included(), self.excluded(), self.fill_of()[0]
-                )
+            peaks.summarize(
+                hits, views, self.included(), self.excluded(), self.fill_of()[0]
             )
         )
 
@@ -2033,17 +2045,19 @@ class AppState:
                 return f"{condition} · {name}"
             return condition or name or injection_id
 
-        base = {i: base_of(i) for i in ids}
+        base = {i: base_of(i) for i in ids if self.edits[i].condition}
         counts = Counter(base.values())
         replicate: dict[str, int] = {}
         seen: Counter = Counter()
         for inj in self.injections:
+            if not self.edits[inj.injection_id].condition:
+                continue
             label = base_of(inj.injection_id)
             seen[label] += 1
             replicate[inj.injection_id] = seen[label]
         out = {}
         for label in counts:
-            group = [i for i in ids if base[i] == label]
+            group = [i for i in base if base[i] == label]
             names = [self.edits[i].sample_name for i in group]
             by_name = (
                 source == "condition"
@@ -2058,6 +2072,8 @@ class AppState:
                     out[i] = f"{label} ({name})"
                 else:
                     out[i] = f"{label} rep {replicate[i]}"
+        singles = {i: self.edits[i].sample_name for i in ids if i not in base}
+        out.update(figure.individual_labels(singles, out.values()))
         return {i: out[i] for i in ids}
 
     def cube(self, injection_id: str) -> spectra.DadCube:
@@ -2373,7 +2389,7 @@ class AppState:
         )
         return self._write_figure(
             body.get("output_dir"),
-            bool(body.get("overwrite")),
+            body.get("overwrite") is True,
             _view_stem(
                 body.get("name"),
                 f"view_{x_lo:.2f}-{x_hi:.2f}min_{mode}_{len(triples)}tr_{key}",
@@ -2475,7 +2491,7 @@ class AppState:
         legend_labels, title = _spectra_legend(parts, [t[0] for t in triples])
         return self._write_figure(
             body.get("output_dir"),
-            bool(body.get("overwrite")),
+            body.get("overwrite") is True,
             _view_stem(body.get("name"), f"spectra_{len(triples)}_{key}"),
             lambda: figure.view_spectra(
                 [(short, wl, a) for short, (_, wl, a) in zip(legend_labels, triples)],
@@ -2585,6 +2601,7 @@ class AppState:
                     "injection_id": inj.injection_id,
                     "vial": inj.vial,
                     "sample_name": record.sample_name,
+                    "description": inj.description,
                     "condition": record.condition,
                     "role": record.role,
                     "include": record.include,
@@ -2757,12 +2774,20 @@ class AppState:
         in_run = [
             i.injection_id for i in self.injections if i.injection_id in drawn_set
         ]
-        # Per injection the traces take the colours the signal view gives the same set:
-        # a picked colour, else the palette by position in run order.
-        palette = figure.trace_colors(len(in_run))
-        trace_colors = {
-            i: self.edits[i].color or palette[n] for n, i in enumerate(in_run)
-        }
+        # Each injection takes the colours the signal view gives the same set: a picked
+        # colour, else the palette by position in run order. The grouped modes pass only
+        # picked colours, so ungrouped traces keep defaults apart from the group colours.
+        if self.figure_options["overlay"] == "injection":
+            palette = figure.trace_colors(len(in_run))
+            trace_colors = {
+                i: self.edits[i].color or palette[n] for n, i in enumerate(in_run)
+            }
+        else:
+            trace_colors = {
+                i: self.edits[i].color
+                for i in in_run
+                if self.edits[i].color is not None
+            }
         names = self.figure_options["labels"]
         trace_labels = {}
         for i, label in self.labels(in_run).items():
@@ -2783,6 +2808,8 @@ class AppState:
                 "legend": self.figure_options["chromatogram_legend"],
                 "trace_colors": trace_colors,
                 "trace_labels": trace_labels,
+                # Hidden groups keep their colour, so ungrouped traces never take it.
+                "reserved_colors": [c["color"] for c in self.figure_conditions()],
             },
         )
 
@@ -2808,7 +2835,7 @@ class AppState:
             h for h in peaks.select(views, [definition]) if h.injection_id in wanted
         ]
         rows = self.in_figure_order(
-            _drop_unassigned(peaks.summarize(hits, views, drawn, fill=fill))
+            peaks.summarize(hits, views, drawn, fill=fill)
         )
         # A condition is grey only when no sample shares it.
         sample_conditions = {
@@ -2962,16 +2989,32 @@ class AppState:
         ] + [out / "peaks.csv", out / "summary.csv", out / "chromafig.json"]
         # The Prism Column tables Copy for Prism gives: <peak>_prism.csv of the areas and
         # <peak>_concentration_prism.csv for a fitted peak.
-        prism_files = {
-            out
-            / (
-                f"{name}_prism.csv"
-                if quantity == "area"
-                else f"{name}_concentration_prism.csv"
-            ): table
-            for name, tables in self.prism_tables().items()
-            for quantity, table in tables.items()
-        }
+        prism_tables = self.prism_tables()
+        prism_files = {}
+        # Add area tables first. A peak named <other>_concentration can share its area
+        # path with <other>'s concentration table; an active area table always wins.
+        for name, tables in prism_tables.items():
+            table = tables["area"]
+            path = out / f"{name}_prism.csv"
+            # A previously exported table must be cleared when all its conditions are
+            # now hidden or unassigned. Fresh ungrouped saves still do not create it.
+            if table["conditions"] or path.exists():
+                prism_files[path] = table
+        for name, tables in prism_tables.items():
+            table = tables.get("concentration")
+            if table is None:
+                continue
+            path = out / f"{name}_concentration_prism.csv"
+            # Do not replace an active area table at the same path.
+            if path not in prism_files and (table["conditions"] or path.exists()):
+                prism_files[path] = table
+        # A fit can disappear, so its old concentration table is not present in
+        # prism_tables(). Include that existing path and clear it on confirmed save.
+        empty_prism = self._prism_table([], [], {}, {}, "", "")
+        for definition in self.definitions:
+            path = out / f"{definition.name}_concentration_prism.csv"
+            if path.exists() and path not in prism_files:
+                prism_files[path] = empty_prism
         planned += list(prism_files)
         # 표준이 모자라 검량선을 못 만드는 피크는 검량선 파일을 쓰지 않는다.
         calibrated = [
@@ -3134,6 +3177,9 @@ class AppState:
                 }
         return {
             "source_path": seq_dir,
+            "condition_source": (
+                "legacy" if self._ambiguous_legacy_conditions() else "explicit"
+            ),
             "inputs": session.scan_inputs(seq_dir) if inputs is None else inputs,
             "peak_definitions": [
                 {"name": d.name, "lo": d.lo, "hi": d.hi} for d in self.definitions
@@ -3167,6 +3213,18 @@ class AppState:
             "statistics": dict(self.statistics),
             "output_dir": output_dir,
         }
+
+    def _ambiguous_legacy_conditions(self) -> list[str]:
+        if self.condition_source != "legacy":
+            return []
+        return [
+            inj.injection_id
+            for inj in self.injections
+            if (
+                inj.description
+                and self.edits[inj.injection_id].condition == inj.description
+            )
+        ]
 
 
 def default_output_dir(seq_dir: str) -> str:
@@ -3676,10 +3734,6 @@ def _condition_map(value: object, name: str) -> dict[str, str]:
 def _flag(value: str) -> bool:
     """Query-string switch: 1, true, yes or on."""
     return value.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _drop_unassigned(rows: list[dict]) -> list[dict]:
-    return [r for r in rows if r["condition"]]
 
 
 def _map_text(value: object) -> str:
@@ -4306,13 +4360,13 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     elif url.path == "/api/map-export":
                         path = state.map_export(
-                            body.get("output_dir"), bool(body.get("overwrite"))
+                            body.get("output_dir"), body.get("overwrite") is True
                         )
                         self._json(HTTPStatus.OK, {"files": [path]})
                     elif url.path == "/api/save":
                         files = state.save(
                             body.get("output_dir"),
-                            bool(body.get("overwrite")),
+                            body.get("overwrite") is True,
                             bool(body.get("show_standards")),
                             bool(body.get("annotate")),
                             body.get("error_bar"),
