@@ -194,33 +194,39 @@ async fn offer_update(app: AppHandle, sidecar: Arc<Sidecar>) {
     if !ask(&app, "Update chromafig", message, "Update now", "Later").await {
         return;
     }
-    let installed = match update.download(|_, _| {}, || {}).await {
-        Ok(bytes) => {
-            // The installer replaces the sidecar program, so the server must be stopped first.
-            sidecar.shutdown();
-            update.install(bytes)
+    let bytes = match update.download(|_, _| {}, || {}).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            // Nothing was stopped yet, so chromafig simply carries on.
+            let message = format!("The download of chromafig {} failed: {e}\n\nchromafig keeps running. The new version can be downloaded from {RELEASES_PAGE}.", update.version);
+            show_error(&app, message).await;
+            return;
         }
-        Err(e) => Err(e),
     };
-    match installed {
+    // The installer replaces the sidecar program, so the server must be stopped first.
+    sidecar.shutdown();
+    match update.install(bytes) {
         Ok(()) => app.restart(),
         Err(e) => {
-            // The server may already be stopped, so the open page could no longer save
-            // anything: start this version again once the user has read the error.
+            // The server is stopped, so the open page could no longer save anything:
+            // start this version again once the user has read the error.
             let message = format!("The update to chromafig {} failed: {e}\n\nchromafig starts again with the version installed now. The new version can be downloaded from {RELEASES_PAGE}.", update.version);
-            let dialog_app = app.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                dialog_app
-                    .dialog()
-                    .message(message)
-                    .kind(MessageDialogKind::Error)
-                    .title("Update chromafig")
-                    .blocking_show();
-            })
-            .await;
+            show_error(&app, message).await;
             app.restart();
         }
     }
+}
+
+async fn show_error(app: &AppHandle, message: String) {
+    let app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .message(message)
+            .kind(MessageDialogKind::Error)
+            .title("Update chromafig")
+            .blocking_show();
+    })
+    .await;
 }
 
 #[tauri::command]
