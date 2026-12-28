@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chromafig"
-version = "0.1.6"
+version = "0.2.0"
 description = "Turn an Agilent ChemStation sequence folder into publication figures."
 readme = "README.md"
 license = { text = "MIT" }
