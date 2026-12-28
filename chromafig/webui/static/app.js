@@ -5284,7 +5284,9 @@ $("#menubar").addEventListener("click", (event) => {
   } else if (item.dataset.link) {
     run(async () => {
       const res = await api("POST", "/api/open-link", { target: item.dataset.link });
-      $("#menu-status").textContent = `Opened ${res.opened} in the browser.`;
+      const status = $("#menu-status");
+      status.textContent = `Opened ${item.textContent.trim()} in the browser.`;
+      status.title = res.opened;
     });
   } else {
     MENU_ACTIONS[item.dataset.menu]();

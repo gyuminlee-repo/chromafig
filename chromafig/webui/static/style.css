@@ -211,7 +211,16 @@ body {
   color: var(--color-ink-muted);
   font-size: var(--text-sm);
 }
-.menubar__status { margin-left: auto; color: var(--color-ink-muted); font-size: var(--text-sm); }
+/* One line at any width: a long message is cut short with its full text in the tooltip. */
+.menubar__status {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--color-ink-muted);
+  font-size: var(--text-sm);
+}
 
 .steps { max-width: var(--content-max); margin: 0 auto; padding: 0 var(--space-5) var(--space-8); }
 .step {

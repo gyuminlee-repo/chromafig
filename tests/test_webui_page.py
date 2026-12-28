@@ -304,6 +304,7 @@ class PageTest(ServerCase):
         with mock.patch.object(server_module, "_open_url", return_value=True) as opener:
             state = self.js(
                 NEXT_RENDER
+                + SETTLE
                 + f"""
                 const bar = document.querySelector("#menubar");
                 const [file, view, help] = bar.querySelectorAll("details");
@@ -325,6 +326,14 @@ class PageTest(ServerCase):
                   < bar.getBoundingClientRect().bottom - 1;
 
                 await sendEdit(app.snap.injections[0].injection_id, "sample_name", "Renamed");
+                // In a text field Ctrl+Z is the field's own undo: not taken, nothing undone.
+                const field = document.querySelector("#seq-path");
+                field.focus();
+                const fieldKept = field.dispatchEvent(new KeyboardEvent("keydown",
+                  {{ key: "z", ctrlKey: true, bubbles: true, cancelable: true }}));
+                await settle();
+                const notUndone = app.snap.injections[0].sample_name;
+                field.blur();
                 document.body.focus();
                 let rendered = nextRender();
                 key("z");
@@ -349,7 +358,7 @@ class PageTest(ServerCase):
                 help.open = true;
                 document.querySelector('[data-link="guide"]').click();
                 await announced;
-                return {{ oneOpen, afterJump, covered, undone, saveKey, saved, openKey, focused, panel,
+                return {{ oneOpen, afterJump, covered, fieldKept, notUndone, undone, saveKey, saved, openKey, focused, panel,
                          status: document.querySelector("#menu-status").textContent,
                          error: document.querySelector("#error").hidden ? "" : document.querySelector("#error").textContent }};
                 """
@@ -358,6 +367,8 @@ class PageTest(ServerCase):
         self.assertTrue(state["oneOpen"])
         self.assertTrue(state["afterJump"])
         self.assertFalse(state["covered"])
+        self.assertTrue(state["fieldKept"])
+        self.assertEqual(state["notUndone"], "Renamed")
         self.assertEqual(state["undone"], "S1")
         self.assertTrue(state["saveKey"])
         self.assertTrue(state["saved"])
@@ -367,6 +378,21 @@ class PageTest(ServerCase):
         self.assertTrue(state["panel"])
         opener.assert_called_once_with(server_module.HELP_LINKS["guide"])
         self.assertIn("in the browser", state["status"])
+
+        # At a phone width the message stays on the bar's one line.
+        metrics = {"width": 390, "height": 800, "deviceScaleFactor": 1, "mobile": True}
+        self.chrome.send("Emulation.setDeviceMetricsOverride", metrics, self.page)
+        try:
+            heights = self.js(
+                """
+                await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                return { bar: document.querySelector("#menubar").getBoundingClientRect().height,
+                         status: document.querySelector("#menu-status").getBoundingClientRect().height };
+                """
+            )
+        finally:
+            self.chrome.send("Emulation.clearDeviceMetricsOverride", {}, self.page)
+        self.assertLessEqual(heights["status"], heights["bar"])
 
     def test_description_is_metadata_and_overlays_need_no_condition(self) -> None:
         self.load()
