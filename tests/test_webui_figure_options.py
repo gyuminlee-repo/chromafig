@@ -9,7 +9,7 @@ import os
 import re
 
 from tests.test_webui import IDS
-from tests.test_webui_options import _OptionsCase, _query
+from tests.test_webui_options import _OptionsCase, _query, assign_conditions
 
 _MM_PER_PT = 25.4 / 72
 
@@ -46,6 +46,10 @@ def _width_mm(svg: str) -> float:
 
 
 class ConditionListTest(_FigureCase):
+    def setUp(self) -> None:
+        super().setUp()
+        assign_conditions(self)
+
     def test_snapshot_lists_sample_conditions_with_their_figure_colours(self) -> None:
         snap = self.call("GET", "/api/injections")
         self.assertEqual(
@@ -168,6 +172,7 @@ class ConditionListTest(_FigureCase):
 
 class FigureWidthTest(_FigureCase):
     def test_saved_figures_take_the_chosen_width(self) -> None:
+        assign_conditions(self)
         self.assertAlmostEqual(_width_mm(self.svg()), 180.0, places=1)
         self.options(size="85")
         self.assertAlmostEqual(_width_mm(self.svg()), 85.0, places=1)
@@ -184,6 +189,7 @@ class FigureWidthTest(_FigureCase):
         self,
     ) -> None:
         # R3-11: outside (default), inside or none; a change counts and Save keeps it.
+        assign_conditions(self)
         self.assertIn("trp 0", self.svg("chromatogram"))
         before = self.call("GET", "/api/injections")["edit_count"]
         self.assertIn(
@@ -205,6 +211,7 @@ class FigureWidthTest(_FigureCase):
 class ConcentrationFigureTest(_FigureCase):
     def setUp(self) -> None:
         super().setUp()
+        self.edit(IDS[2], "condition", "trp 5")
         # One window over all four peaks: S1, S2 and S4 are standards, S3 (area 80) is
         # the only sample and lands just below the lowest standard.
         self.call(

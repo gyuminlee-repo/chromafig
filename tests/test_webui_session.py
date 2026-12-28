@@ -353,6 +353,64 @@ class RestoreTest(SessionFlowCase):
         )
         self.assertIn("not from the open sequence", err["error"])
 
+    def test_legacy_condition_matching_description_is_preserved_with_warning(self) -> None:
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.call(
+            "POST",
+            "/api/edit",
+            {"injection_id": IDS[0], "field": "condition", "value": "trp 0"},
+        )
+        out = self.call("GET", "/api/injections")["output_dir"]
+        self.call("POST", "/api/save", {"output_dir": out})
+        path = os.path.join(out, "chromafig.json")
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        data.pop("condition_source")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+
+        self.restart()
+        self.call("POST", "/api/open", {"path": self.seq})
+        snap = self.call("POST", "/api/restore", {"path": path})
+        rows = {row["injection_id"]: row for row in snap["injections"]}
+        self.assertEqual(rows[IDS[0]]["condition"], "trp 0")
+        self.assertTrue(
+            any(
+                "match the instrument Description" in warning
+                for warning in snap["warnings"]
+            ),
+            snap["warnings"],
+        )
+
+        self.call("POST", "/api/edit", {
+            "injection_id": IDS[0],
+            "field": "sample_name",
+            "value": "legacy autosave",
+        })
+        autosave = json.loads(
+            autosave_path(self.seq).read_text(encoding="utf-8")
+        )
+        self.assertEqual(autosave["condition_source"], "legacy")
+        self.call("POST", "/api/save", {
+            "output_dir": out,
+            "overwrite": True,
+            "discard": True,
+        })
+        with open(path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        self.assertEqual(saved["condition_source"], "legacy")
+
+        self.restart()
+        self.call("POST", "/api/open", {"path": self.seq})
+        snap = self.call("POST", "/api/restore", {"path": path})
+        self.assertTrue(
+            any(
+                "match the instrument Description" in warning
+                for warning in snap["warnings"]
+            ),
+            snap["warnings"],
+        )
+
     def test_bad_session_value_changes_nothing(self) -> None:
         out = self.save_edits()
         path = os.path.join(out, "chromafig.json")
@@ -502,7 +560,7 @@ class AutosaveTest(SessionFlowCase):
         snap = self.call("POST", "/api/restore", {"path": offer["path"]})
         rows = self.rows(snap)
         self.assertEqual(rows[IDS[0]]["condition"], "from before")
-        self.assertEqual(rows[IDS[1]]["condition"], "trp 0")
+        self.assertEqual(rows[IDS[1]]["condition"], "")
 
     def test_a_change_before_restore_asks_before_it_replaces_the_offered_autosave(
         self,

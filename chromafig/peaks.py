@@ -85,7 +85,7 @@ def summarize(
     fill 이 None(기본)이면 통계는 검출된 주입만으로 낸다. fill 을 주면 미검출 주입(fillable)이
     그 값으로 통계에 들어가고 n_filled 로 센다(Not detected counts as). 신호 파일이 없는 주입은
     채우지 않는다.
-    include 에 든 injection_id 만 센다. 행 순서는 처음 나온 순서다.
+    include 에 든 injection_id 중 조건이 있는 주입만 센다. 행 순서는 처음 나온 순서다.
     excluded 는 사용자가 뺀 주입이다. 같은 condition 의 행이 있으면 n_excluded 로 센다.
     suggestion 은 CV 가 HIGH_CV_PERCENT 를 넘거나 Grubbs 검정이 이상치 후보를 찾으면
     그 사실을 적는다. 둘 다 검출된 면적만으로 판단하므로 채운 값이 이상치로 지목되지 않는다.
@@ -97,7 +97,10 @@ def summarize(
     groups: dict[tuple[str, str], list[PeakHit]] = {}
     n_excluded: dict[tuple[str, str], int] = {}
     for hit in hits:
-        key = (condition_of[hit.injection_id], hit.peak_name)
+        condition = condition_of[hit.injection_id]
+        if not condition:
+            continue
+        key = (condition, hit.peak_name)
         if hit.injection_id in included:
             groups.setdefault(key, []).append(hit)
         elif hit.injection_id in left_out:

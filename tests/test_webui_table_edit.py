@@ -46,7 +46,7 @@ class RefusedEditApiTest(ServerCase):
         self.assertIn("No row was changed", err["error"])
         self.assertIn(f"{IDS[2]} (S3): role must be one of", err["error"])
         self.assertEqual((err["injection_id"], err["field"]), (IDS[2], "role"))
-        self.assertEqual(self.rows()[IDS[0]]["condition"], "trp 0")
+        self.assertEqual(self.rows()[IDS[0]]["condition"], "")
 
 
 class UndoApiTest(ServerCase):
@@ -99,7 +99,7 @@ class UndoApiTest(ServerCase):
         self.assertEqual(rows[IDS[0]]["condition"], "trp 9")
 
         res = self.call("POST", "/api/undo", {})
-        self.assertEqual(self.rows(res["snapshot"])[IDS[0]]["condition"], "trp 0")
+        self.assertEqual(self.rows(res["snapshot"])[IDS[0]]["condition"], "")
         self.assertIsNone(res["snapshot"]["undo"])
         self.assertEqual(res["snapshot"]["edit_count"], 0)
 
@@ -357,7 +357,7 @@ class TableEditPageTest(ServerCase):
         rows = self.rows()
         self.assertEqual(
             [(rows[i]["sample_name"], rows[i]["condition"]) for i in IDS[:2]],
-            [("S1", "trp 0"), ("S2", "trp 0")],
+            [("S1", ""), ("S2", "")],
         )
 
 

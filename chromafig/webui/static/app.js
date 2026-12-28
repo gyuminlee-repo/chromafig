@@ -976,7 +976,7 @@ function renderWarnings(warnings) {
 // The banner names this many injections without a condition and counts the rest.
 const UNASSIGNED_LISTED = 20;
 
-/* Same rule as the server's count: an empty condition keeps an injection out of figures and summary.csv. */
+/* Unassigned injections can still be overlaid, but never form a group together. */
 function renderUnassigned(snap) {
   const box = $("#unassigned");
   const ids = snap.injections.filter((row) => !row.condition).map((row) => row.injection_id);
@@ -989,7 +989,7 @@ function renderUnassigned(snap) {
   const listed = ids.slice(0, UNASSIGNED_LISTED);
   const more = ids.length - listed.length;
   box.replaceChildren(
-    `${plural(ids.length, "injection")} ${one ? "has" : "have"} no condition, so ${one ? "it is" : "they are"} left out of figures and summary.csv: `,
+    `${plural(ids.length, "injection")} ${one ? "has" : "have"} no condition. Overlays show individual traces. Group means, bars, summary.csv, statistics and Prism tables omit ${one ? "this row" : "these rows"}: `,
     ...listed.flatMap((id, i) => [
       i ? ", " : "",
       el("button", { type: "button", className: "inj-link", title: "Go to this row and type its condition", onclick: () => goToRow(id) }, id),
@@ -1155,7 +1155,7 @@ function renderOverview(snap) {
             },
             key || "(no condition)",
           ),
-          key ? "" : el("span", { className: "badge badge--warn badge--tiny" }, "not in figures"),
+          key ? "" : el("span", { className: "badge badge--tiny" }, "ungrouped"),
         ),
         el("td", { className: "num" }, String(group.included)),
         el("td", { className: `num${group.excluded ? " count--miss" : ""}` }, String(group.excluded)),
@@ -1257,7 +1257,12 @@ function buildTable(snap, names) {
       { dataset: { id } },
       el("td", { className: "cell-overlay", title: "Overlay: tick to compare this injection in step 03" }, overlay),
       el("td", { className: `mono ${TABLE_CELL_CLASS.order}` }, String(row.order)),
-      el("td", { className: `mono ${TABLE_CELL_CLASS.injection_id}`, title: row.vial ? `Vial ${row.vial}` : "" }, name),
+      el(
+        "td",
+        { className: `mono ${TABLE_CELL_CLASS.injection_id}`, title: row.vial ? `Vial ${row.vial}` : "" },
+        name,
+        el("span", { className: "cell-description" }),
+      ),
       el("td", { className: `mono ${TABLE_CELL_CLASS.vial}` }, row.vial),
       textCell("sample_name", "Sample name"),
       textCell(
@@ -1265,8 +1270,8 @@ function buildTable(snap, names) {
         "Condition",
         el(
           "span",
-          { className: "badge badge--warn badge--tiny unassigned-mark", title: "No condition: left out of figures and summary.csv", hidden: true },
-          "not in figures",
+          { className: "badge badge--tiny unassigned-mark", title: "Leave blank for an individual trace or enter a condition to group replicates.", hidden: true },
+          "ungrouped",
         ),
       ),
       el("td", {}, role),
@@ -1298,6 +1303,7 @@ function buildTable(snap, names) {
 function fillRow(tr, row, names, force = false) {
   tr.classList.toggle("is-excluded", !row.include);
   tr.classList.toggle("is-unassigned", !row.condition);
+  tr.querySelector(".cell-description").textContent = row.description ? `Description: ${row.description}` : "";
   tr.querySelector(".unassigned-mark").hidden = Boolean(row.condition);
   for (const control of tr.querySelectorAll("[data-field]")) {
     if (control === document.activeElement && !force) continue;
@@ -1519,7 +1525,7 @@ function renderFigureOptions(snap) {
   app.conditionShape = shape;
   const list = $("#cond-list");
   if (conditions.length === 0) {
-    list.replaceChildren(el("li", { className: "viewer__empty" }, "No included sample has a condition yet."));
+    list.replaceChildren(el("li", { className: "viewer__empty" }, "No sample groups. Overlays show individual traces. Set Condition in step 02 for group means and bars."));
     return;
   }
   const items = conditions.map((c, index) => {
@@ -2480,7 +2486,7 @@ async function bulkSet(field, value, button) {
   );
 }
 
-// Numbers written in a condition, in order: "Trp2.5 10 IAA" gives [2.5, 10].
+// Numbers written in a condition, in order.
 function conditionNumbers(condition) {
   return (condition.match(/\d+(?:\.\d+)?|\.\d+/g) || []).map(Number);
 }
@@ -4860,6 +4866,7 @@ function renderChips(field) {
   const box = document.querySelector(`#map-fields [data-map-multi="${field}"]`);
   const label = MAP_FIELDS.find((f) => f.field === field).label;
   const picked = mapState.picked[field];
+  if (field === "condition") $("#map-group-warning").hidden = picked.length > 0;
   const changed = () => {
     renderChips(field);
     checkMap();
@@ -4899,7 +4906,7 @@ function renderChips(field) {
         changed();
       },
     },
-    el("option", { value: "" }, picked.length ? "+ Add another column" : "Leave unchanged (add a column)"),
+    el("option", { value: "" }, picked.length ? "+ Add another column" : "Leave unchanged"),
     ...rest.map((c) => el("option", { value: c }, c)),
   );
   box.querySelector(".chip-pick__list").replaceChildren(...chips, add);
@@ -4982,8 +4989,8 @@ function renderMapCheck(check, problem) {
     warnings.length ? el("p", { className: "map__confirm-line" }, "Fix the file, or choose Apply anyway to apply the other rows.") : "",
   );
   const changing = rows.filter((row) => Object.values(row.cells).some((cell) => cell.before !== cell.after)).length;
-  const kept = report.not_in_file.length ? ` ${report.not_in_file.length} injections are not in the file and keep their values.` : "";
-  $("#map-summary").textContent = `${report.matched} of ${report.rows} rows name an injection; ${changing} injection(s) change (highlighted).${kept}`;
+  const kept = report.not_in_file.length ? ` Not in the file (unchanged): ${plural(report.not_in_file.length, "injection")}.` : "";
+  $("#map-summary").textContent = `Matched ${report.matched} of ${plural(report.rows, "row")}. Highlighted changes: ${plural(changing, "injection")}.${kept}`;
   $("#map-check thead").replaceChildren(
     el(
       "tr",

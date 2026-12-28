@@ -21,6 +21,7 @@ from unittest import mock
 
 from chromafig.webui import server as server_module
 from tests.test_webui import IDS, ServerCase, build_sequence
+from tests.test_webui_options import assign_conditions
 
 ANSWER_TIMEOUT_S = 30.0
 
@@ -270,9 +271,11 @@ class PageTest(ServerCase):
         cls.chrome.close()
         super().tearDownClass()
 
-    def load(self) -> None:
+    def load(self, *, grouped: bool = False) -> None:
         """Open the sequence with one peak (Peak A, 1.9 to 2.1 min) and show it in the page."""
         self.open_and_define()
+        if grouped:
+            assign_conditions(self)
         self.chrome.navigate(self.page, self.server.url)
         # The same call the page makes at start-up, awaited so the table exists before the test acts.
         self.js("render(await api('GET', '/api/injections'));")
@@ -283,6 +286,42 @@ class PageTest(ServerCase):
     def injection(self, injection_id: str) -> dict:
         rows = self.call("GET", "/api/injections")["injections"]
         return next(row for row in rows if row["injection_id"] == injection_id)
+
+    def test_description_is_metadata_and_overlays_need_no_condition(self) -> None:
+        self.load()
+        source = self.injection(IDS[0])
+        self.assertTrue(source["description"])
+        state = self.js(
+            """
+            clearTimeout(app.figureTimer);
+            await loadFigure();
+            const first = document.querySelector("#injections tbody tr");
+            const description = first.querySelector(".cell-description");
+            const legend = [...document.querySelectorAll("#figure svg text")].map(t => t.textContent);
+            const fresh = {
+              description: description.innerText,
+              visible: description.getClientRects().length > 0,
+              editable: Boolean(first.querySelector('[data-field="description"]')),
+              condition: first.querySelector('[data-field="condition"]').value,
+              groups: document.querySelectorAll("#cond-list .cond").length,
+              traces: app.snap.injections.map(row => legend.includes(row.sample_name)),
+              table: document.querySelector("#step-table").innerText,
+            };
+            await sendEdit(first.dataset.id, "condition", "Group A");
+            return { fresh, after: first.querySelector(".cell-description").innerText,
+                     group: document.querySelector("#cond-list .cond").dataset.condition };
+            """
+        )
+        fresh = state["fresh"]
+        self.assertTrue(fresh["visible"])
+        self.assertEqual(fresh["description"], f"Description: {source['description']}")
+        self.assertFalse(fresh["editable"])
+        self.assertEqual((fresh["condition"], fresh["groups"]), ("", 0))
+        self.assertEqual(fresh["traces"], [True] * len(IDS))
+        self.assertIn("optional for overlays", fresh["table"])
+        self.assertNotIn("not in figures", fresh["table"])
+        self.assertEqual(state["after"], fresh["description"])
+        self.assertEqual(state["group"], "Group A")
 
     def test_layout_buttons_leave_the_figure_kind_alone(self) -> None:
         self.load()
@@ -582,7 +621,7 @@ class PageTest(ServerCase):
 
     def test_copy_for_prism_puts_one_condition_per_column(self) -> None:
         # Peak A: 001 and 002 (trp 0) areas 100 and 120; 003 (trp 5) not detected; 004 no condition.
-        self.load()
+        self.load(grouped=True)
         state = self.js(
             """
             let copied = null;
@@ -637,7 +676,7 @@ class PageTest(ServerCase):
         self.assertIn("1 excluded", state["note"])
 
     def test_copy_for_prism_follows_the_condition_list(self) -> None:
-        self.load()
+        self.load(grouped=True)
         self.call(
             "POST",
             "/api/figure-options",
@@ -677,7 +716,7 @@ class PageTest(ServerCase):
         self.assertFalse(state["quantityShown"])
 
     def test_not_detected_choice_goes_to_the_server_and_the_prism_copy(self) -> None:
-        self.load()
+        self.load(grouped=True)
         state = self.js(
             """
             let copied = null;
@@ -726,7 +765,7 @@ class PageTest(ServerCase):
         self.assertEqual(state, {"shown": "ci95", "view": "ci95"})
 
     def test_condition_list_reorders_hides_and_sets_the_width(self) -> None:
-        self.load()
+        self.load(grouped=True)
         state = self.js(
             """
             let done = null;
@@ -1741,7 +1780,7 @@ class PageTest(ServerCase):
 
     def test_statistics_box_says_why_no_pair_is_tested(self) -> None:
         # R3-14: trp 5 has no detected value, so only one condition can be tested.
-        self.load()
+        self.load(grouped=True)
         self.call("POST", "/api/statistics", {"enabled": True})
         state = self.js(
             """
@@ -1804,7 +1843,7 @@ class PageTest(ServerCase):
 
     def test_prism_note_and_saved_list_carry_the_flag_note(self) -> None:
         # R3-02: the flag note of a concentration table, in the Prism note and the file list.
-        self.load()
+        self.load(grouped=True)
         flag = "Of the 2 measured values copied, 2 are below the LOD."
         state = self.js(
             f"""

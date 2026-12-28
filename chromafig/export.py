@@ -112,8 +112,10 @@ def build_peaks_rows(
     seen_per_condition: dict[str, int] = {}
     rows: list[list] = []
     for inj in injections:
-        replicate = seen_per_condition.get(inj.condition, 0) + 1
-        seen_per_condition[inj.condition] = replicate
+        replicate = None
+        if inj.condition:
+            replicate = seen_per_condition.get(inj.condition, 0) + 1
+            seen_per_condition[inj.condition] = replicate
         role = getattr(inj, "role", "sample")
         for hit in hits_by_injection.get(inj.injection_id, []):
             peak = hit.peak if hit.detected else None

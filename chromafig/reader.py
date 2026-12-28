@@ -260,11 +260,12 @@ def read_sequence(seq_dir: str) -> list[Injection]:
 
     injections: list[Injection] = []
     for inj_id, d_path in d_dirs.items():
-        sample_name = condition = ""
+        sample_name = description = ""
         sx = os.path.join(d_path, "SAMPLE.XML")
         if os.path.isfile(sx):
             blob = _read_sample_xml(sx)
-            sample_name, condition = _tag(blob, "Name"), _tag(blob, "Description")
+            sample_name = _tag(blob, "Name")
+            description = _tag(blob, "Description")
 
         acq = os.path.join(d_path, "acq.txt")
         wavelength = _wavelength(_read_acq(acq)) if os.path.isfile(acq) else None
@@ -282,13 +283,14 @@ def read_sequence(seq_dir: str) -> list[Injection]:
                 injection_id=inj_id,
                 vial=_vial(inj_id),
                 sample_name=sample_name,
-                condition=condition,
+                condition="",
                 injected_at=attrs.get("HP_injection_time", ""),
                 detector=attrs.get("detector_name", ""),
                 wavelength_nm=wavelength,
                 time=time,
                 signal=signal,
                 peaks=peaks,
+                description=description,
             )
         )
 

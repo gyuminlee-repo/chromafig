@@ -14,6 +14,7 @@ from unittest import mock
 from tests.test_reader import _write_d
 from tests.test_webui import IDS, build_sequence
 from tests.test_webui_figure_options import _FigureCase
+from tests.test_webui_options import assign_conditions
 
 
 def _rows(path: str) -> list[list[str]]:
@@ -26,6 +27,10 @@ def _dicts(table: dict) -> list[dict]:
 
 
 class PrismTableTest(_FigureCase):
+    def setUp(self) -> None:
+        super().setUp()
+        assign_conditions(self)
+
     def prism(self, quantity: str = "area") -> dict:
         return self.call("GET", "/api/results")["prism"]["Peak A"][quantity]
 
@@ -76,6 +81,83 @@ class PrismTableTest(_FigureCase):
             [["Control"], ["100.0"], ["120.0"]],
         )
 
+    def test_existing_prism_files_are_confirmed_then_cleared_when_hidden(self) -> None:
+        self.options(order=["trp 0", "trp 5"])
+        for injection_id, conc in ((IDS[3], 9.0), (IDS[0], 10.0), (IDS[1], 12.1)):
+            self.edit(injection_id, "role", "standard")
+            self.edit(injection_id, "concentration", conc)
+        out = self.save()
+        area_path = os.path.join(out, "Peak A_prism.csv")
+        concentration_path = os.path.join(out, "Peak A_concentration_prism.csv")
+        self.assertEqual(_rows(area_path)[0], ["trp 5"])
+        self.assertEqual(_rows(concentration_path)[0], ["trp 5"])
+
+        self.options(hidden=["trp 0", "trp 5"])
+        err = self.call(
+            "POST",
+            "/api/save",
+            {"output_dir": out},
+            expect=409,
+        )
+        self.assertIn("Peak A_prism.csv", {os.path.basename(p) for p in err["existing"]})
+        self.assertIn(
+            "Peak A_concentration_prism.csv",
+            {os.path.basename(p) for p in err["existing"]},
+        )
+        self.assertEqual(_rows(area_path)[0], ["trp 5"])
+        self.assertEqual(_rows(concentration_path)[0], ["trp 5"])
+
+        self.call("POST", "/api/save", {"output_dir": out, "overwrite": True})
+        self.assertEqual(_rows(area_path), [[]])
+        self.assertEqual(_rows(concentration_path), [[]])
+
+    def test_existing_prism_file_is_cleared_when_conditions_are_removed(self) -> None:
+        out = self.save()
+        path = os.path.join(out, "Peak A_prism.csv")
+        self.assertEqual(_rows(path), [["trp 0", "trp 5"], ["100.0", ""], ["120.0", ""]])
+
+        for injection_id in IDS[:3]:
+            self.edit(injection_id, "condition", "")
+        self.call("POST", "/api/save", {"output_dir": out, "overwrite": True})
+        self.assertEqual(_rows(path), [[]])
+
+    def test_existing_concentration_prism_file_is_cleared_when_fit_disappears(self) -> None:
+        for injection_id, conc in ((IDS[3], 9.0), (IDS[0], 10.0), (IDS[1], 12.1)):
+            self.edit(injection_id, "role", "standard")
+            self.edit(injection_id, "concentration", conc)
+        out = self.save()
+        path = os.path.join(out, "Peak A_concentration_prism.csv")
+        self.assertEqual(_rows(path)[0], ["trp 5"])
+
+        self.edit(IDS[1], "role", "sample")
+        err = self.call("POST", "/api/save", {"output_dir": out}, expect=409)
+        self.assertIn("Peak A_concentration_prism.csv", {os.path.basename(p) for p in err["existing"]})
+        self.assertEqual(_rows(path)[0], ["trp 5"])
+
+        self.call("POST", "/api/save", {"output_dir": out, "overwrite": True})
+        self.assertEqual(_rows(path), [[]])
+
+    def test_active_peak_area_table_wins_a_prism_path_collision(self) -> None:
+        self.call(
+            "POST",
+            "/api/peaks",
+            {
+                "definitions": [
+                    {"name": "Peak A", "lo": 1.9, "hi": 2.1},
+                    {"name": "Peak A_concentration", "lo": 3.9, "hi": 4.1},
+                ]
+            },
+        )
+        for injection_id, conc in ((IDS[3], 9.0), (IDS[0], 10.0), (IDS[1], 12.1)):
+            self.edit(injection_id, "role", "standard")
+            self.edit(injection_id, "concentration", conc)
+        self.edit(IDS[2], "role", "sample")
+        out = self.save()
+        self.assertEqual(
+            _rows(os.path.join(out, "Peak A_concentration_prism.csv"))[1:],
+            [["80.0"]],
+        )
+
 
 class NotDetectedTest(_FigureCase):
     def summary_row(self, condition: str) -> dict:
@@ -83,6 +165,7 @@ class NotDetectedTest(_FigureCase):
         return next(r for r in _dicts(summary) if r["condition"] == condition)
 
     def test_default_leaves_not_detected_out(self) -> None:
+        assign_conditions(self)
         snap = self.call("GET", "/api/injections")
         self.assertEqual(snap["figure_options"]["not_detected"], "omit")
         self.assertEqual(
@@ -94,6 +177,7 @@ class NotDetectedTest(_FigureCase):
         self.assertNotIn("n.d. =", self.svg())
 
     def test_zero_enters_bars_points_stats_summary_prism_and_session(self) -> None:
+        assign_conditions(self)
         # trp 5 gets S4 (area 90) next to the not detected S3.
         self.edit(IDS[3], "condition", "trp 5")
         self.call("POST", "/api/statistics", {"enabled": True, "show_ns": True})
@@ -144,6 +228,7 @@ class NotDetectedTest(_FigureCase):
         self.assertEqual(snap["figure_options"]["not_detected"], "omit")
 
     def test_lod_half_fills_concentrations_and_leaves_areas_out(self) -> None:
+        assign_conditions(self)
         # S1, S2 and S4 become standards; S3 (trp 5) is the not detected sample.
         for injection_id, conc in ((IDS[3], 9.0), (IDS[0], 10.0), (IDS[1], 12.1)):
             self.edit(injection_id, "role", "standard")
@@ -195,6 +280,8 @@ class NoSignalFileTest(_FigureCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         super().setUp()
+        assign_conditions(self)
+        self.edit(_NO_SIGNAL_ID, "condition", "trp 0")
 
     def test_zero_fill_leaves_it_out_of_areas_stats_and_prism(self) -> None:
         # trp 5 gets S4 (area 90) next to the not detected S3, so both groups are tested.

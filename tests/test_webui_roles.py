@@ -15,6 +15,7 @@ from matplotlib.container import BarContainer
 
 from chromafig.webui import server as server_module
 from tests.test_webui import IDS, ServerCase, _query
+from tests.test_webui_options import assign_conditions
 
 GREY = to_hex("0.6")
 
@@ -23,6 +24,7 @@ class FigureRolesTest(ServerCase):
     def setUp(self) -> None:
         super().setUp()
         self.open_and_define()
+        assign_conditions(self)
         self.call(
             "POST",
             "/api/edit",
@@ -41,14 +43,16 @@ class FigureRolesTest(ServerCase):
 
     def test_samples_only_by_default(self) -> None:
         ax = self._figure("chromatogram").axes[0]
-        self.assertEqual([line.get_label() for line in ax.lines], ["trp 0", "trp 5"])
+        self.assertEqual(
+            [line.get_label() for line in ax.lines], ["trp 0", "trp 5", "S4"]
+        )
         labels = [t.get_text() for t in self._figure("quant").axes[0].get_xticklabels()]
         self.assertEqual([label.split("\n")[0] for label in labels], ["trp 0", "trp 5"])
 
     def test_show_standards_draws_them_grey(self) -> None:
         ax = self._figure("chromatogram", True).axes[0]
         colors = {line.get_label(): to_hex(line.get_color()) for line in ax.lines}
-        self.assertEqual(set(colors), {"Std 1", "trp 0", "trp 5"})
+        self.assertEqual(set(colors), {"Std 1", "trp 0", "trp 5", "S4"})
         self.assertEqual(colors["Std 1"], GREY)
         self.assertNotEqual(colors["trp 0"], GREY)
         quant = self._figure("quant", True).axes[0]

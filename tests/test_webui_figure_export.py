@@ -4,6 +4,7 @@ through the HTTP API."""
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 from unittest import mock
@@ -203,10 +204,91 @@ class AxisLabelTest(_ViewCase):
         self.svg()
 
 
+class IndividualOverlayTest(_ViewCase):
+    def test_save_without_conditions_keeps_measurements_and_calibration(self) -> None:
+        self.options(formats=["svg"], overlay="mean")
+        self.call("POST", "/api/statistics", {"enabled": True})
+        out = self.save()
+        with open(os.path.join(out, "Peak A_chromatogram.svg"), encoding="utf-8") as fh:
+            svg = fh.read()
+        for name in ("S1", "S2", "S3", "S4"):
+            self.assertIn(f">{name}<", svg)
+        self.assertNotIn("Mean;", svg)
+        self.assertFalse(any(n.endswith("_prism.csv") for n in os.listdir(out)))
+        with open(os.path.join(out, "peaks.csv"), encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual([row["injection_id"] for row in rows], list(IDS))
+        self.assertTrue(
+            all(not row["replicate"] and not row["condition"] for row in rows)
+        )
+        self.assertEqual(float(rows[0]["area"]), 100.0)
+        with open(os.path.join(out, "summary.csv"), encoding="utf-8-sig") as fh:
+            self.assertEqual(list(csv.DictReader(fh)), [])
+        self.call(
+            "POST",
+            "/api/peaks",
+            {"definitions": [{"name": "Peak A", "lo": 1.9, "hi": 4.1}]},
+        )
+        for ident, level in ((IDS[3], 9.0), (IDS[0], 10.0), (IDS[1], 12.1)):
+            self.edit(ident, "role", "standard")
+            self.edit(ident, "concentration", level)
+        out = self.save()
+        self.assertTrue(os.path.isfile(os.path.join(out, "Peak A_calibration.svg")))
+        data = self.call("GET", "/api/results")
+        self.assertEqual(data["concentration_summary"]["Peak A"]["rows"], [])
+        self.assertEqual(data["concentration_statistics"]["Peak A"]["rows"], [])
+        self.assertEqual(data["prism"]["Peak A"]["concentration"]["values"], [])
+        path = os.path.join(out, "Peak A_concentrations.csv")
+        with open(path, encoding="utf-8-sig") as fh:
+            (sample,) = csv.DictReader(fh)
+        self.assertEqual(sample["injection_id"], IDS[2])
+        self.assertGreater(float(sample["concentration"]), 0)
+
+    def test_duplicates_do_not_join_an_explicit_group(self) -> None:
+        for ident in IDS[:2]:
+            self.edit(ident, "condition", "shared")
+        for ident in IDS[2:]:
+            self.edit(ident, "sample_name", "shared")
+        self.options(formats=["svg"], overlay="mean")
+        self.call("POST", "/api/statistics", {"enabled": True})
+        path = os.path.join(self.save(), "Peak A_chromatogram.svg")
+        with open(path, encoding="utf-8") as fh:
+            svg = fh.read()
+        self.assertIn("shared (n=2)", svg)
+        for ident in IDS[2:]:
+            self.assertIn(f"shared ({ident})", svg)
+        data = self.call("GET", "/api/results")
+        self.assertEqual(data["prism"]["Peak A"]["area"]["values"], [[100, 120]])
+        self.assertEqual(data["statistics"]["Peak A"]["rows"], [])
+        self.assertEqual([row[0] for row in data["summary"]["rows"]], ["shared"])
+        self.assertEqual([row[6] for row in data["peaks"]["rows"]], [1, 2, None, None])
+
+    def test_unassigned_trace_keeps_an_individual_colour_in_grouped_modes(self) -> None:
+        for ident in IDS[1:3]:
+            self.edit(ident, "condition", "Group")
+        self.options(formats=["svg"], overlay="mean")
+        path = os.path.join(self.save(), "Peak A_chromatogram.svg")
+        with open(path, encoding="utf-8") as fh:
+            svg = fh.read()
+        palette = figure.trace_colors(len(IDS))
+        self.assertIn(palette[0], svg)
+        self.assertIn(palette[1], svg)
+
+        self.edit(IDS[0], "color", "#abcdef")
+        path = os.path.join(self.save(), "Peak A_chromatogram.svg")
+        with open(path, encoding="utf-8") as fh:
+            self.assertIn("#abcdef", fh.read())
+
+
 class OverlayModeTest(_ViewCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for ident, condition in zip(IDS, ("Group A", "Group A", "Group B")):
+            self.edit(ident, "condition", condition)
+
     def test_per_injection_uses_the_signal_view_colours(self) -> None:
         self.edit(IDS[1], "color", "#a1b2c3")
-        self.options(labels={"trp 0": "Control"})
+        self.options(labels={"Group A": "Control"})
         by_condition = self.svg("chromatogram")
         self.assertNotIn("#a1b2c3", by_condition)
         snap = self.options(overlay="injection")
@@ -222,8 +304,8 @@ class OverlayModeTest(_ViewCase):
         self.options(overlay="mean")
         svg = self.svg("chromatogram")
         self.assertIn("Mean; shaded: min to max", svg)
-        self.assertIn("trp 0 (n=2)", svg)
-        self.assertIn("trp 5 (n=1)", svg)
+        self.assertIn("Group A (n=2)", svg)
+        self.assertIn("Group B (n=1)", svg)
         self.assertIn(
             "overlay must be one of", self.options(expect=400, overlay="x")["error"]
         )

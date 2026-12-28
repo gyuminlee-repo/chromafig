@@ -11,12 +11,13 @@ import numpy as np
 from scipy import stats as scistats
 
 from tests.test_webui import IDS
-from tests.test_webui_options import _OptionsCase, _query
+from tests.test_webui_options import _OptionsCase, _query, assign_conditions
 
 
 class _StatsCase(_OptionsCase):
     def setUp(self) -> None:
         super().setUp()
+        assign_conditions(self)
         # Peak A over 1.9 to 4.1 min finds all four peaks; S4 joins trp 5, so both
         # conditions have two areas: trp 0 100 and 120, trp 5 80 and 90.
         self.edit(IDS[3], "condition", "trp 5")

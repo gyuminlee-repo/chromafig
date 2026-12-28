@@ -651,7 +651,7 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 .chip-pick__order { color: var(--color-accent); font-weight: var(--weight-bold); }
 .chip-pick__remove { border: 0; background: none; cursor: pointer; color: var(--color-ink-muted); padding: 0 var(--space-2); font-size: var(--text-sm, 0.875rem); }
 .chip-pick__remove:hover { color: var(--color-error); }
-.map__fields .chip-pick__add { width: auto; min-width: 0; flex: 1 1 8rem; }
+.map__fields .chip-pick__add { width: 100%; }
 .signal__empty { margin: 0; padding: var(--space-6) var(--space-4); text-align: center; }
 .signal__note { margin: 0 0 var(--space-3); color: var(--color-ink-muted); font-size: var(--text-xs); }
 .signal__note--warn {
@@ -852,8 +852,16 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 #unassigned .inj-link { font-family: var(--font-mono); }
 .cell-line { display: flex; align-items: center; gap: var(--space-1); }
 .cell-line .input--cell { flex: 1 1 auto; min-width: var(--width-num-input); }
-#injections tr.is-unassigned td:first-child { box-shadow: inset var(--space-1) 0 0 var(--color-warn); }
-#injections tr.is-unassigned [data-field="condition"] { background: var(--color-warn-soft); }
+#injections .cell-description {
+  display: block;
+  max-width: var(--width-text-cell);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  color: var(--color-ink-muted);
+}
+#injections tr.is-unassigned [data-field="condition"] { border-color: var(--color-rule); }
 
 /* Step 05: peak picker, column menus, row count and column chooser. */
 .results__peaks { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }

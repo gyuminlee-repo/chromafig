@@ -9,6 +9,7 @@ import urllib.parse
 
 from chromafig import calibration
 from tests.test_webui import IDS, ServerCase
+from tests.test_webui_options import assign_conditions
 from tests.test_webui_page import Chrome, ChromeGone, chrome_path
 
 PEAK = {"name": "Peak A", "lo": 1.9, "hi": 2.1}
@@ -56,7 +57,7 @@ class BulkEditApiTest(ServerCase):
         )
         self.assertIn("No row was changed", err["error"])
         self.assertIn("0 or more", err["error"])
-        self.assertEqual(self.rows()[IDS[0]]["condition"], "trp 0")
+        self.assertEqual(self.rows()[IDS[0]]["condition"], "")
 
         for body in ({"edits": []}, {"edits": "x"}, {"edits": [1]}):
             self.call("POST", "/api/edit", body, expect=400)
@@ -196,6 +197,7 @@ class BulkPageTest(ServerCase):
 
     def test_fill_concentration_from_condition_with_preview(self) -> None:
         self.load()
+        assign_conditions(self)
         self.call(
             "POST",
             "/api/edit",

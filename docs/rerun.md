@@ -25,6 +25,20 @@ tests use. On Windows use
 Every module runs on synthetic fixtures. The reference sequence tests in
 `tests/test_reader.py` and `tests/test_integration.py` report as skipped.
 
+For a focused check of conditions and the CSV preview on Linux or WSL, use a
+temporary config directory and the code in this checkout:
+
+```
+CHROMAFIG_CONFIG_DIR=$(mktemp -d) PYTHONPATH="$PWD" .venv/bin/python -m unittest tests.test_webui_page tests.test_webui_samplemap tests.test_readme -v
+```
+
+Check that the browser tests say `ok`, not `skipped`. They use a temporary
+profile and an installed Chrome or Chromium (`CHROMAFIG_CHROME` can name the
+binary). A fresh sequence shows Description as metadata and overlays injections
+individually. Grouped checks assign conditions explicitly. In the sample map
+preview, leaving **Condition from** empty preserves current groups. Picking a
+column and **+ Add another column** joins values in selection order.
+
 A skipped reference run is acceptable only during local development. A release or a
 completion report needs step 2.
 
@@ -48,8 +62,8 @@ $env:CHROMAFIG_REF_SEQUENCE = "C:\path\to\reference_sequence"
 ```
 
 The integration test also needs `CHROMAFIG_REF_WINDOW="lo,hi"`, a retention time
-window in minutes for one compound of that sequence. Choose a window where some
-injections of a condition have no peak, so the not-detected handling is exercised.
+window in minutes for one compound of that sequence. Choose a window with both
+detected and missing peaks across the sequence to exercise not-detected handling.
 Optionally set `CHROMAFIG_REF_COUNTS="injections,peaks"` to pin the injection and
 peak counts of your reference sequence as a regression check.
 
@@ -63,8 +77,12 @@ directories.
 CHROMAFIG_REF_SEQUENCE="/path/to/reference_sequence" CHROMAFIG_REF_WINDOW="lo,hi" .venv/bin/python -m unittest tests.test_integration -v
 ```
 
-It reads the sequence, selects a peak named `PeakA` over the window, writes
-`peaks.csv` and `summary.csv`, and saves both figures as SVG and PNG.
+It reads the sequence, selects a peak named `PeakA` and checks that the raw
+injections have no conditions and produce no summary rows. The chromatogram
+uses those individual injections. For `peaks.csv`, `summary.csv` and the bar
+chart, the test assigns copies of all injections to one artificial `Test cohort`.
+This checks the arithmetic, not experimental grouping. It never infers groups
+from instrument descriptions or edits the sequence.
 
 The expected values are not hard coded. An independent oracle inside the test reads
 the `*.D` folder names and the AIA peak tables directly with scipy, without
@@ -78,7 +96,7 @@ therefore works on any sequence folder. It checks:
 | Injections with no peak in the window | the same injection ids as the oracle, each `no_peak_in_window` |
 | `peaks.csv` data rows | one per injection, in injection order, empty area when not detected |
 | Figure files | `PeakA_chromatogram` and `PeakA_quant`, each `.svg` and `.png`, non-empty |
-| `summary.csv`, every condition (at least one has both detected and missing injections) | mean equals the mean of detected areas in `peaks.csv`, and differs from the zero-filled mean when some injections are missing |
+| `summary.csv`, one `Test cohort` row | counts match the grouped copies; the mean equals the detected-only mean in `peaks.csv` and differs from the zero-filled mean |
 
 The optional fixed count regression lives in `tests/test_reader.py`
 (`test_reference_counts`) and runs when `CHROMAFIG_REF_COUNTS` is set.

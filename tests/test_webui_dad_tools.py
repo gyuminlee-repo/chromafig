@@ -16,6 +16,7 @@ from chromafig import export, figure, spectra
 from chromafig.webui import server as webui_server
 from chromafig.webui.server import create_server
 from tests.test_webui import IDS, ServerCase, _query, _start, _stop
+from tests.test_webui_options import assign_conditions
 
 # Peak of the first injection in build_sequence: start 115 s, apex 120 s, end 125 s.
 START, APEX, END = 115.0 / 60, 120.0 / 60, 125.0 / 60
@@ -121,6 +122,8 @@ class MultiWavelengthTest(DadToolsCase):
         self.assertTrue(header[2].endswith(f"280 nm [{IDS[0]}] (mAU)"), header)
 
     def test_saved_spectra_say_the_shared_injection_once(self) -> None:
+        assign_conditions(self)
+        name = self.server.state.labels([IDS[0]])[IDS[0]]
         # R3-10: the injection the three spectra share goes into the title once; the legend
         # keeps the role and time, and the CSV keeps the full label with the injection.
         out = os.path.join(self.tmp, "out")
@@ -128,8 +131,8 @@ class MultiWavelengthTest(DadToolsCase):
             {
                 "id": IDS[0],
                 "t": t,
-                "label": f"trp 0 {role} @ {t:.3f} min",
-                "name": "trp 0",
+                "label": f"{name} {role} @ {t:.3f} min",
+                "name": name,
                 "role": role,
             }
             for role, t in (("up", 1.9), ("apex", 2.0), ("down", 2.1))
@@ -385,6 +388,8 @@ class PurityColumnTest(DadToolsCase):
         table = self.call("GET", "/api/results")["peaks"]
         self.assertEqual(table["columns"], export.PEAKS_COLUMNS + export.PURITY_COLUMNS)
         rows = {row[0]: row for row in table["rows"]}
+        replicate = table["columns"].index("replicate")
+        self.assertTrue(all(row[replicate] is None for row in rows.values()))
         up = table["columns"].index("purity_up")
         note = table["columns"].index("purity_note")
         self.assertGreater(rows[IDS[0]][up], 999.0)
