@@ -30,8 +30,10 @@ the next start. Without a network connection the check is skipped quietly.
 - Windows updates with the same installer type it was installed from (`.msi` or
   setup `.exe`), so a second copy is never installed next to the first.
 - macOS and the Linux `.AppImage` replace themselves in place.
-- A Linux `.deb` install cannot update itself; it offers to open the release page
-  so the new `.deb` can be downloaded.
+- chromafig does not replace a Linux `.deb` install itself; it offers to open the
+  release page so the new `.deb` can be downloaded.
+- If an update fails after the download, chromafig says why and starts again with
+  the version installed now.
 - Version 0.2.0 and earlier have no updater: install the next version by hand once.
 
 ## Building the desktop app

@@ -36,6 +36,19 @@ class UpdaterConfigTest(unittest.TestCase):
         ):
             self.assertIn(needed, self.workflow)
 
+    def test_release_job_runs_the_manifest_script_on_python_3_11_or_newer(self) -> None:
+        # gen_latest_json.py imports tomllib, which ubuntu-22.04's system python3 lacks.
+        release = self.workflow.split("\n  release:\n", 1)[1]
+        setup = release.index("actions/setup-python@v6")
+        self.assertLess(setup, release.index("run: python source/scripts/gen_latest_json.py"))
+        version = release[setup:].split("python-version:", 1)[1].split("\n", 1)[0]
+        major, minor = (int(x) for x in version.strip().strip('"').split(".")[:2])
+        self.assertGreaterEqual((major, minor), (3, 11))
+
+    def test_empty_bundle_check_runs_before_the_manifest_is_added(self) -> None:
+        release = self.workflow.split("\n  release:\n", 1)[1]
+        self.assertLess(release.index('"${#files[@]}" -eq 0'), release.index("files+=(latest.json)"))
+
 
 if __name__ == "__main__":
     unittest.main()

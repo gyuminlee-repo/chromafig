@@ -104,12 +104,18 @@ jobs:
           sparse-checkout-cone-mode: false
           path: source
 
+      # gen_latest_json.py reads pyproject.toml with tomllib (Python 3.11+); the
+      # system python3 of ubuntu-22.04 is 3.10.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
       - uses: actions/download-artifact@v5
         with:
           path: artifacts
 
       - name: Write the updater manifest
-        run: python3 source/scripts/gen_latest_json.py "$GITHUB_REF_NAME" artifacts latest.json
+        run: python source/scripts/gen_latest_json.py "$GITHUB_REF_NAME" artifacts latest.json
 
       - name: Create GitHub Release
         env:
@@ -124,11 +130,11 @@ jobs:
               -o -name '*.app.tar.gz' -o -name '*.sig' \) \
               -print0
           )
-          files+=(latest.json)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No desktop bundle files were downloaded." >&2
             exit 1
           fi
+          files+=(latest.json)
           # The checkout is in source/, so gh cannot infer the repository from .git here.
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \

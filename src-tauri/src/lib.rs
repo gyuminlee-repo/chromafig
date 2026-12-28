@@ -146,10 +146,15 @@ async fn ask(app: &AppHandle, title: &str, message: String, yes: &str, no: &str)
     .unwrap_or(false)
 }
 
-/// An AppImage replaces itself in place; a .deb install cannot, since the manifest only
-/// carries the AppImage for Linux.
+/// A Linux package install (.deb) is sent to the release page instead, since the manifest
+/// only carries the AppImage for Linux. The bundle type is the one the build wrote into the
+/// binary, the same value the updater uses to pick its manifest entry.
 fn installs_in_place() -> bool {
-    !cfg!(target_os = "linux") || std::env::var_os("APPIMAGE").is_some()
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+    !matches!(
+        bundle_type(),
+        Some(BundleType::Deb | BundleType::Rpm | BundleType::Pacman)
+    )
 }
 
 /// Looks for a newer signed release once at start-up. Being offline or behind a proxy is
@@ -177,7 +182,7 @@ async fn offer_update(app: AppHandle, sidecar: Arc<Sidecar>) {
         update.version, update.current_version
     );
     if !in_place {
-        let message = format!("{found}\n\nThis copy was installed from the .deb package, which cannot update itself. Download the new .deb from the release page.");
+        let message = format!("{found}\n\nThis copy was installed from the .deb package, which chromafig does not replace itself. Download the new .deb from the release page.");
         if ask(&app, "Update chromafig", message, "Open download page", "Later").await {
             if let Err(e) = app.opener().open_url(RELEASES_PAGE, None::<&str>) {
                 eprintln!("[chromafig] could not open {RELEASES_PAGE}: {e}");
@@ -200,15 +205,20 @@ async fn offer_update(app: AppHandle, sidecar: Arc<Sidecar>) {
     match installed {
         Ok(()) => app.restart(),
         Err(e) => {
-            let message = format!("The update to chromafig {} failed: {e}\n\nThe new version can be downloaded from {RELEASES_PAGE}.", update.version);
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                app.dialog()
+            // The server may already be stopped, so the open page could no longer save
+            // anything: start this version again once the user has read the error.
+            let message = format!("The update to chromafig {} failed: {e}\n\nchromafig starts again with the version installed now. The new version can be downloaded from {RELEASES_PAGE}.", update.version);
+            let dialog_app = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                dialog_app
+                    .dialog()
                     .message(message)
                     .kind(MessageDialogKind::Error)
                     .title("Update chromafig")
                     .blocking_show();
-            });
+            })
+            .await;
+            app.restart();
         }
     }
 }
