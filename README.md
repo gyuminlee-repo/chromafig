@@ -19,6 +19,21 @@ The desktop app does not need Python. Unsigned builds may show Windows SmartScre
 Choose **More info > Run anyway** to start the installer. macOS Gatekeeper may also
 block the app. Right-click the app and choose **Open** the first time.
 
+### Updates
+
+At start-up the desktop app checks the latest GitHub release. When a newer version
+is out it asks whether to update now. **Update now** downloads the new version,
+checks its signature against the key built into the app, installs it and starts
+chromafig again; changes not saved yet stay in the autosave. **Later** asks again at
+the next start. Without a network connection the check is skipped quietly.
+
+- Windows updates with the same installer type it was installed from (`.msi` or
+  setup `.exe`), so a second copy is never installed next to the first.
+- macOS and the Linux `.AppImage` replace themselves in place.
+- A Linux `.deb` install cannot update itself; it offers to open the release page
+  so the new `.deb` can be downloaded.
+- Version 0.2.0 and earlier have no updater: install the next version by hand once.
+
 ## Building the desktop app
 
 Developers can build the desktop app from the repository root. Install Python,
@@ -34,6 +49,16 @@ npx tauri build
 The installers are written under `src-tauri/target/release/bundle/`. Cut a release
 by pushing a tag that starts with `v`, or run the release workflow from the Actions
 tab on GitHub.
+
+Updater bundles are signed during the build. The release workflow reads the private
+key and its password from the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, and its public half is `plugins.updater.pubkey`
+in `src-tauri/tauri.conf.json`. The release job then writes `latest.json` with
+`python scripts/gen_latest_json.py <tag> <artifacts dir> latest.json`, which refuses
+a tag that differs from the version in `pyproject.toml`. Keep a copy of the private
+key outside GitHub: without it no update can reach the copies already installed. A
+local build needs the same two variables set, or `createUpdaterArtifacts` stops the
+build.
 
 ## Install
 
