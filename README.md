@@ -97,6 +97,12 @@ Press Ctrl+C in the terminal to stop. The command exits with code 0.
 
 ## Six steps on screen
 
+The menu bar stays at the top of the window. File opens a folder or a saved session and
+saves, View jumps to a step, and Help opens this guide or the latest release page in
+the browser and shows the version. Ctrl+S saves, Ctrl+O opens a folder and Ctrl+Z is
+Undo last change outside text fields (Cmd on a Mac). Buttons that act on one table or
+figure stay in their step.
+
 1. Choose the sequence folder: paste its path, or pick it in the Data folders panel on
    the left, as in the ChemStation navigation tree. Folders that hold .D injections are
    marked as sequences and open with one click; the open one stays highlighted. The
