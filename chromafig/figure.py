@@ -415,8 +415,15 @@ def chromatogram_overlay(
     default_trace_colors = dict(
         zip((inj.injection_id for inj in traces), trace_colors(len(traces)))
     )
-    palette_colors = trace_colors(len(colors) + len(singles)) if singles else []
-    individual_colors = dict(zip(singles, palette_colors[len(colors) :]))
+    # Ungrouped traces take default colours no group uses, picked colours included. The
+    # palette is distinct, so leaving out the group colours still leaves one per trace.
+    taken = {c.lower() for c in colors.values()}
+    spare = [
+        c
+        for c in (trace_colors(len(colors) + len(singles)) if singles else [])
+        if c.lower() not in taken
+    ]
+    individual_colors = dict(zip(singles, spare))
     # An inner or no legend takes no room beside the axes.
     longest = max((len(s) for s in entries.values()), default=0) if outside else 0
     columns = _legend_columns(len(entries), _FIG_HEIGHT_IN) if outside else 1

@@ -120,6 +120,35 @@ class FigureCase(unittest.TestCase):
 
 
 class FigureTests(FigureCase):
+    def test_unassigned_defaults_avoid_picked_group_colours(self):
+        injections = [
+            _injection("a.D", "G"),
+            _injection("b.D", "H"),
+            _injection("c.D", ""),
+            _injection("d.D", ""),
+        ]
+        ids = [i.injection_id for i in injections]
+        # The two groups take the colours the ungrouped traces would get by default.
+        picked = figure.trace_colors(4)[2:]
+        given = {"G": picked[0], "H": picked[1].upper()}
+        for mode in ("condition", "mean"):
+            with self.subTest(mode=mode):
+                ax = figure.chromatogram_overlay(
+                    injections,
+                    self.definition,
+                    ids,
+                    {"overlay": mode, "colors": given},
+                ).axes[0]
+                by_label = {
+                    str(line.get_label()): str(line.get_color()).lower()
+                    for line in ax.lines
+                    if not str(line.get_label()).startswith("_")
+                }
+                ungrouped = [by_label["c.D"], by_label["d.D"]]
+                self.assertEqual(len(set(ungrouped)), 2, by_label)
+                for color in ungrouped:
+                    self.assertNotIn(color, {c.lower() for c in given.values()})
+
     def test_unassigned_traces_are_individual_even_with_name_collisions(self):
         injections = [
             _injection("a.D", "group"),
