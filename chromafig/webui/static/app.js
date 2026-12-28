@@ -207,6 +207,7 @@ function render(snap) {
   // holds as not made.
   if (app.snap && snap.revision < app.snap.revision) return;
   app.snap = snap;
+  renderMenu(snap);
   if (!snap.open) {
     setLocked(true);
     if (snap.error) showError(snap.error);
@@ -5228,5 +5229,91 @@ function showOpenFolder(box, folder) {
 }
 
 $("#out-choose").addEventListener("click", () => chooseOutputFolder());
+
+/* Menu bar: the actions any step needs, wired to the buttons the steps already have. Buttons
+   that act on one table or figure stay where they are. */
+const MOD_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? "Cmd" : "Ctrl";
+for (const kbd of document.querySelectorAll("#menubar kbd[data-key]")) {
+  kbd.textContent = `${MOD_KEY}+${kbd.dataset.key}`;
+}
+
+function renderMenu(snap) {
+  $("#app-version").textContent = snap.version ? `chromafig ${snap.version}` : "";
+  $('#menubar [data-menu="save"]').disabled = !snap.open;
+}
+
+function closeMenus(except) {
+  for (const menu of document.querySelectorAll("#menubar details[open]")) {
+    if (menu !== except) menu.open = false;
+  }
+}
+
+function goToStep(id) {
+  $(`#${id}`).scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
+function openFolderFromMenu() {
+  goToStep("step-open");
+  setBrowserShown(true);
+  $("#seq-path").focus({ preventScroll: true });
+}
+
+function saveFromMenu() {
+  if (!app.snap?.open) return;
+  goToStep("step-save");
+  $("#save-form").requestSubmit();
+}
+
+const MENU_ACTIONS = {
+  "open-folder": openFolderFromMenu,
+  "open-session": () => $("#open-session").click(),
+  save: saveFromMenu,
+};
+
+// toggle does not bubble; the capture phase still reaches the bar. One menu is open at a time.
+$("#menubar").addEventListener("toggle", (event) => {
+  if (event.target.open) closeMenus(event.target);
+}, true);
+
+$("#menubar").addEventListener("click", (event) => {
+  const item = event.target.closest(".menu__item");
+  if (!item || item.disabled) return;
+  closeMenus();
+  if (item.dataset.step) {
+    goToStep(item.dataset.step);
+  } else if (item.dataset.link) {
+    run(async () => {
+      const res = await api("POST", "/api/open-link", { target: item.dataset.link });
+      $("#menu-status").textContent = `Opened ${res.opened} in the browser.`;
+    });
+  } else {
+    MENU_ACTIONS[item.dataset.menu]();
+  }
+});
+
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#menubar")) closeMenus();
+});
+
+/* Ctrl+S saves and Ctrl+O opens a folder (Cmd on a Mac). Ctrl+Z is Undo last change, except in a
+   text field, where it undoes the typing as usual. */
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeMenus();
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing) return;
+  const key = event.key.toLowerCase();
+  if (key === "s") {
+    event.preventDefault();
+    saveFromMenu();
+  } else if (key === "o") {
+    event.preventDefault();
+    openFolderFromMenu();
+  } else if (key === "z" && !event.shiftKey && !event.target.closest("input, textarea, select, [contenteditable]")) {
+    const undo = $("#table-undo");
+    if (!undo.disabled && !undo.hidden) {
+      event.preventDefault();
+      undo.click();
+    }
+  }
+});
 
 run(async () => render(await api("GET", "/api/injections")));

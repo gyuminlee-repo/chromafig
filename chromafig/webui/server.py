@@ -34,6 +34,8 @@ Endpoints:
                                 (confirm: discard) unless discard is set
     POST /api/reveal            {path}  open a folder this run wrote into in Explorer, Finder
                                 or the desktop file manager
+    POST /api/open-link         {target}  open the user guide or the latest release page
+                                (one of HELP_LINKS) in the default browser
     GET  /api/signal?ids=<a,b>&source=aia|dad&center=<nm[,nm...]>&bw=<nm>
                                 a DAD extract draws one trace per injection and wavelength
     GET  /api/peaks-of?id=<injection>
@@ -68,6 +70,7 @@ import sys
 import threading
 import time
 import warnings
+import webbrowser
 from collections import Counter
 from collections.abc import Sequence
 from http import HTTPStatus
@@ -80,6 +83,7 @@ import matplotlib
 import numpy as np
 
 from chromafig import (
+    __version__,
     calibration,
     export,
     figure,
@@ -2582,7 +2586,12 @@ class AppState:
 
     def snapshot(self) -> dict:
         if self.seq_dir is None:
-            return {"open": False, "error": self.error, "revision": self.revision}
+            return {
+                "open": False,
+                "error": self.error,
+                "revision": self.revision,
+                "version": __version__,
+            }
         views = self.views()
         hits = self.hits(views)
         included = set(self.included())
@@ -2643,6 +2652,7 @@ class AppState:
             "session_offer": self.session_offer,
             "restored": self.restored,
             "undo": self.undo_stack[-1][0] if self.undo_stack else None,
+            "version": __version__,
             "acquisition": self.acquisition,
             "dad_default": self.dad_default,
             "warnings": self.warnings,
@@ -3242,6 +3252,28 @@ def autosave_path(seq_dir: str) -> Path:
     key = hashlib.sha256(_path_key(seq_dir).encode("utf-8")).hexdigest()[:16]
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(os.path.normpath(seq_dir)))
     return _config_dir() / AUTOSAVE_DIR / f"{name[:40]}_{key}.json"
+
+
+# Pages the Help menu opens. Only these, so a request cannot make the browser open any URL.
+HELP_LINKS = {
+    "guide": "https://github.com/gyuminlee-repo/chromafig#readme",
+    "releases": "https://github.com/gyuminlee-repo/chromafig/releases/latest",
+}
+
+
+def _open_link(target: object) -> str:
+    """Open one of HELP_LINKS in the default browser. The server opens it, so the desktop
+    app, whose window cannot leave the app page, opens it in the browser too."""
+    url = HELP_LINKS.get(target) if isinstance(target, str) else None
+    if url is None:
+        raise ApiError(f"target must be one of {', '.join(HELP_LINKS)}.")
+    if not _open_url(url):
+        raise ApiError(f"No browser could be opened. Open {url} by hand.")
+    return url
+
+
+def _open_url(url: str) -> bool:
+    return webbrowser.open(url)
 
 
 def _open_in_file_manager(folder: str) -> None:
@@ -4391,6 +4423,15 @@ class Handler(BaseHTTPRequestHandler):
                             )
                         folder = state.reveal(body.get("path"))
                         self._json(HTTPStatus.OK, {"opened": folder})
+                    elif url.path == "/api/open-link":
+                        if self.client_address[0] not in ("127.0.0.1", "::1"):
+                            raise ApiError(
+                                "Help links open from this computer only.",
+                                HTTPStatus.FORBIDDEN,
+                            )
+                        self._json(
+                            HTTPStatus.OK, {"opened": _open_link(body.get("target"))}
+                        )
                     else:
                         raise ApiError(
                             f"Unknown endpoint {url.path}", HTTPStatus.NOT_FOUND

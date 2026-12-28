@@ -62,6 +62,7 @@
 
   --rail-width: 5.5rem;
   --content-max: 76rem;
+  --menubar-h: 2.5rem;
   --measure-lede: 34rem;
   --width-num-input: 7rem;
   --width-num-input-narrow: 4.5rem;
@@ -95,7 +96,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 
-html { background: var(--color-paper); }
+html { background: var(--color-paper); scroll-padding-top: var(--menubar-h); }
 
 body {
   margin: 0;
@@ -143,6 +144,74 @@ body {
   font-size: var(--text-sm);
   text-align: right;
 }
+
+/* Menu bar: stays at the top of the window; one menu opens at a time. */
+.menubar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  height: var(--menubar-h);
+  background: var(--color-paper);
+  border-bottom: var(--border-hair) solid var(--color-rule);
+}
+.menubar__inner {
+  max-width: var(--content-max);
+  height: 100%;
+  margin: 0 auto;
+  padding: 0 var(--space-5);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.menu { position: relative; }
+.menu__title {
+  list-style: none;
+  cursor: pointer;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+}
+.menu__title::-webkit-details-marker { display: none; }
+.menu__title:hover, .menu[open] > .menu__title { background: var(--color-accent-soft); }
+.menu__title:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.menu__list {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  left: 0;
+  min-width: 14rem;
+  padding: var(--space-1);
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface);
+  border: var(--border-hair) solid var(--color-rule);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-raise);
+}
+.menu__item {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.menu__item:hover:not(:disabled), .menu__item:focus-visible { background: var(--color-accent-soft); outline: none; }
+.menu__item:disabled { color: var(--color-ink-faint); cursor: default; }
+.menu__item kbd { font-family: inherit; color: var(--color-ink-muted); }
+.menu__note {
+  margin: var(--space-1) 0 0;
+  padding: var(--space-2) var(--space-3) var(--space-1);
+  border-top: var(--border-hair) solid var(--color-rule);
+  color: var(--color-ink-muted);
+  font-size: var(--text-sm);
+}
+.menubar__status { margin-left: auto; color: var(--color-ink-muted); font-size: var(--text-sm); }
 
 .steps { max-width: var(--content-max); margin: 0 auto; padding: 0 var(--space-5) var(--space-8); }
 .step {
@@ -496,11 +565,11 @@ input[type="checkbox"] { width: var(--space-4); height: var(--space-4); accent-c
 .layout:has(.sidebar[hidden]) { grid-template-columns: minmax(0, 1fr); }
 .sidebar {
   position: sticky;
-  top: 0;
+  top: var(--menubar-h);
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  max-height: 100vh;
+  max-height: calc(100vh - var(--menubar-h));
   padding: var(--space-4) var(--space-3);
   border-right: var(--border-rule) solid var(--color-rule);
   background: var(--color-paper);

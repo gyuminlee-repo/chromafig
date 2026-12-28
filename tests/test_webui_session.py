@@ -11,7 +11,7 @@ import tempfile
 import threading
 from unittest import mock
 
-from chromafig import calibration
+from chromafig import __version__, calibration
 from chromafig.webui import server as server_module
 from chromafig.webui.server import ChromafigServer, autosave_path, create_server
 from tests.test_webui import IDS, _Client, _start, _stop, build_sequence
@@ -646,6 +646,31 @@ class AutosaveTest(SessionFlowCase):
             self.server.state.statistics, server_module._default_statistics()
         )
         self.assertEqual(snap["edit_count"], 0)
+
+
+class HelpLinkTest(SessionFlowCase):
+    def test_help_links_open_only_the_known_pages(self) -> None:
+        before = self.call("GET", "/api/injections")
+        self.assertEqual(before["version"], __version__)
+        self.call("POST", "/api/open", {"path": self.seq})
+        self.assertEqual(self.call("GET", "/api/injections")["version"], __version__)
+
+        with mock.patch.object(server_module, "_open_url", return_value=True) as opener:
+            for target, url in server_module.HELP_LINKS.items():
+                res = self.call("POST", "/api/open-link", {"target": target})
+                self.assertEqual(res["opened"], url)
+            self.assertEqual(
+                [c.args[0] for c in opener.call_args_list],
+                list(server_module.HELP_LINKS.values()),
+            )
+            for bad in ("https://example.org", "", None, ["guide"]):
+                err = self.call("POST", "/api/open-link", {"target": bad}, expect=400)
+                self.assertIn("target must be one of", err["error"])
+            self.assertEqual(opener.call_count, len(server_module.HELP_LINKS))
+
+        with mock.patch.object(server_module, "_open_url", return_value=False):
+            err = self.call("POST", "/api/open-link", {"target": "guide"}, expect=400)
+        self.assertIn(server_module.HELP_LINKS["guide"], err["error"])
 
 
 class OpenFolderTest(SessionFlowCase):

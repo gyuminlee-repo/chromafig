@@ -17,6 +17,39 @@
     <p class="masthead__lede">ChemStation sequence folder to publication figures. Source files are only read.</p>
   </header>
 
+  <nav class="menubar" id="menubar" aria-label="Menu">
+    <div class="menubar__inner">
+      <details class="menu">
+        <summary class="menu__title">File</summary>
+        <div class="menu__list" role="menu">
+          <button type="button" class="menu__item" role="menuitem" data-menu="open-folder">Open folder <kbd data-key="O"></kbd></button>
+          <button type="button" class="menu__item" role="menuitem" data-menu="open-session">Open session file</button>
+          <button type="button" class="menu__item" role="menuitem" data-menu="save" disabled>Save <kbd data-key="S"></kbd></button>
+        </div>
+      </details>
+      <details class="menu">
+        <summary class="menu__title">View</summary>
+        <div class="menu__list" role="menu">
+          <button type="button" class="menu__item" role="menuitem" data-step="step-open">01 Open</button>
+          <button type="button" class="menu__item" role="menuitem" data-step="step-table">02 Table</button>
+          <button type="button" class="menu__item" role="menuitem" data-step="step-signal">03 Signal</button>
+          <button type="button" class="menu__item" role="menuitem" data-step="step-peaks">04 Peaks</button>
+          <button type="button" class="menu__item" role="menuitem" data-step="step-results">05 Results</button>
+          <button type="button" class="menu__item" role="menuitem" data-step="step-save">06 Save</button>
+        </div>
+      </details>
+      <details class="menu">
+        <summary class="menu__title">Help</summary>
+        <div class="menu__list" role="menu">
+          <button type="button" class="menu__item" role="menuitem" data-link="guide">User guide</button>
+          <button type="button" class="menu__item" role="menuitem" data-link="releases">Latest release</button>
+          <p class="menu__note" id="app-version"></p>
+        </div>
+      </details>
+      <span class="menubar__status" id="menu-status" role="status" aria-live="polite"></span>
+    </div>
+  </nav>
+
   <div id="error" class="alert alert--error" role="alert" hidden></div>
 
   <div class="layout">

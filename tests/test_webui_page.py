@@ -19,6 +19,7 @@ import time
 import unittest
 from unittest import mock
 
+from chromafig import __version__
 from chromafig.webui import server as server_module
 from tests.test_webui import IDS, ServerCase, build_sequence
 from tests.test_webui_options import assign_conditions
@@ -286,6 +287,86 @@ class PageTest(ServerCase):
     def injection(self, injection_id: str) -> dict:
         rows = self.call("GET", "/api/injections")["injections"]
         return next(row for row in rows if row["injection_id"] == injection_id)
+
+    def test_menu_bar_actions_and_shortcuts(self) -> None:
+        self.chrome.navigate(self.page, self.server.url)
+        closed = self.js(
+            """
+            render(await api('GET', '/api/injections'));
+            return { version: document.querySelector("#app-version").textContent,
+                     save: document.querySelector('[data-menu="save"]').disabled };
+            """
+        )
+        self.assertEqual(closed, {"version": f"chromafig {__version__}", "save": True})
+
+        self.load()
+        out = os.path.join(self.tmp, "menu-out")
+        with mock.patch.object(server_module, "_open_url", return_value=True) as opener:
+            state = self.js(
+                NEXT_RENDER
+                + f"""
+                const bar = document.querySelector("#menubar");
+                const [file, view, help] = bar.querySelectorAll("details");
+                const key = (k, init = {{}}) => document.body.dispatchEvent(new KeyboardEvent("keydown",
+                  {{ key: k, ctrlKey: true, bubbles: true, cancelable: true, ...init }}));
+                const toggled = (menu) => new Promise((resolve) =>
+                  menu.addEventListener("toggle", resolve, {{ once: true }}));
+                let toggle = toggled(file);
+                file.open = true;
+                await toggle;
+                toggle = toggled(view);
+                view.open = true;
+                await toggle;
+                const oneOpen = !file.open && view.open;
+                document.querySelector('[data-step="step-save"]').click();
+                const afterJump = !view.open;
+                document.querySelector("#step-save").scrollIntoView({{ block: "start" }});
+                const covered = document.querySelector("#step-save").getBoundingClientRect().top
+                  < bar.getBoundingClientRect().bottom - 1;
+
+                await sendEdit(app.snap.injections[0].injection_id, "sample_name", "Renamed");
+                document.body.focus();
+                let rendered = nextRender();
+                key("z");
+                await rendered;
+                const undone = app.snap.injections[0].sample_name;
+
+                document.querySelector("#out-dir").value = {json.dumps(out)};
+                rendered = nextRender();
+                const saveKey = !key("s");
+                await rendered;
+                const saved = !document.querySelector("#saved").hidden;
+
+                const openKey = !key("o");
+                const focused = document.activeElement.id;
+                const panel = !document.querySelector("#browser").hidden;
+
+                const status = document.querySelector("#menu-status");
+                const announced = new Promise((resolve) => new MutationObserver((_, observer) => {{
+                  observer.disconnect();
+                  resolve();
+                }}).observe(status, {{ childList: true, characterData: true, subtree: true }}));
+                help.open = true;
+                document.querySelector('[data-link="guide"]').click();
+                await announced;
+                return {{ oneOpen, afterJump, covered, undone, saveKey, saved, openKey, focused, panel,
+                         status: document.querySelector("#menu-status").textContent,
+                         error: document.querySelector("#error").hidden ? "" : document.querySelector("#error").textContent }};
+                """
+            )
+        self.assertEqual(state["error"], "")
+        self.assertTrue(state["oneOpen"])
+        self.assertTrue(state["afterJump"])
+        self.assertFalse(state["covered"])
+        self.assertEqual(state["undone"], "S1")
+        self.assertTrue(state["saveKey"])
+        self.assertTrue(state["saved"])
+        self.assertTrue(os.path.isfile(os.path.join(out, "chromafig.json")))
+        self.assertTrue(state["openKey"])
+        self.assertEqual(state["focused"], "seq-path")
+        self.assertTrue(state["panel"])
+        opener.assert_called_once_with(server_module.HELP_LINKS["guide"])
+        self.assertIn("in the browser", state["status"])
 
     def test_description_is_metadata_and_overlays_need_no_condition(self) -> None:
         self.load()
