@@ -4,16 +4,23 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, RunEvent, State, Url, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
 };
+use tauri_plugin_updater::UpdaterExt;
 
 const SIDECAR_NAME: &str = "chromafig-sidecar";
 const HANDSHAKE_PREFIX: &str = "CHROMAFIG_URL ";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 const STDERR_TAIL_LINES: usize = 40;
+const RELEASES_PAGE: &str = "https://github.com/gyuminlee-repo/chromafig/releases/latest";
+/// Manifest entry of the AppImage. A .deb install has no updater bundle of its own, so it
+/// reads the version from this entry and is sent to the download page instead.
+const APPIMAGE_TARGET: &str = "linux-x86_64-appimage";
 
 /// Parses the sidecar handshake line. Only `http://127.0.0.1:<port>/` exactly
 /// is accepted, so the window can never be sent anywhere but the local server.
@@ -123,6 +130,105 @@ impl Sidecar {
     }
 }
 
+/// Asks a yes/no question with the given button labels. The native dialog blocks, so it runs
+/// on a blocking thread and the async runtime stays free.
+async fn ask(app: &AppHandle, title: &str, message: String, yes: &str, no: &str) -> bool {
+    let app = app.clone();
+    let (title, yes, no) = (title.to_string(), yes.to_string(), no.to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .message(message)
+            .title(title)
+            .buttons(MessageDialogButtons::OkCancelCustom(yes, no))
+            .blocking_show()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// A Linux package install (.deb) is sent to the release page instead, since the manifest
+/// only carries the AppImage for Linux. The bundle type is the one the build wrote into the
+/// binary, the same value the updater uses to pick its manifest entry.
+fn installs_in_place() -> bool {
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+    !matches!(
+        bundle_type(),
+        Some(BundleType::Deb | BundleType::Rpm | BundleType::Pacman)
+    )
+}
+
+/// Looks for a newer signed release once at start-up. Being offline or behind a proxy is
+/// not an error for the user: the check is logged and the app carries on.
+async fn offer_update(app: AppHandle, sidecar: Arc<Sidecar>) {
+    let in_place = installs_in_place();
+    let checked = match app.updater_builder() {
+        builder if in_place => builder.build(),
+        builder => builder.target(APPIMAGE_TARGET).build(),
+    };
+    let update = match checked {
+        Ok(updater) => updater.check().await,
+        Err(e) => Err(e),
+    };
+    let update = match update {
+        Ok(Some(update)) => update,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("[chromafig] update check skipped: {e}");
+            return;
+        }
+    };
+    let found = format!(
+        "chromafig {} is available. This copy is {}.",
+        update.version, update.current_version
+    );
+    if !in_place {
+        let message = format!("{found}\n\nThis copy was installed from the .deb package, which chromafig does not replace itself. Download the new .deb from the release page.");
+        if ask(&app, "Update chromafig", message, "Open download page", "Later").await {
+            if let Err(e) = app.opener().open_url(RELEASES_PAGE, None::<&str>) {
+                eprintln!("[chromafig] could not open {RELEASES_PAGE}: {e}");
+            }
+        }
+        return;
+    }
+    let message = format!("{found}\n\nUpdate now? chromafig downloads the new version, checks its signature, installs it and starts again. Changes not saved yet stay in the autosave and are offered when chromafig opens the sequence again.");
+    if !ask(&app, "Update chromafig", message, "Update now", "Later").await {
+        return;
+    }
+    let bytes = match update.download(|_, _| {}, || {}).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            // Nothing was stopped yet, so chromafig simply carries on.
+            let message = format!("The download of chromafig {} failed: {e}\n\nchromafig keeps running. The new version can be downloaded from {RELEASES_PAGE}.", update.version);
+            show_error(&app, message).await;
+            return;
+        }
+    };
+    // The installer replaces the sidecar program, so the server must be stopped first.
+    sidecar.shutdown();
+    match update.install(bytes) {
+        Ok(()) => app.restart(),
+        Err(e) => {
+            // The server is stopped, so the open page could no longer save anything:
+            // start this version again once the user has read the error.
+            let message = format!("The update to chromafig {} failed: {e}\n\nchromafig starts again with the version installed now. The new version can be downloaded from {RELEASES_PAGE}.", update.version);
+            show_error(&app, message).await;
+            app.restart();
+        }
+    }
+}
+
+async fn show_error(app: &AppHandle, message: String) {
+    let app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .message(message)
+            .kind(MessageDialogKind::Error)
+            .title("Update chromafig")
+            .blocking_show();
+    })
+    .await;
+}
+
 #[tauri::command]
 fn startup_status(sidecar: State<'_, Arc<Sidecar>>) -> Startup {
     sidecar.startup.lock().unwrap().clone()
@@ -221,6 +327,9 @@ pub fn run() {
     let sidecar = Arc::new(Sidecar::new());
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(sidecar.clone())
         .invoke_handler(tauri::generate_handler![startup_status])
         .setup(move |app| {
@@ -228,6 +337,7 @@ pub fn run() {
                 *sidecar.local_page.lock().unwrap() = window.url().ok();
             }
             start_sidecar(app.handle(), sidecar.clone());
+            tauri::async_runtime::spawn(offer_update(app.handle().clone(), sidecar.clone()));
             Ok(())
         })
         .on_window_event(|window, event| {
