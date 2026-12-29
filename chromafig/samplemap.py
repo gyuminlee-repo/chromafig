@@ -236,6 +236,8 @@ def plan(
     vials: dict[str, str],
     names: dict[str, str] | None = None,
     peaks: list[str] | None = None,
+    *,
+    role_aliases: dict[str, str] | None = None,
 ) -> tuple[dict[str, dict], dict]:
     """적용할 편집 값(주입별)과 보고를 만든다. names 는 시퀀스 표의 원래 시료 이름이다. 문제가 하나라도 있으면 아무것도 바꾸지 않도록
     여기서 MapError 를 낸다.
@@ -317,7 +319,9 @@ def plan(
             update[field] = " ".join(row[c] for c in cols if row[c])
         if "role" in single and row[single["role"]]:
             raw = row[single["role"]]
-            role = ROLE_ALIASES.get(raw.lower())
+            role = (role_aliases or ROLE_ALIASES).get(raw.lower())
+            if role not in ROLES:
+                role = None
             if role is None:
                 unknown_roles.add(raw)
                 target_row["unknown_role"] = raw

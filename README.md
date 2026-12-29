@@ -192,11 +192,38 @@ figure stay in their step.
    fitted peak, so above Save a note lists each fit marked Check fit (R² and the first
    warning) and each peak whose standard levels all come from the shared Conc. column
    while another peak has levels of its own, with Open calibration to check it first.
-   In the written files each `<peak>_concentration_prism.csv` is followed by the same
-   limit and fit note as Copy for Prism; the CSV itself stays a plain Prism table. If a
+   The app withholds the entire concentration Prism CSV when the visible values have
+   a limit, range or fit warning or include substitutions. Copy for Prism asks before copying those numbers
+   without flags. Review the individual concentrations CSV instead. The ordinary
+   figures and summaries still use the selected fill policy. A confirmed overwrite
+   clears a previously exported Prism table if it is now withheld. If a
    Prism CSV from an earlier grouped save already exists, a later save with all conditions
    hidden or removed includes it in the normal overwrite confirmation and replaces it with
    an empty table. A fresh ungrouped save does not create Prism CSVs.
+
+The sample map preview treats `culture` as `sample` (case insensitive).
+Unrecognized roles still require confirmation.
+
+### Separate DAD analysis
+
+In step 06, expand **Separate DAD analysis**. Select a peak defined in step 04,
+enter the center wavelength and full bandwidth in nm, and choose **Save DAD CSV**.
+This writes `<peak>_dad_window.csv` only, not a new set of figures. The file records
+the window, wavelength, bandwidth and units. These separate settings are not session edits.
+
+The DAD signal is the mean of the selected channels. The baseline connects the
+median signals of two 0.14 min intervals separated from the peak by 0.06 min
+on each side, at their mean times. Both intervals must be covered. Signals at
+the exact window edges are linearly interpolated between scans before trapezoidal
+integration in mAU seconds.
+Only included injections contribute. Assign at least three appropriate matrix
+blanks the `blank` role; their mean plus 3 or 10 sample SD defines the area LOD
+or LOQ. Standard areas are averaged by level and must increase with concentration.
+Provide at least two positive levels with mean areas at or above LOQ. Per-peak
+levels override the shared concentration. Missing levels do not enter the curve.
+Samples are interpolated between adjacent standards on log area and log concentration.
+Excluded, below-LOQ and out-of-range samples have no reported concentration.
+Use this only for methods where these blank and calibration assumptions apply.
 
 Edits are stored in a session file. The original ChemStation files are only read,
 never changed. Between Saves every accepted change is also kept in an autosave file
@@ -467,7 +494,7 @@ For each peak definition `<peak>`:
 | `<peak>_concentration.svg`, `.png` | Mean calibrated concentration per condition with each sample, the chosen error bars and the unit on the axis; samples outside the standard range are open circles, samples under the LOD or LOQ open down triangles, values put in by Not detected counts as a grey x, and a dashed line marks the LOQ; when the LOQ lies more than 1.5 times above the data top, the axis keeps to the data and the key above the plot reads `LOQ = 48.8 µM (above the axis)` (only when the peak has a calibration) |
 | `<peak>_concentration_summary.csv` | One row per condition: samples, how many have a concentration, how many were not detected (`n_not_detected`) or came out below 0 (`n_below_zero`), how many lie outside the standard range or below the LOQ, how many took the Not detected counts as value (`n_filled`), mean, SD, SEM and CV of the concentration, with the unit, model, weight, LOQ, fit status and `not_detected_as` (only when the peak has a calibration) |
 | `<peak>_prism.csv` | The areas as a Prism Column table, the same as Copy for Prism: one column per condition in the order and with the display names of the Conditions list, hidden conditions left out, a condition whose injections are all excluded kept as an empty column, one row per replicate |
-| `<peak>_concentration_prism.csv` | The same table of calibrated concentrations (only when the peak has a calibration) |
+| `<peak>_concentration_prism.csv` | Calibrated concentrations without limit, range, fit or substitution warnings |
 | `<peak>_calibration.csv` | One row per standard (`row_type` standard): concentration, area, whether it was used and why not, back-calculated concentration and error, and the fit (model, weight, coefficients, R², LOD, LOQ); then one row per level (`row_type` level) with the mean area, the number of standards in the fit in `used`, the mean back-calculated error, `level_n` and `level_rsd_percent` |
 | `<peak>_concentrations.csv` | One row per included sample injection: area, concentration from the calibration, a flag for areas outside the standard range, below 0 or not detected and for concentrations under the LOD or LOQ (`< LOD`, `< LOQ`), and the fit status and warnings of the calibration |
 | `<peak>_stats.csv` | One row per tested pair of conditions on the area: method, n and mean of each group, test statistic, p value and mark, and the ANOVA F and p (only with Statistics on) |
@@ -485,7 +512,7 @@ Every figure is written in each chosen format (`.svg`, `.pdf`, `.png`, `.tiff`);
 tables list the default SVG and PNG. With `P` peak definitions and `F` formats a save
 writes `2FP` figure files and two shared CSVs, plus `2F` figure files and three CSVs
 for each calibrated peak. When Prism columns exist, add one area CSV per peak and
-one concentration CSV per calibrated peak. Save this view and Save spectra write into
+one concentration CSV per calibrated peak that passes the Prism checks. Save this view and Save spectra write into
 `views/` in the same folder. With
 Statistics on, each peak adds `<peak>_stats.csv`, and a calibrated peak also
 `<peak>_concentration_stats.csv`. CSV files
@@ -566,7 +593,7 @@ opening the folder.
 ## Limitations
 
 - Peak areas, heights, widths and symmetry come from the ChemStation integration in
-  the AIA export. chromafig does not re-integrate the signal or recompute areas.
+  the AIA export. Only the separate DAD export re-integrates the signal.
 - Version 1 supports a single detection wavelength per sequence. A sequence whose
   injections use different wavelengths is rejected.
 - A command line interface for batch use is planned for a later version.
