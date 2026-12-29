@@ -67,8 +67,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unicodedata
 import warnings
 import webbrowser
 from collections import Counter
@@ -256,6 +258,8 @@ class AppState:
         # What the autosave file holds, as JSON text, so a request that changes nothing
         # is not counted and writes nothing.
         self._autosaved: str | None = None
+        # Unlike the change baseline, only a successful write owns an autosave.
+        self._written_autosave: str | None = None
         # The offered session as read at open: a restore applies it even after later edits
         # have replaced the autosave file it came from.
         self._offer_data: dict | None = None
@@ -273,6 +277,7 @@ class AppState:
         self._autosave_needs_inputs = False
         # Folders written into in this run (normcase paths); Open folder opens only these.
         self.written_dirs: set[str] = set()
+        self._archive_offer: tuple[str, tuple[Path, ...], tuple[Path, ...]] | None = None
 
     def browse(self, path: object) -> dict:
         """폴더 하나의 하위 폴더 목록. .D 폴더를 담은 폴더는 시퀀스로 표시한다.
@@ -403,13 +408,12 @@ class AppState:
             and bool(self.seq_dir)
             and _same_path(source, self.seq_dir)
         )
-        self._confirm_discard(
-            discard, f"Open the session {path}", "replace" if replaces else "leave"
-        )
-        self._load(source)
-        self._apply_session(path, data)
+        action = f"Open the session {path}"
+        if replaces:
+            self._confirm_discard(discard, action, "replace")
+        self._apply_session(path, data, source=source, discard=discard)
 
-    def restore(self, path: object) -> None:
+    def restore(self, path: object, discard: bool = False) -> None:
         """Re-apply a saved session to the open sequence, replacing current edits."""
         seq_dir = self.require_open()
         if not isinstance(path, str) or not path.strip():
@@ -428,7 +432,7 @@ class AppState:
                 f"{session_file} was saved from {data.get('source_path')!r}, "
                 f"not from the open sequence {seq_dir}."
             )
-        self._apply_session(session_file, data)
+        self._apply_session(session_file, data, discard=discard)
 
     def edit_count(self) -> int:
         """Edits that a reload would lose: changed fields, peaks, calibrations, unit and
@@ -514,21 +518,48 @@ class AppState:
             + _statistics_edits(data.get("statistics") or {})
         )
 
-    def _apply_session(self, path: str, data: dict) -> None:
-        """Replace edits, peaks, calibrations, unit and colours with the saved ones.
-        A bad value leaves the current state as it was."""
-        before = (
-            {k: dataclasses.replace(v) for k, v in self.edits.items()},
-            self.condition_source,
-            list(self.definitions),
-            dict(self.calibrations),
-            set(self.zero_kept),
-            copy.deepcopy(self.left_out),
-            self.concentration_unit,
-            dict(self.peak_units),
-            copy.deepcopy(self.figure_options),
-            dict(self.statistics),
-        )
+    def _apply_session(
+        self, path: str, data: dict, *, source: str | None = None, discard: bool = False
+    ) -> None:
+        """Commit the sequence and its edits together, after validation and recovery."""
+        with self.lock:
+            candidate = copy.copy(self)
+            if source is not None:
+                candidate._load(source, scan_owner=self)
+            action = f"Open the session {path}" if source else "Restore this session"
+            if not discard and (not data.get("autosave") or candidate._offer_replaced):
+                seq_dir = candidate.require_open()
+                target = autosave_path(seq_dir)
+                if target.is_file():
+                    auto = _read_session(str(target))
+                    # Restore confirms the edits on screen, not another writer's file.
+                    # Direct Open must still ask even for our own changes.
+                    own = source is None and self._written_autosave == self._autosave_key(auto)
+                    if (
+                        not own
+                        and _same_path(auto.get("source_path"), seq_dir)
+                        and (candidate._offer_replaced or auto["saved_at"] >= data["saved_at"])
+                        and (edits := candidate._session_edit_count(auto))
+                    ):
+                        offer = {
+                            "saved_at": auto["saved_at"],
+                            "edits": edits,
+                            "changes": auto.get("unsaved_changes") or 0,
+                        }
+                        if source and self.unsaved_changes and self.edit_count():
+                            action += " (your current changes stay in their autosave)"
+                        raise _offer_conflict(offer, seq_dir, f"{action}? It removes")
+            if source is not None:
+                self._confirm_discard(discard, action, "leave")
+            candidate._restore_edits(path, data)
+            self.__dict__.update(vars(candidate))
+
+    def _restore_edits(self, path: str, data: dict) -> None:
+        # The candidate shares read-only sequence data with the live state. Detach
+        # containers updated in place before running any of the editing methods.
+        self.output_dirs = dict(self.output_dirs)
+        self.warnings = list(self.warnings)
+        self.calibrations = {}
         unknown: list[str] = []
         try:
             self.edits = {
@@ -551,9 +582,10 @@ class AppState:
                     if field in rec:
                         self.edit(injection_id, field, rec[field])
             # A saved window outside the run is restored and warned about, not refused.
-            self.set_definitions(data.get("peak_definitions") or [], check_run=False)
+            self.set_definitions(
+                data.get("peak_definitions") or [], check_run=False, restoring=True
+            )
             names = {d.name for d in self.definitions}
-            self.calibrations = {}
             self.zero_kept = set()
             self.left_out = {}
             for name, choice in (data.get("calibration") or {}).items():
@@ -604,19 +636,9 @@ class AppState:
                 self.set_statistics(
                     {k: saved_stats[k] for k in self.statistics if k in saved_stats}
                 )
-        except ApiError as exc:
-            (
-                self.edits,
-                self.condition_source,
-                self.definitions,
-                self.calibrations,
-                self.zero_kept,
-                self.left_out,
-                self.concentration_unit,
-                self.peak_units,
-                self.figure_options,
-                self.statistics,
-            ) = before
+            auto = bool(data.get("autosave"))
+            changes = int(data.get("unsaved_changes") or 0) if auto else 0
+        except (ApiError, AttributeError, TypeError, ValueError, OverflowError) as exc:
             raise ApiError(f"Cannot restore {path}: {exc}") from exc
         seq_dir = self.require_open()
         saved_out = data.get("output_dir")
@@ -650,7 +672,6 @@ class AppState:
         self._offer_data = None
         # The restored session replaces the table, so earlier changes are no longer undone.
         self.undo_stack = []
-        auto = bool(data.get("autosave"))
         self.restored = {
             "path": path,
             "saved_at": data.get("saved_at"),
@@ -658,16 +679,21 @@ class AppState:
             "stale_inputs": stale,
             "unknown_ids": unknown,
             "autosave": auto,
-            "changes": int(data.get("unsaved_changes") or 0) if auto else 0,
+            "changes": changes,
         }
         # An autosave brings back its count of changes not saved yet; a Save has none, and
         # an autosave that differs from it would be offered again on the next start.
-        self.unsaved_changes = int(data.get("unsaved_changes") or 0) if auto else 0
+        self.unsaved_changes = changes
         saved = data.get("last_saved_at") if auto else data.get("saved_at")
         self.last_saved_at = saved if isinstance(saved, str) else None
-        self._autosaved = self._change_key(self._autosave_payload())
+        payload = self._autosave_payload()
+        self._autosaved = self._change_key(payload)
         if not auto:
             self._drop_autosave()
+        elif self._offer_replaced:
+            self._autosave_needs_inputs = self._inputs is None
+            self._write_autosave(payload, required=True)
+        self._offer_replaced = False
 
     def output_dir_for(self, seq_dir: str) -> str:
         """The folder the user last saved this sequence to, else its own default."""
@@ -682,7 +708,7 @@ class AppState:
             if note not in self.warnings:
                 self.warnings.append(note)
 
-    def _load(self, seq_dir: str) -> None:
+    def _load(self, seq_dir: str, *, scan_owner: AppState | None = None) -> None:
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -747,11 +773,14 @@ class AppState:
             self._offer_data = None
             self._offer_replaced = False
             self._inputs = None
+            self._written_autosave = None
             self._autosave_needs_inputs = False
             ready = threading.Event()
             self.inputs_ready = ready
             threading.Thread(
-                target=self._scan_inputs,
+                # Only the live state can accept the scan. Its event changes
+                # under the lock only if this candidate is committed.
+                target=(scan_owner or self)._scan_inputs,
                 args=(seq_dir, ready),
                 name="chromafig-inputs",
                 daemon=True,
@@ -850,7 +879,13 @@ class AppState:
         finally:
             ready.set()
 
-    def _write_autosave(self, payload: dict) -> None:
+    @classmethod
+    def _autosave_key(cls, data: dict) -> str:
+        # session.save stamps these fields and session.load computes stale_inputs.
+        metadata = {"schema_version", "tool_version", "saved_at", "stale_inputs"}
+        return cls._change_key({k: v for k, v in data.items() if k not in metadata})
+
+    def _write_autosave(self, payload: dict, *, required: bool = False) -> None:
         target = autosave_path(self.require_open())
         try:
             payload["inputs"] = self._inputs or []
@@ -859,7 +894,10 @@ class AppState:
             payload["last_saved_at"] = self.last_saved_at
             target.parent.mkdir(parents=True, exist_ok=True)
             session.save(target, payload)
+            self._written_autosave = self._autosave_key(payload)
         except OSError as exc:
+            if required:
+                raise ApiError(f"Cannot restore the autosave at {target}: {exc}") from exc
             note = (
                 f"Could not keep the changes not saved yet in {target}: {exc}. "
                 "Save in step 06 to keep them."
@@ -871,6 +909,7 @@ class AppState:
         """Remove the autosave once a Save or a restored Save holds the same edits."""
         target = autosave_path(self.require_open())
         self._autosave_needs_inputs = False
+        self._written_autosave = None
         try:
             target.unlink(missing_ok=True)
         except OSError as exc:
@@ -1406,8 +1445,8 @@ class AppState:
 
     def set_statistics(self, body: object) -> None:
         """Change the significance test of the quantification figures. Keys left out keep
-        their value; a bad value changes nothing. A reference that is not a drawn condition
-        falls back to the first one when the test runs."""
+        their value; a bad value changes nothing. Only an empty reference selects
+        the first testable condition automatically."""
         self.require_open()
         if not isinstance(body, dict):
             raise ApiError("Statistics options must be a JSON object.")
@@ -1437,15 +1476,27 @@ class AppState:
 
     def significance(self, groups: dict[str, list[float]]) -> dict:
         options = self.statistics
-        return stats.compare(
-            groups, options["test"], options["comparison"], options["reference"]
-        )
+        reference = options["reference"]
+        if options["comparison"] == "reference" and reference:
+            count = len(groups.get(reference, []))
+            if count < 2:
+                # Do not let compare substitute another condition for an explicit choice.
+                result = stats.compare({}, options["test"], "reference")
+                result["skipped"] = list(groups)
+                result["reason"] = (
+                    f"Not tested: reference {reference} has {count} usable "
+                    f"{'value' if count == 1 else 'values'}; at least 2 are required."
+                )
+                return result
+        return stats.compare(groups, options["test"], options["comparison"], reference)
 
     def untested_note(self, groups: dict[str, list[float]], result: dict) -> str:
         """Why a figure has no bracket at all: the conditions with too few values. Empty when
         some pair was tested."""
         if result["rows"]:
             return ""
+        if result.get("reason"):
+            return result["reason"]
         if not groups:
             return "Not tested: no condition with a value is drawn."
         labels = self.figure_options["labels"]
@@ -1651,36 +1702,35 @@ class AppState:
             f: notes[os.path.basename(f)] for f in files if os.path.basename(f) in notes
         }
 
-    def statistics_tables(self) -> tuple[dict[str, dict], dict[str, dict]]:
+    def statistics_tables(
+        self, *, for_csv: bool = False
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
         """Stats tables of every peak by area and, for fitted peaks, by concentration.
         Both are empty while statistics are off."""
         by_area: dict[str, dict] = {}
         by_concentration: dict[str, dict] = {}
         if not self.statistics["enabled"]:
             return by_area, by_concentration
+        def table(name: str, quantity: str, groups: dict[str, list[float]]) -> dict:
+            result = self.significance(groups)
+            columns, rows = export.build_stats_rows(name, quantity, result)
+            note = self.untested_note(groups, result)
+            if for_csv and result.get("reason"):
+                # CSV has no separate note field. Keep all test measurements blank.
+                columns.append("note")
+                fields = {"peak_name": name, "quantity": quantity, "note": note}
+                rows.append([fields.get(key) for key in columns])
+            return {"columns": columns, "rows": rows, "note": note}
+
         views = self.views()
         for d in self.definitions:
-            groups = self.area_groups(views, d)
-            result = self.significance(groups)
-            columns, rows = export.build_stats_rows(d.name, AREA_QUANTITY, result)
-            by_area[d.name] = {
-                "columns": columns,
-                "rows": rows,
-                "note": self.untested_note(groups, result),
-            }
+            by_area[d.name] = table(d.name, AREA_QUANTITY, self.area_groups(views, d))
             payload = self.calibration_of(d.name)
             if payload["fit"] is None:
                 continue
-            groups = self.concentration_groups(payload)
-            result = self.significance(groups)
-            columns, rows = export.build_stats_rows(
-                d.name, _concentration_quantity(payload), result
+            by_concentration[d.name] = table(
+                d.name, _concentration_quantity(payload), self.concentration_groups(payload)
             )
-            by_concentration[d.name] = {
-                "columns": columns,
-                "rows": rows,
-                "note": self.untested_note(groups, result),
-            }
         return by_area, by_concentration
 
     def excluded(self) -> list[str]:
@@ -1988,7 +2038,9 @@ class AppState:
         except samplemap.MapError as exc:
             raise ApiError(str(exc)) from exc
 
-    def set_definitions(self, raw: object, check_run: bool = True) -> None:
+    def set_definitions(
+        self, raw: object, check_run: bool = True, *, restoring: bool = False
+    ) -> None:
         """Replace the peak windows. check_run refuses a window that lies wholly outside the
         recorded signal, where it can never find a peak."""
         self.require_open()
@@ -2042,32 +2094,25 @@ class AppState:
             if isinstance(was, str) and was.strip() and was.strip() != name:
                 renames[was.strip()] = name
         self.definitions = parsed
-        moved = {
-            new: self.calibrations[old]
-            for old, new in renames.items()
-            if old in self.calibrations
-        }
-        for old in renames:
-            self.calibrations.pop(old, None)
-        self.calibrations.update(moved)
-        # Levels and units follow a renamed peak and go with a removed one.
-        names = {d.name for d in parsed}
+        # Restore loads its own settings and discards history only after success.
+        if restoring:
+            return
+        # An explicit rename takes precedence over a removed peak of the same name.
+        destinations = {k: k for k in seen.difference(renames.values())}
+        destinations.update(renames)
 
         def carried(by_peak: dict) -> dict:
-            return {
-                renames.get(k, k): v
-                for k, v in by_peak.items()
-                if renames.get(k, k) in names
-            }
+            return {destinations[k]: v for k, v in by_peak.items() if k in destinations}
 
+        self.calibrations = carried(self.calibrations)
+        self.figure_options["axis_labels"] = carried(self.figure_options["axis_labels"])
         self.peak_units = carried(self.peak_units)
         self.left_out = carried(self.left_out)
-        self.zero_kept = {
-            renames.get(k, k) for k in self.zero_kept if renames.get(k, k) in names
-        }
-        for record in self.edits.values():
-            if record.peak_concentrations:
-                record.peak_concentrations = carried(record.peak_concentrations)
+        self.zero_kept = {destinations[k] for k in self.zero_kept if k in destinations}
+        for edits in [self.edits, *(before for _, before in self.undo_stack)]:
+            for record in edits.values():
+                if record.peak_concentrations:
+                    record.peak_concentrations = carried(record.peak_concentrations)
 
     def injection(self, injection_id: object) -> Injection:
         self.require_open()
@@ -3006,6 +3051,71 @@ class AppState:
             ),
         )
 
+    def _check_save(self, planned: list[Path], overwrite: bool, clear: set[Path]) -> None:
+        """Check the complete Save set, not independent map, DAD or view exports."""
+        offer, self._archive_offer = self._archive_offer, None
+        out = planned[0].parent
+        names: dict[str, str] = {}
+        for path in planned:
+            key = _output_key(path.name)
+            if key in names:
+                raise ApiError(
+                    f"Output filename collision: {names[key]} and {path.name}. "
+                    "Rename one of the peaks before saving."
+                )
+            names[key] = path.name
+        if not out.is_dir():
+            return
+
+        stale = []
+        hint = "Choose a new output folder to keep the previous files separate."
+        with _writing(out):
+            for path in sorted(out.iterdir()):
+                key = _output_key(path.name)
+                if key not in names and not _save_output(key):
+                    continue
+                if (
+                    path.is_symlink()
+                    or not path.is_file()
+                    or path.stat().st_nlink > 1
+                    or (key in names and names[key] != path.name)
+                    or key == SESSION_FILE + ".tmp"
+                ):
+                    raise ApiError(f"Conflicting output: {path.name}. {hint}")
+                if key not in names:
+                    stale.append(path)
+
+            # A matching suffix alone never authorizes moving or emptying a file.
+            if stale or clear:
+                target = out / SESSION_FILE
+                try:
+                    previous = json.loads(target.read_text(encoding="utf-8"))
+                except (FileNotFoundError, ValueError) as exc:
+                    raise ApiError(f"Cannot verify previous outputs. {hint}") from exc
+                if not isinstance(previous, dict) or previous.get("source_path") != self.seq_dir:
+                    raise ApiError(f"Cannot verify previous outputs. {hint}")
+                hashes = previous.get("output_sha256")
+                for path in [*stale, *clear]:
+                    if not isinstance(hashes, dict) or hashes.get(path.name) != _digest(path):
+                        raise ApiError(f"Unverified previous output: {path.name}. {hint}")
+            if stale:
+                pending = (self.require_open(), tuple(planned), tuple(stale))
+                if not overwrite:
+                    self._archive_offer = pending
+                    raise ApiError(
+                        f"{len(stale)} previous output(s) no longer apply. Confirm to "
+                        "move them into a previous-* subfolder and overwrite current "
+                        "outputs, or choose a new output folder.",
+                        HTTPStatus.CONFLICT,
+                        existing=[str(p) for p in stale + planned if p.exists()],
+                    )
+                if offer != pending:
+                    raise ApiError(f"Stale output: {stale[0].name}. {hint}")
+                backup = Path(tempfile.mkdtemp(prefix="previous-", dir=out))
+                for path in stale:
+                    path.rename(backup / path.name)
+            _check_overwrite(planned, out, overwrite)
+
     def save(
         self,
         output_dir: object,
@@ -3029,7 +3139,7 @@ class AppState:
             # Table work comes before any peak: keep names, conditions, roles and levels in
             # the session alone; figures and CSVs need a peak definition.
             target = out / SESSION_FILE
-            _check_overwrite([target], out, overwrite)
+            self._check_save([target], overwrite, set())
             with _writing(out):
                 out.mkdir(parents=True, exist_ok=True)
                 session.save(target, self._session_payload(seq_dir, [], str(out), bar))
@@ -3042,7 +3152,7 @@ class AppState:
             for d in self.definitions
             for kind in FIGURE_KINDS
             for ext in formats
-        ] + [out / "peaks.csv", out / "summary.csv", out / "chromafig.json"]
+        ] + [out / "peaks.csv", out / "summary.csv", out / SESSION_FILE]
         # The Prism Column tables Copy for Prism gives: <peak>_prism.csv of the areas and
         # <peak>_concentration_prism.csv for a fitted peak.
         prism_tables = self.prism_tables()
@@ -3056,6 +3166,7 @@ class AppState:
             # now hidden or unassigned. Fresh ungrouped saves still do not create it.
             if table["conditions"] or path.exists():
                 prism_files[path] = table
+        area_keys = {_output_key(p.name) for p in prism_files}
         for name, tables in prism_tables.items():
             table = tables.get("concentration")
             if table is None:
@@ -3065,13 +3176,17 @@ class AppState:
                 withheld[name] = table["review"]
                 continue
             # Do not replace an active area table at the same path.
-            if path not in prism_files and (table["conditions"] or path.exists()):
+            if _output_key(path.name) in area_keys:
+                continue
+            if table["conditions"] or path.exists():
                 prism_files[path] = table
         # A fit can disappear, so its old concentration table is not present in
         # prism_tables(). Include that existing path and clear it on confirmed save.
         empty_prism = self._prism_table([], [], {}, {}, "", "")
         for definition in self.definitions:
             path = out / f"{definition.name}_concentration_prism.csv"
+            if _output_key(path.name) in area_keys:
+                continue
             if path.exists() and path not in prism_files:
                 prism_files[path] = empty_prism
         planned += list(prism_files)
@@ -3091,15 +3206,27 @@ class AppState:
                 out / f"{c['peak']}_concentrations.csv",
                 out / f"{c['peak']}_concentration_summary.csv",
             ]
-        by_area, by_concentration = self.statistics_tables()
-        stats_files = {
-            out / f"{name}_stats.csv": table for name, table in by_area.items()
-        } | {
-            out / f"{name}_concentration_stats.csv": table
+        by_area, by_concentration = self.statistics_tables(for_csv=True)
+        # Keep duplicate paths until preflight: merging dicts would drop one table.
+        stats_files = [
+            (out / f"{name}_stats.csv", table) for name, table in by_area.items()
+        ] + [
+            (out / f"{name}_concentration_stats.csv", table)
             for name, table in by_concentration.items()
-        }
-        planned += list(stats_files)
-        _check_overwrite(planned, out, overwrite)
+        ]
+        # Include both peak names when two quantities would use the exact same file.
+        area_names = {_output_key(name): name for name in by_area}
+        for name in by_concentration:
+            other = area_names.get(_output_key(f"{name}_concentration"))
+            if other is not None:
+                raise ApiError(
+                    f"Statistics filename collision: concentration for {name!r} and "
+                    f"area for {other!r} both use {name}_concentration_stats.csv. "
+                    "Rename one of the peaks before saving."
+                )
+        planned += [path for path, _ in stats_files]
+        clear = {p for p, table in prism_files.items() if not table["conditions"]}
+        self._check_save(planned, overwrite, clear)
 
         views = self.views()
         included = self.included()
@@ -3170,14 +3297,14 @@ class AppState:
                         self.fill_of(c)[2],
                     )
                 )
-            for path, table in stats_files.items():
+            for path, table in stats_files:
                 written.append(
                     export.write_rows_csv(str(path), table["columns"], table["rows"])
                 )
             session_path = out / SESSION_FILE
-            session.save(
-                session_path, self._session_payload(seq_dir, hits, str(out), bar)
-            )
+            payload = self._session_payload(seq_dir, hits, str(out), bar)
+            payload["output_sha256"] = {p.name: _digest(p) for p in map(Path, written)}
+            session.save(session_path, payload)
             written.append(str(session_path))
         self._saved(seq_dir, out, bar)
         return written
@@ -3841,6 +3968,32 @@ def _written(files: list[str]) -> dict:
     return {"files": files, "folder": os.path.dirname(files[0]) if files else None}
 
 
+def _output_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+_SAVE_SUFFIXES = (
+    "_prism.csv", "_stats.csv", "_calibration.csv", "_concentrations.csv",
+    "_concentration_summary.csv",
+    *(f"_{kind}.{ext}" for kind in (*FIGURE_KINDS, *CALIBRATED_KINDS)
+      for ext in figure.FORMATS),
+)
+
+
+def _save_output(key: str) -> bool:
+    return key in ("peaks.csv", "summary.csv", SESSION_FILE + ".tmp") or key.endswith(
+        _SAVE_SUFFIXES
+    )
+
+
+def _digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _check_overwrite(planned: list[Path], out: Path, overwrite: bool) -> None:
     existing = [str(p) for p in planned if p.exists()]
     if existing and not overwrite:
@@ -4273,8 +4426,16 @@ class Handler(BaseHTTPRequestHandler):
         route = (method, url.path)
         assert isinstance(self.server, ChromafigServer)
         state = self.server.state
+        started = False
         try:
             self._guard(method)
+            api_post = method == "POST" and url.path.startswith("/api/")
+            body = self._body() if api_post else {}
+            # A preconnected client may finish sending its request after drain starts.
+            started = self.server.begin_dispatch()
+            if not started:
+                self.close_connection = True
+                raise ApiError("Server is stopping.", HTTPStatus.SERVICE_UNAVAILABLE)
             if method == "GET" and url.path in STATIC_FILES:
                 name, ctype = STATIC_FILES[url.path]
                 self._send(HTTPStatus.OK, (STATIC_DIR / name).read_bytes(), ctype)
@@ -4347,24 +4508,23 @@ class Handler(BaseHTTPRequestHandler):
                         payload = state.purity(query.get("id"), query.get("index"))
                 self._json(HTTPStatus.OK, payload)
                 return
-            if method == "POST" and url.path.startswith("/api/"):
-                body = self._body()
+            if api_post:
                 with state.lock:
                     state.revision += 1
                     held = (
-                        state.hold_offer(bool(body.pop("discard", False)))
+                        state.hold_offer(body.pop("discard", False) is True)
                         if url.path in CHANGE_PATHS
                         else None
                     )
                     if url.path == "/api/open":
                         state.open(
                             body.get("path"),
-                            bool(body.get("discard")),
+                            body.get("discard") is True,
                             bool(body.get("session")),
                         )
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/restore":
-                        state.restore(body.get("path"))
+                        state.restore(body.get("path"), body.get("discard") is True)
                         self._json(HTTPStatus.OK, state.snapshot())
                     elif url.path == "/api/edit":
                         before = state.copy_edits()
@@ -4434,7 +4594,7 @@ class Handler(BaseHTTPRequestHandler):
                         report = state.map_apply(
                             body.get("text"),
                             body.get("mapping"),
-                            bool(body.get("anyway")),
+                            body.get("anyway") is True,
                         )
                         state.remember("Sample map", before)
                         state.note_change(held)
@@ -4457,7 +4617,7 @@ class Handler(BaseHTTPRequestHandler):
                             bool(body.get("show_standards")),
                             bool(body.get("annotate")),
                             body.get("error_bar"),
-                            bool(body.get("discard")),
+                            body.get("discard") is True,
                             withheld=withheld if body.get("protect_prism") is True else None,
                         )
                         notes = state.prism_file_notes(files)
@@ -4506,6 +4666,9 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": f"Unexpected error: {type(exc).__name__}: {exc}"},
             )
+        finally:
+            if started:
+                self.server.end_dispatch()
 
     def do_GET(self):  # noqa: N802 - name fixed by BaseHTTPRequestHandler
         self._dispatch("GET")
@@ -4520,6 +4683,37 @@ class ChromafigServer(ThreadingHTTPServer):
     def __init__(self, port: int = 0) -> None:
         super().__init__((HOST, port), Handler)
         self.state = AppState()
+        self._running = 0
+        self._draining = False
+        self._running_changed = threading.Condition()
+
+    def begin_dispatch(self) -> bool:
+        with self._running_changed:
+            if self._draining:
+                return False
+            self._running += 1
+            return True
+
+    def end_dispatch(self) -> None:
+        with self._running_changed:
+            self._running -= 1
+            self._running_changed.notify_all()
+
+    def drain(self, timeout: float) -> int:
+        """Wait up to timeout seconds for the requests in progress (an export writing
+        its files) to finish; return how many are still running."""
+        with self._running_changed:
+            self._draining = True
+            self._running_changed.wait_for(lambda: self._running == 0, timeout)
+            return self._running
+
+    def open_initial(self, path: str) -> None:
+        """Open the sequence given on the command line; a failure is kept as text and
+        shown by the page instead of stopping the server."""
+        try:
+            self.state.open(path)
+        except ApiError as exc:
+            self.state.error = str(exc)
 
     @property
     def url(self) -> str:
@@ -4530,13 +4724,9 @@ class ChromafigServer(ThreadingHTTPServer):
 def create_server(port: int = 0, initial_path: str | None = None) -> ChromafigServer:
     """Bind to 127.0.0.1. port=0 lets the OS pick a free port.
 
-    If initial_path is given it is opened now; a failure is kept as text and shown
-    by the page instead of stopping the server.
+    If initial_path is given it is opened now (see ChromafigServer.open_initial).
     """
     server = ChromafigServer(port)
     if initial_path:
-        try:
-            server.state.open(initial_path)
-        except ApiError as exc:
-            server.state.error = str(exc)
+        server.open_initial(initial_path)
     return server

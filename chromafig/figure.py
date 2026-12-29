@@ -348,7 +348,7 @@ def chromatogram_overlay(
     blanks, and take no colour from the sample palette.
     options['overlay'] is 'condition' (default: one colour per condition), 'injection'
     (each trace in options['trace_colors'][id], labelled options['trace_labels'][id]) or
-    'mean' (the mean trace of each condition with its min-max range shaded).
+    'mean' (mean and shaded min-max range over each group's shared time interval).
     Injections without a condition are drawn one by one in every mode; their default
     colours avoid every group colour and options['reserved_colors'], the colours of
     groups not drawn here such as hidden ones.
@@ -470,8 +470,10 @@ def chromatogram_overlay(
     y_in_view: list[np.ndarray] = []
     if mode == "mean" and groups:
         for key, group in groups.items():
+            start = max(x_lo, max(inj.time[0] for inj in group))
+            stop = min(x_hi, min(inj.time[-1] for inj in group))
             grid = np.asarray(group[0].time, dtype=float)
-            grid = grid[(grid >= x_lo) & (grid <= x_hi)]
+            grid = grid[(grid >= start) & (grid <= stop)]
             if grid.size == 0:
                 continue
             stacked = np.vstack(
@@ -546,11 +548,11 @@ def chromatogram_overlay(
         ax.set_ylim(y_min - pad * 0.3, y_max + pad)
     ax.set_xlabel(options.get("x_label") or TIME_LABEL)
     ax.set_ylabel(options.get("y_label") or ABSORBANCE_LABEL)
-    if traces and outside:
+    if ax.lines and outside:
         ax.legend(
             loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=False, ncol=columns
         )
-    elif traces and legend == "inside":
+    elif ax.lines and legend == "inside":
         ax.legend(loc="best", frameon=False)
     return fig
 

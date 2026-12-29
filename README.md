@@ -94,6 +94,11 @@ chromafig path/to/sequence_folder
 ```
 
 Press Ctrl+C in the terminal to stop. The command exits with code 0.
+On shutdown the server stops taking new work and waits up to 10 minutes for
+requests already in progress, including exports. Idle connections do not delay
+shutdown. An export still running at that limit may be incomplete.
+On desktop the server reports its address before loading the initial sequence,
+so a large sequence can still be loading when the window opens.
 
 ## Six steps on screen
 
@@ -101,7 +106,9 @@ The menu bar stays at the top of the window. File opens a folder or a saved sess
 saves, View jumps to a step, and Help opens this guide or the latest release page in
 the browser and shows the version. Ctrl+S saves, Ctrl+O opens a folder and Ctrl+Z is
 Undo last change outside text fields (Cmd on a Mac). Buttons that act on one table or
-figure stay in their step.
+figure stay in their step. Save, Open and Restore finish the active cell edit
+and wait for pending changes. If a pending edit fails, the operation stops
+instead of using the previous value.
 
 1. Choose the sequence folder: paste its path, or pick it in the Data folders panel on
    the left, as in the ChemStation navigation tree. Folders that hold .D injections are
@@ -159,7 +166,9 @@ figure stay in their step.
    peak on the chromatogram, click Use as peak in the peak table, or type the start and
    end times, and give each peak a name. The window shows as a band on the plot until
    it is added, and every defined peak keeps a labelled band there. Name, From and To of a defined
-   peak can be edited in its row; a renamed peak keeps its calibration settings.
+   peak can be edited in its row. Renaming a peak carries its calibration,
+   per-peak levels and axis labels to the new name. Undoing table edits respects
+   that rename. Reusing a deleted name does not restore the old settings.
    A window that starts after the end of the run is refused, with the reason under the
    form so the page stays at step 04. Under the peak table a
    warning lists windows that run past the end of the run, find no peak in any
@@ -250,6 +259,9 @@ Clicking the open sequence again only scrolls to its table, and Load on the same
 folder reloads it from disk after asking; the changes not saved are offered again right
 after the reload. Opening a saved session of the open sequence asks first, because it
 replaces the changes not saved and removes their autosave.
+Even after a restart, opening a saved session file or its output folder asks
+before discarding edits in an equally recent or newer autosave for that sequence.
+If session validation fails, the current sequence, edits and Undo history stay in place.
 Restoring a session keeps saved conditions. If an older session lacks the
 `condition_source: "explicit"` marker and a saved condition matches the instrument
 Description, chromafig warns you to review it rather than clearing it.
@@ -432,7 +444,9 @@ that reaches half height only at the edge of the peak window.
 - Traces sets how the chromatogram figure draws the injections: one colour per
   condition (the default), each injection in its step 03 colour with its own legend
   entry, or the mean trace of each condition with its lowest to highest value shaded
-  and `n` in the legend. In all three modes, included samples with a signal but
+  and `n` in the legend. The mean and shaded range use only times covered by
+  every trace in the group. With no shared time interval, neither is drawn.
+  In all three modes, included samples with a signal but
   no condition remain individual traces. Mean per condition never averages them.
   An explicitly picked injection colour overrides that individual trace in grouped
   and mean modes. Default per-injection colours are used only in Each injection mode
@@ -460,8 +474,11 @@ until you tick Test and mark significance.
 
 - Test: Welch t-test (unequal variances, uncorrected for multiple pairs) or one-way
   ANOVA followed by Dunnett against the reference or Tukey HSD over all pairs (scipy).
-- Compare: each condition against a reference (the first condition in figure order
-  unless you pick one) or all pairs.
+- Compare: each condition against a reference or all pairs. An empty reference
+  selects the first testable condition in figure order. If a reference you picked
+  has fewer than two usable values, no other condition replaces it. The table
+  explains why the comparison was skipped and the statistics CSV contains a
+  `note` row with blank test measurements.
 - The test uses the values the figure draws: detected areas of included samples in the
   Quantification figure, calibrated concentrations in the Concentration figure, and not
   detected injections when Not detected counts as is 0 or LOD ÷ 2. Hidden
@@ -483,6 +500,15 @@ Save writes Prism CSVs only if at least one non-hidden sample condition exists.
 A condition with all its samples excluded still has an empty column.
 When a save replaces existing files, `overwrite` must be the JSON boolean `true`;
 text such as `"false"` never confirms replacement.
+
+Save checks output names before writing. If two figure or statistics filenames
+collide, even after case folding or Unicode normalization, rename a peak.
+When outputs no longer apply (for example after turning off Statistics), Save
+asks before moving them into a `previous-*` subfolder. Before moving old outputs
+or clearing obsolete Prism tables, it checks the sequence and file hashes in
+`chromafig.json`. If files have changed or an older session lacks those hashes,
+choose a new output folder. Separate sample map, DAD and view exports are not
+part of this cleanup.
 
 For each peak definition `<peak>`:
 
@@ -587,8 +613,10 @@ One sequence folder from OpenLab CDS ChemStation Edition containing:
 | `*.aia/*.cdf` | Detector signal and the integrated peak table (AIA / ANDI export) |
 
 Each `.cdf` file is matched to its `.D` folder through its `source_file_reference`
-attribute, not by file name order. Export the AIA files from ChemStation before
-opening the folder.
+attribute, not by file name order. The `.D`, `.aia` and `.cdf` extensions and
+injection references are matched without regard to case. Injection names keep
+their spelling on disk and must be unique ignoring case. Brackets in folder
+names are literal. Export the AIA files from ChemStation before opening the folder.
 
 ## Limitations
 

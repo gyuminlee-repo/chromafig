@@ -27,8 +27,10 @@ const app = {
   ignoredOffer: null,
   // Change requests sent and not answered yet: counted as not saved until the server keeps them.
   changesInFlight: 0,
-  // Their requests, so Undo can wait until the change it should undo has an answer.
-  pendingChanges: new Set(),
+  // Queued and running requests, mapped to the part of the session they write.
+  pendingChanges: new Map(),
+  definitionTargets: new Map(),
+  sessionBusy: false,
   // The user said OK to replacing the autosave on offer: later refusals of change requests sent
   // before that answer are resent with discard, not asked again. Cleared on open.
   offerDiscarded: false,
@@ -78,41 +80,78 @@ const CHANGE_URLS = new Set([
 
 async function api(method, url, body) {
   if (method !== "POST" || !CHANGE_URLS.has(url.split("?")[0])) return fetchApi(method, url, body);
-  const change = sendChange(method, url, body);
-  app.pendingChanges.add(change);
+  const scope = url === "/api/edit" && !body.edits ? `row:${body.injection_id}`
+    : url === "/api/figure-options" ? "figure" : null;
+  return enqueueChange(scope, () => sendChange(method, url, body));
+}
+
+async function enqueueChange(scope, task) {
+  if (app.sessionBusy) throw new Error("Wait for the session operation to finish before editing.");
+  // Distinct rows can overlap. Bulk edits, Undo and changes spanning rows wait for
+  // everything. Only wait on predecessors: a later request may itself depend on us.
+  const prior = [];
+  for (const [request, other] of app.pendingChanges) {
+    if (!scope || !other || scope === other) prior.push(request);
+  }
+  app.changesInFlight += 1;
+  renderUnsaved(app.snap || {});
+  const change = Promise.allSettled(prior).then(task);
+  app.pendingChanges.set(change, scope);
   try {
     return await change;
   } finally {
     app.pendingChanges.delete(change);
-  }
-}
-
-/* Resolves once every change request sent so far has its answer, kept or refused. */
-async function changesSettled() {
-  while (app.pendingChanges.size) await Promise.allSettled([...app.pendingChanges]);
-}
-
-async function sendChange(method, url, body) {
-  app.changesInFlight += 1;
-  renderUnsaved(app.snap || {});
-  try {
-    try {
-      return await fetchApi(method, url, body);
-    } catch (error) {
-      // The first change while an autosave is on offer and not restored would replace it:
-      // the server undid the change and asks. OK sends it again; Cancel keeps the offer.
-      if (error.status !== 409 || error.data.confirm !== "discard") throw error;
-      if (app.offerDiscarded || window.confirm(error.message)) {
-        app.offerDiscarded = true;
-        return await fetchApi(method, url, { ...(body || {}), discard: true });
-      }
-      render(await fetchApi("GET", "/api/injections"));
-      throw new ApiFailure("Not changed. Your changes not saved are still offered: choose Restore to keep them.", 409, error.data);
-    }
-  } finally {
     app.changesInFlight -= 1;
     renderUnsaved(app.snap || {});
   }
+}
+
+/* A refused edit must not silently turn into a save of the previous value. */
+async function changesSettled() {
+  const replies = await Promise.allSettled(app.pendingChanges.keys());
+  const failed = replies.find((reply) => reply.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
+// Keep the whole operation (including confirmation, retries and refresh) exclusive.
+// Native modal dialogs remain interactive even when the surrounding page is inert.
+async function withSession(task, button) {
+  if (app.sessionBusy) return;
+  await run(async () => {
+    document.activeElement?.blur();
+    if (!$("#error").hidden) return;
+    app.sessionBusy = true;
+    document.body.inert = true;
+    let snap;
+    try {
+      await changesSettled();
+      snap = await task();
+    } finally {
+      document.body.inert = false;
+      app.sessionBusy = false;
+    }
+    if (snap) render(snap);
+  }, button);
+}
+
+async function sendChange(method, url, body) {
+  let result;
+  try {
+    result = await fetchApi(method, url, body);
+  } catch (error) {
+    // The server undid the change and asks before replacing an offered autosave.
+    if (error.status !== 409 || error.data.confirm !== "discard") throw error;
+    if (!app.offerDiscarded && !window.confirm(error.message)) {
+      render(await fetchApi("GET", "/api/injections"));
+      throw new ApiFailure("Not changed. Your changes not saved are still offered: choose Restore to keep them.", 409, error.data);
+    }
+    app.offerDiscarded = true;
+    result = await fetchApi(method, url, { ...(body || {}), discard: true });
+  }
+  // Calibration returns the fit, not a session snapshot. Refresh inside the
+  // write barrier even if a newer preview ticket superseded this fit.
+  if (url === "/api/calibration") render(await fetchApi("GET", "/api/injections"));
+  return result;
 }
 
 async function fetchApi(method, url, body) {
@@ -1378,24 +1417,34 @@ function renderDefinitions(definitions, force = false) {
     }
     return;
   }
+  // Replacing a focused input drops its uncommitted value before change can fire.
+  if (table.contains(document.activeElement) && document.activeElement.matches("[data-def-field]")) {
+    table.addEventListener("focusout", finishDefinitionEdit);
+    return;
+  }
+  table.removeEventListener("focusout", finishDefinitionEdit);
   app.definitionShape = shape;
-  const field = (d, key, label, props) =>
+  // Keep the same target through redraws so queued actions follow a successful rename.
+  app.definitionTargets = new Map(definitions.map(({ name }) =>
+    [name, app.definitionTargets.get(name) || { name }]));
+  const field = (d, key, label, props, target) =>
     el("input", {
       className: `input input--cell${key === "name" ? "" : " input--num"}`,
       value: key === "name" ? d.name : String(d[key]),
       autocomplete: "off",
       dataset: { defField: key },
       "aria-label": `${label} of ${d.name}`,
-      onchange: (event) => editDefinition(d.name, key, event.target),
+      onchange: (event) => editDefinition(target.name, key, event.target),
       ...props,
     });
-  const rows = definitions.map((d) =>
-    el(
+  const rows = definitions.map((d) => {
+    const target = app.definitionTargets.get(d.name);
+    return el(
       "tr",
       { dataset: { def: d.name } },
-      el("td", { className: "col-text" }, field(d, "name", "Name", { type: "text" })),
-      el("td", { className: "num" }, field(d, "lo", "From (min)", { type: "number", step: "any", min: "0" })),
-      el("td", { className: "num" }, field(d, "hi", "To (min)", { type: "number", step: "any", min: "0" })),
+      el("td", { className: "col-text" }, field(d, "name", "Name", { type: "text" }, target)),
+      el("td", { className: "num" }, field(d, "lo", "From (min)", { type: "number", step: "any", min: "0" }, target)),
+      el("td", { className: "num" }, field(d, "hi", "To (min)", { type: "number", step: "any", min: "0" }, target)),
       el("td", { className: "num count--ok", dataset: { count: "detected" } }, String(d.detected)),
       el("td", { className: `num ${d.not_detected ? "count--miss" : ""}`, dataset: { count: "not_detected" } }, String(d.not_detected)),
       el("td", { className: "num", dataset: { count: "included" } }, String(d.included)),
@@ -1408,14 +1457,19 @@ function renderDefinitions(definitions, force = false) {
             type: "button",
             className: "btn btn--ghost",
             "aria-label": `Remove ${d.name}`,
-            onclick: (event) => removeDefinition(d.name, event.currentTarget),
+            onclick: (event) => removeDefinition(target.name, event.currentTarget),
           },
           "Remove",
         ),
       ),
-    ),
-  );
+    );
+  });
   table.tBodies[0].replaceChildren(...rows);
+}
+
+function finishDefinitionEdit(event) {
+  if (event.currentTarget.contains(event.relatedTarget)) return;
+  queueMicrotask(() => renderDefinitions(app.snap.definitions, true));
 }
 
 function renderViewer(definitions) {
@@ -1433,7 +1487,8 @@ function renderViewer(definitions) {
 function scheduleFigure() {
   clearTimeout(app.figureTimer);
   app.figureTimer = setTimeout(loadFigure, 120);
-  scheduleCalibration();
+  if (calib.changing) calib.deferred = true;
+  else scheduleCalibration();
 }
 
 async function fetchSvg(kind, peak) {
@@ -1755,7 +1810,10 @@ function scheduleCalibration() {
 async function loadCalibration(change) {
   const peak = app.view.peak;
   $("#calib").hidden = !peak;
-  if (!peak) return;
+  if (!peak) {
+    calib.ticket += 1;
+    return;
+  }
   if (!change && calib.changing) {
     calib.deferred = true;
     return;
@@ -1769,7 +1827,7 @@ async function loadCalibration(change) {
     const data = change
       ? await api("POST", "/api/calibration", { peak, ...change })
       : await api("GET", `/api/calibration?${new URLSearchParams({ peak })}`);
-    if (ticket !== calib.ticket) return;
+    if (ticket !== calib.ticket || peak !== app.view.peak) return;
     renderCalibration(data);
     setConcentrationAvailable(Boolean(data.fit), data.error);
     scheduleResults();
@@ -1779,7 +1837,7 @@ async function loadCalibration(change) {
       app.figureTimer = setTimeout(loadFigure, 0);
     }
     const svg = data.fit ? await fetchSvg("calibration", peak) : "";
-    if (ticket !== calib.ticket) return;
+    if (ticket !== calib.ticket || peak !== app.view.peak) return;
     $("#calib-figure").replaceChildren(svg);
   } catch (error) {
     if (ticket === calib.ticket) showError(error.message);
@@ -2205,20 +2263,33 @@ function currentDefinitions() {
   return (app.snap?.definitions || []).map(({ name, lo, hi }) => ({ name, lo, hi }));
 }
 
-async function postDefinitions(definitions, button, source = "") {
+async function postDefinitions(update, button, source = "") {
   return run(
-    async () => {
-      render(await api("POST", "/api/peaks", { definitions }));
+    () => enqueueChange(null, async () => {
+      // Build and apply the full replacement inside one barrier entry. Calling
+      // api here would queue the request behind its own unfinished entry.
+      const definitions = typeof update === "function" ? update(currentDefinitions()) : update;
+      const snap = await sendChange("POST", "/api/peaks", { definitions });
+      const renamed = definitions.find((d) => d.was && d.was !== d.name);
+      if (renamed) {
+        const target = app.definitionTargets.get(renamed.was);
+        app.definitionTargets.delete(renamed.was);
+        target.name = renamed.name;
+        app.definitionTargets.set(target.name, target);
+        if (app.view.peak === renamed.was) app.view.peak = target.name;
+      }
+      render(snap);
       return true;
-    },
+    }),
     button,
     source,
   );
 }
 
 async function removeDefinition(name, button) {
+  const target = app.definitionTargets.get(name);
   await postDefinitions(
-    currentDefinitions().filter((d) => d.name !== name),
+    (definitions) => definitions.filter((d) => d.name !== target.name),
     button,
   );
 }
@@ -2227,29 +2298,21 @@ async function removeDefinition(name, button) {
    so the server moves the calibration choice of a renamed peak. A refused value is put back. */
 async function editDefinition(name, key, input) {
   const text = input.value.trim();
-  const definitions = currentDefinitions().map((d) => {
-    if (d.name !== name) return d;
-    const next = { ...d, was: name };
-    next[key] = key === "name" ? text : text === "" ? NaN : Number(text);
-    return next;
+  const target = app.definitionTargets.get(name);
+  const ok = await postDefinitions((definitions) => {
+    const edited = definitions.find((d) => d.name === target.name);
+    if (!edited) throw new Error(`${target.name} no longer exists.`);
+    edited.was = edited.name;
+    edited[key] = key === "name" ? text : text === "" ? NaN : Number(text);
+    if (key !== "name" && !Number.isFinite(edited[key])) {
+      throw new Error(`${target.name}: ${key === "lo" ? "From" : "To"} must be a number in minutes.`);
+    }
+    if (!(edited.hi > edited.lo)) {
+      throw new Error(`${target.name}: To must be greater than From (got ${edited.lo} and ${edited.hi}).`);
+    }
+    return definitions;
   });
-  const edited = definitions.find((d) => d.was === name);
-  if (key !== "name" && !Number.isFinite(edited[key])) {
-    showError(`${name}: ${key === "lo" ? "From" : "To"} must be a number in minutes.`);
-    renderDefinitions(app.snap.definitions, true);
-    return;
-  }
-  if (!(edited.hi > edited.lo)) {
-    showError(`${name}: To must be greater than From (got ${edited.lo} and ${edited.hi}).`);
-    renderDefinitions(app.snap.definitions, true);
-    return;
-  }
-  if (key === "name" && app.view.peak === name) app.view.peak = text;
-  const ok = await postDefinitions(definitions);
-  if (!ok) {
-    if (key === "name" && app.view.peak === text) app.view.peak = name;
-    renderDefinitions(app.snap.definitions, true);
-  }
+  if (!ok) renderDefinitions(app.snap.definitions, true);
 }
 
 /* Bulk edit: the rows ticked in Overlay plus the focused row are the selection, the same set
@@ -2473,9 +2536,7 @@ function renderUndo(snap) {
 
 $("#table-undo").addEventListener("click", async (event) => {
   await run(async () => {
-    // A cell typed in and left by this click sends its edit first. Undo waits for it, so it
-    // undoes that edit and not the one before (the server takes requests in no set order).
-    await changesSettled();
+    // Undo is queued behind all earlier edits, including the one sent on blur.
     const res = await api("POST", "/api/undo", {});
     for (const control of $("#injections").querySelectorAll(".is-invalid")) clearInvalid(control);
     $("#map-report").textContent = `Undone: ${res.undone}.`;
@@ -2766,12 +2827,8 @@ function colorClashes() {
 /* Reset colours clears only the colours the user picked; untouched traces keep theirs. */
 async function resetColors() {
   const chosen = app.snap.injections.filter((row) => row.color).map((row) => row.injection_id);
-  await run(async () => {
-    let snap = null;
-    for (const id of chosen) snap = await api("POST", "/api/edit", { injection_id: id, field: "color", value: null });
-    if (snap) render(snap);
-    else drawSignal();
-  });
+  if (!chosen.length) return drawSignal();
+  await sendEdits(chosen.map((id) => ({ injection_id: id, field: "color", value: null })));
 }
 
 function contentWidth(holder) {
@@ -4605,7 +4662,7 @@ function dropSignalCache() {
 
 /* POST /api/open. When it would throw away edits the server answers 409; ask, then resend. */
 async function openPath(body, button) {
-  await run(async () => {
+  await withSession(async () => {
     let snap;
     try {
       snap = await api("POST", "/api/open", body);
@@ -4621,19 +4678,21 @@ async function openPath(body, button) {
     app.tableShape = "";
     app.ignoredOffer = null;
     app.offerDiscarded = false;
+    calib.ticket += 1;
     dropSignalCache();
-    render(snap);
+    return snap;
   }, button);
 }
 
 async function restoreSession(path, button) {
-  const current = app.snap?.edit_count || 0;
-  if (current && !window.confirm(`Replace your ${plural(current, "current edit")} with the saved session?`)) return;
-  await run(async () => {
+  await withSession(async () => {
+    const current = app.snap?.edit_count || 0;
+    if (current && !window.confirm(`Replace your ${plural(current, "current edit")} with the saved session?`)) return;
     const snap = await api("POST", "/api/restore", { path });
+    calib.ticket += 1;
     app.tableShape = "";
     dropSignalCache();
-    render(snap);
+    return snap;
   }, button);
 }
 
@@ -5111,7 +5170,7 @@ $("#peak-form").addEventListener("submit", async (event) => {
     showError(`The window must have To greater than From (got ${lo} and ${hi}).`, "peak-form");
     return;
   }
-  const ok = await postDefinitions([...currentDefinitions(), { name, lo, hi }], event.submitter, "peak-form");
+  const ok = await postDefinitions((defs) => [...defs, { name, lo, hi }], event.submitter, "peak-form");
   if (ok) {
     // The figure turns to the new peak once the server holds it; a refused peak leaves the
     // figure where it was, so no figure request asks for a peak that does not exist.
@@ -5196,13 +5255,13 @@ $("#window-form").addEventListener("submit", async (event) => {
 $("#save-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = event.submitter;
-  const outputDir = $("#out-dir").value;
-  await run(async () => {
+  await withSession(async () => {
+    const outputDir = $("#out-dir").value;
     const result = await postSave({ output_dir: outputDir, error_bar: app.view.error, protect_prism: true });
     if (!result) return;
     renderSavedFiles(result);
     // Save resets the count of changes not saved yet.
-    render(await api("GET", "/api/injections"));
+    return api("GET", "/api/injections");
   }, button);
 });
 
