@@ -93,6 +93,7 @@ from chromafig import (
     session,
     spectra,
     stats,
+    window,
 )
 from chromafig.models import NO_SIGNAL_FILE, Injection, Peak, PeakDefinition, PeakHit
 
@@ -1610,6 +1611,10 @@ class AppState:
                     payload["fit"],
                     self.figure_options["below_loq"] == "text",
                 )
+                if table["left"]["filled"]:
+                    note = f"{table['left']['filled']} substituted value(s): {fill_text}."
+                    table["flag_note"] = f"{table['flag_note']} {note}".strip()
+                table["review"] = table["flag_note"].replace(" copied,", ",")
                 tables["concentration"] = table
             out[d.name] = tables
         return out
@@ -1897,10 +1902,50 @@ class AppState:
                 vials,
                 names,
                 [d.name for d in self.definitions],
+                role_aliases={**samplemap.ROLE_ALIASES, "culture": "sample"},
             )
         except samplemap.MapError as exc:
             raise ApiError(str(exc)) from exc
         return updates, report
+
+    def window_export(self, body: dict) -> str:
+        self.require_open()
+        peak = self.definition(str(body.get("peak", "")))
+        center = _number(body.get("center"), "Wavelength")
+        width = _number(body.get("width"), "Bandwidth")
+        if center <= 0 or width <= 0:
+            raise ApiError("Wavelength and bandwidth must be positive.")
+        out = self._output_dir(body.get("output_dir"))
+        path = out / f"{peak.name}_dad_window.csv"
+        _check_overwrite([path], out, body.get("overwrite") is True)
+        rows = []
+        for key, edit in self.edits.items():
+            area = rt = height = None
+            if edit.include:
+                cube = self.cube(key)
+                if center - width / 2 < cube.wavelengths.min() or center + width / 2 > cube.wavelengths.max():
+                    raise ApiError(f"{key}: requested band extends beyond the DAD range.")
+                try:
+                    signal = spectra.extract(cube, center, width)
+                    area, rt, height = window.integrate(cube.time, signal, peak)
+                except ValueError as exc:
+                    raise ApiError(f"{key}: {exc}") from exc
+            rows.append({
+                "injection_id": key, "sample_name": edit.sample_name, "condition": edit.condition,
+                "role": edit.role, "include": edit.include, "peak": peak.name,
+                "lo_min": peak.lo, "hi_min": peak.hi, "wavelength_nm": center,
+                "bandwidth_nm": width, "area": area, "rt_min": rt, "height": height,
+                "level": self.level_of(edit, peak.name) if edit.role == "standard" else None,
+                "unit": self.unit_of(peak.name),
+            })
+        try:
+            window.quantify(rows)
+        except ValueError as exc:
+            raise ApiError(str(exc)) from exc
+        with _writing(out):
+            export.write_rows_csv(str(path), list(rows[0]), [list(row.values()) for row in rows])
+        self.written_dirs.add(_path_key(str(out)))
+        return str(path)
 
     def map_export(self, output_dir: object, overwrite: bool) -> str:
         """Write the table as it is now to <output>/sample_map.csv. Importing that file
@@ -2969,6 +3014,7 @@ class AppState:
         annotate: bool = False,
         error_bar: object = None,
         discard: bool = False,
+        withheld: dict[str, str] | None = None,
     ) -> list[str]:
         seq_dir = self.require_open()
         offer = self.session_offer
@@ -3015,6 +3061,9 @@ class AppState:
             if table is None:
                 continue
             path = out / f"{name}_concentration_prism.csv"
+            if withheld is not None and table["review"] and table["conditions"]:
+                withheld[name] = table["review"]
+                continue
             # Do not replace an active area table at the same path.
             if path not in prism_files and (table["conditions"] or path.exists()):
                 prism_files[path] = table
@@ -4170,8 +4219,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -4390,12 +4442,15 @@ class Handler(BaseHTTPRequestHandler):
                             HTTPStatus.OK,
                             {"report": report, "snapshot": state.snapshot()},
                         )
+                    elif url.path == "/api/window-export":
+                        self._json(HTTPStatus.OK, _written([state.window_export(body)]))
                     elif url.path == "/api/map-export":
                         path = state.map_export(
                             body.get("output_dir"), body.get("overwrite") is True
                         )
                         self._json(HTTPStatus.OK, {"files": [path]})
                     elif url.path == "/api/save":
+                        withheld: dict[str, str] = {}
                         files = state.save(
                             body.get("output_dir"),
                             body.get("overwrite") is True,
@@ -4403,10 +4458,16 @@ class Handler(BaseHTTPRequestHandler):
                             bool(body.get("annotate")),
                             body.get("error_bar"),
                             bool(body.get("discard")),
+                            withheld=withheld if body.get("protect_prism") is True else None,
                         )
+                        notes = state.prism_file_notes(files)
+                        for name in withheld:
+                            for path in files:
+                                if os.path.basename(path) == f"{name}_concentration_prism.csv":
+                                    notes.pop(path, None)
                         self._json(
                             HTTPStatus.OK,
-                            _written(files) | {"notes": state.prism_file_notes(files)},
+                            _written(files) | {"notes": notes, "withheld": withheld},
                         )
                     elif url.path == "/api/view-figure":
                         self._json(HTTPStatus.OK, _written(state.view_figure(body)))

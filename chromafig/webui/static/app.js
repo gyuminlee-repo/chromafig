@@ -222,6 +222,7 @@ function render(snap) {
   if (app.outDirFor !== snap.seq_dir) {
     app.outDirFor = snap.seq_dir;
     $("#saved").hidden = true;
+    $("#window-note").textContent = "";
     resetSignal(snap);
   }
   // The server's folder for this sequence changes on open, restore and save; typing in the
@@ -763,6 +764,10 @@ async function copyResultsTable(button) {
 function renderPrismControls(enabled) {
   const select = $("#prism-peak");
   const names = enabled ? app.snap.definitions.map((d) => d.name) : [];
+  const separate = $("#window-peak");
+  const chosen = separate.value;
+  separate.replaceChildren(...names.map((name) => el("option", { value: name }, name)));
+  if (names.includes(chosen)) separate.value = chosen;
   const keep = names.includes(select.value) ? select.value : app.view.peak;
   select.replaceChildren(...names.map((name) => el("option", { value: name }, name)));
   if (names.length) select.value = names.includes(keep) ? keep : names[0];
@@ -4554,6 +4559,11 @@ $("#results-copy").addEventListener("click", (event) => {
   run(() => copyResultsTable(event.currentTarget), event.currentTarget);
 });
 $("#prism-copy").addEventListener("click", (event) => {
+  const peak = $("#prism-peak").value;
+  const note = app.results.data?.prism?.[peak]?.concentration?.review;
+  if ($("#prism-quantity").value === "concentration" && note) {
+    if (!window.confirm(`${peak}: ${note}\n\nCopy these concentrations without flags to Prism anyway?`)) return;
+  }
   run(() => copyForPrism(event.currentTarget), event.currentTarget);
 });
 for (const selector of ["#prism-peak", "#prism-layout", "#prism-quantity"]) {
@@ -5169,12 +5179,26 @@ $("#view-nd").addEventListener("change", (event) => postFigureOptions({ not_dete
 $("#view-below-loq").addEventListener("change", (event) => postFigureOptions({ below_loq: event.target.value }));
 $("#fig-annotate").addEventListener("change", (event) => postFigureOptions({ annotate: event.target.checked }));
 
+$("#window-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("#window-note").textContent = "";
+  await run(async () => {
+    const result = await postWithOverwrite("/api/window-export", {
+      output_dir: $("#out-dir").value,
+      peak: $("#window-peak").value,
+      center: $("#window-center").value,
+      width: $("#window-width").value,
+    });
+    if (result) $("#window-note").textContent = `Saved separately: ${result.files[0]}`;
+  }, event.submitter);
+});
+
 $("#save-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = event.submitter;
   const outputDir = $("#out-dir").value;
   await run(async () => {
-    const result = await postSave({ output_dir: outputDir, error_bar: app.view.error });
+    const result = await postSave({ output_dir: outputDir, error_bar: app.view.error, protect_prism: true });
     if (!result) return;
     renderSavedFiles(result);
     // Save resets the count of changes not saved yet.
@@ -5205,6 +5229,9 @@ function renderSavedFiles(result) {
   // A concentration Prism CSV holds the numbers alone; its limits and fit status go here.
   const notes = result.notes || {};
   $("#saved-files").replaceChildren(
+    ...Object.entries(result.withheld || {}).map(([peak, reason]) =>
+      el("li", { className: "signal__note--warn" }, `${peak}: Prism concentrations withheld. ${reason} See the flagged concentrations CSV for review.`),
+    ),
     ...result.files.map((path) =>
       el("li", {}, path, ...(notes[path] ? [el("span", { className: "files__note" }, notes[path])] : [])),
     ),

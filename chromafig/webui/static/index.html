@@ -695,6 +695,17 @@
         <p class="hint save__changes" id="unsaved-note" aria-live="polite" hidden></p>
         <p class="hint signal__note--warn" id="save-unit-note" hidden></p>
         <div class="hint signal__note--warn" id="save-calib-note" aria-live="polite" hidden></div>
+        <details id="window-export">
+          <summary>Separate DAD analysis · fixed window + log-log interpolation</summary>
+          <p class="hint">Uses the selected peak window, at least 3 included blank rows and 2 positive standard levels. No extrapolation. Samples below LOQ stay empty. The regular figures and tables do not change.</p>
+          <form id="window-form" class="row">
+            <label class="field">Peak<select class="input" id="window-peak" required></select></label>
+            <label class="field">Center (nm)<input class="input input--num" id="window-center" type="number" min="0" step="any" required></label>
+            <label class="field">Bandwidth (nm)<input class="input input--num" id="window-width" type="number" min="0" step="any" required></label>
+            <button class="btn" type="submit">Save DAD CSV</button>
+          </form>
+          <p id="window-note" class="hint" aria-live="polite"></p>
+        </details>
         <fieldset class="formats" id="fig-formats">
           <legend class="field__label">Figure formats</legend>
           <label class="toggle"><input type="checkbox" data-format="svg"> SVG (editable text)</label>
