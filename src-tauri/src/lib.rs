@@ -14,8 +14,12 @@ use tauri_plugin_updater::UpdaterExt;
 
 const SIDECAR_NAME: &str = "chromafig-sidecar";
 const HANDSHAKE_PREFIX: &str = "CHROMAFIG_URL ";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// Same limit as scripts/smoke_sidecar.py, so a start the smoke test passes is not killed here.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// The sidecar finishes requests in progress (an export writing its files) for up to
+/// DRAIN_TIMEOUT (600 s, chromafig/cli.py) after "quit" and then exits by itself. The host
+/// kills it only if it is still running after that, so a running export is never cut short.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(620);
 const STDERR_TAIL_LINES: usize = 40;
 const RELEASES_PAGE: &str = "https://github.com/gyuminlee-repo/chromafig/releases/latest";
 /// Manifest entry of the AppImage. A .deb install has no updater bundle of its own, so it
@@ -106,8 +110,8 @@ impl Sidecar {
     }
 
     /// Asks the sidecar to stop with a "quit" line, then kills its whole process
-    /// group (POSIX) or job object (Windows) if it is still running after the grace
-    /// period. The onefile bootloader starts the interpreter as a second process, so
+    /// group (POSIX) or job object (Windows) if it is still running after
+    /// SHUTDOWN_TIMEOUT. An idle sidecar exits at once, so this returns at once. The onefile bootloader starts the interpreter as a second process, so
     /// killing only the direct child would leave the server running.
     fn shutdown(&self) {
         let Some(mut child) = self.child.lock().unwrap().take() else {
@@ -119,7 +123,7 @@ impl Sidecar {
         let exited = self.exited.lock().unwrap();
         let (exited, _) = self
             .exited_signal
-            .wait_timeout_while(exited, SHUTDOWN_GRACE, |done| !*done)
+            .wait_timeout_while(exited, SHUTDOWN_TIMEOUT, |done| !*done)
             .unwrap();
         if !*exited {
             drop(exited);
@@ -204,7 +208,11 @@ async fn offer_update(app: AppHandle, sidecar: Arc<Sidecar>) {
         }
     };
     // The installer replaces the sidecar program, so the server must be stopped first.
-    sidecar.shutdown();
+    // The stop waits for a running export, so it runs on a blocking thread.
+    let stopping = sidecar.clone();
+    if let Err(e) = tauri::async_runtime::spawn_blocking(move || stopping.shutdown()).await {
+        eprintln!("[chromafig] could not wait for the sidecar to stop: {e}");
+    }
     match update.install(bytes) {
         Ok(()) => app.restart(),
         Err(e) => {

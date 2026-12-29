@@ -12,10 +12,10 @@
 
 from __future__ import annotations
 
-import glob
 import os
 import re
 import warnings
+from pathlib import Path
 
 import numpy as np
 from scipy.io import netcdf_file
@@ -89,18 +89,25 @@ def acq_signal(path: str) -> tuple[float, float] | None:
     return (float(m.group(1)), float(m.group(2))) if m else None
 
 
-def _aia_dirs(seq_dir: str) -> list[str]:
+def _aia_dirs(seq_dir: str) -> list[Path]:
     return sorted(
-        d for d in glob.glob(os.path.join(seq_dir, "*.aia")) if os.path.isdir(d)
+        p for p in Path(seq_dir).iterdir() if p.suffix.lower() == ".aia" and p.is_dir()
     )
 
 
 def _d_dirs(seq_dir: str) -> dict[str, str]:
     return {
-        os.path.basename(d): d
-        for d in glob.glob(os.path.join(seq_dir, "*.D"))
-        if os.path.isdir(d)
+        p.name: str(p)
+        for p in Path(seq_dir).iterdir()
+        if p.suffix.lower() == ".d" and p.is_dir()
     }
+
+
+def _cdf_files(folders: list[Path]) -> list[str]:
+    return sorted(
+        str(p) for folder in folders for p in folder.iterdir()
+        if p.suffix.lower() == ".cdf" and p.is_file()
+    )
 
 
 def _map_cdfs(seq_dir: str, d_ids: set[str]) -> tuple[dict[str, str], list[str]]:
@@ -109,9 +116,13 @@ def _map_cdfs(seq_dir: str, d_ids: set[str]) -> tuple[dict[str, str], list[str]]
     대응은 ``source_file_reference`` 의 마지막 역슬래시 조각으로만 정한다.
     속성이 없거나 같은 주입을 가리키는 파일이 둘 이상이면 ValueError 로 멈춘다.
     """
-    cdfs = sorted(
-        p for d in _aia_dirs(seq_dir) for p in glob.glob(os.path.join(d, "*.cdf"))
-    )
+    cdfs = _cdf_files(_aia_dirs(seq_dir))
+    disk_ids: dict[str, str] = {}
+    for name in sorted(d_ids):
+        key = name.casefold()
+        if key in disk_ids:
+            raise ValueError(f"ambiguous injection_id: {disk_ids[key]}, {name}")
+        disk_ids[key] = name
     by_id: dict[str, list[str]] = {}
     missing_attr: list[str] = []
     for path in cdfs:
@@ -121,7 +132,8 @@ def _map_cdfs(seq_dir: str, d_ids: set[str]) -> tuple[dict[str, str], list[str]]
         if not ref:
             missing_attr.append(path)
             continue
-        by_id.setdefault(ref.split("\\")[-1].split("/")[-1], []).append(path)
+        name = ref.split("\\")[-1].split("/")[-1]
+        by_id.setdefault(disk_ids.get(name.casefold(), name), []).append(path)
 
     if missing_attr:
         raise ValueError(

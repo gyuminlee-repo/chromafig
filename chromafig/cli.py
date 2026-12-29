@@ -15,6 +15,10 @@ from chromafig import __version__  # noqa: E402
 from chromafig.webui.server import create_server  # noqa: E402
 
 HANDSHAKE_PREFIX = "CHROMAFIG_URL"
+# How long a stop waits for requests in progress (an export writing its files). A
+# request still running after this is treated as stuck and given up. The desktop host
+# waits a little longer than this before it kills the sidecar (SHUTDOWN_TIMEOUT).
+DRAIN_TIMEOUT = 600.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -71,11 +75,17 @@ def _shutdown_on_quit(server) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    server = create_server(port=args.port, initial_path=args.sequence)
+    server = create_server(
+        port=args.port, initial_path=None if args.sidecar else args.sequence
+    )
     url = server.url
     if args.sidecar:
         print(f"{HANDSHAKE_PREFIX} {url}", flush=True)
         _shutdown_on_quit(server)
+        # Opened after the handshake, so a slow sequence does not count against the
+        # host's start-up limit; the page's first request waits in the listen queue.
+        if args.sequence:
+            server.open_initial(args.sequence)
     else:
         print(f"chromafig is running at {url}", flush=True)
         if server.state.error:
@@ -88,6 +98,14 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Stopped.", flush=True)
     finally:
+        running = server.drain(DRAIN_TIMEOUT)
+        if running:
+            print(
+                f"Stopped with {running} request(s) still running after "
+                f"{DRAIN_TIMEOUT:g} s.",
+                file=sys.stderr,
+                flush=True,
+            )
         server.server_close()
     return 0
 

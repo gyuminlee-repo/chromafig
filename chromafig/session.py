@@ -11,7 +11,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from chromafig import __version__
+from chromafig import __version__, reader
 
 SCHEMA_VERSION = 1
 
@@ -38,14 +38,12 @@ def fingerprint(path: str | os.PathLike) -> dict:
 
 
 def scan_inputs(source_path: str | os.PathLike) -> list[dict]:
-    """source_path 아래의 모든 *.D 와 *.cdf 의 fingerprint 목록."""
-    root = Path(source_path)
-    found = [
-        p
-        for p in root.rglob("*")
-        if (p.is_dir() and p.suffix.upper() == ".D")
-        or (p.is_file() and p.suffix.lower() == ".cdf")
-    ]
+    """리더와 같은 주입 및 AIA 파일을 기록한다. AIA가 없으면 루트의 CDF를 쓴다."""
+    root = Path(source_path).expanduser()
+    if not root.is_dir():
+        return []
+    folders = reader._aia_dirs(str(root)) or [root]
+    found = [*reader._d_dirs(str(root)).values(), *reader._cdf_files(folders)]
     return [fingerprint(p) for p in sorted(found)]
 
 
